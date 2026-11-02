@@ -514,15 +514,26 @@ impl ConnectionHandler {
                 let _ = control_tx.send(AxonFrame::Standard(pub_ack)).await;
             }
             Ok(MeshResponse::Ok) => {
-                let _ = self.ctx.event_tx.send(BrokerEvent::PubSubMessage {
-                    queue: queue.clone(),
-                    topic: topic.clone(),
-                    payload: data.clone(),
-                    retain: flags.retain,
-                });
-                let _ = self.ctx.event_tx.send(BrokerEvent::WorkQueueAvailable {
-                    queue: queue.clone(),
-                });
+                let is_work_queue = {
+                    let router = self.ctx.state_machine.router().read().await;
+                    matches!(
+                        router.get_queue(&queue),
+                        Some(axon_engine::QueueInstance::SingleConsumer { .. })
+                    )
+                };
+
+                if is_work_queue {
+                    let _ = self.ctx.event_tx.send(BrokerEvent::WorkQueueAvailable {
+                        queue: queue.clone(),
+                    });
+                } else {
+                    let _ = self.ctx.event_tx.send(BrokerEvent::PubSubMessage {
+                        queue: queue.clone(),
+                        topic: topic.clone(),
+                        payload: data.clone(),
+                        retain: flags.retain,
+                    });
+                }
 
                 let ack_payload = serde_json::to_vec(&serde_json::json!({
                     "status": "ok",
@@ -619,8 +630,20 @@ impl ConnectionHandler {
             let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
         }
 
-        self.subscriptions.insert((queue.clone(), pattern.clone()));
-        self.work_queue_subs.insert(queue.clone());
+        let is_work_queue = {
+            let router = self.ctx.state_machine.router().read().await;
+            matches!(
+                router.get_queue(&queue),
+                Some(axon_engine::QueueInstance::SingleConsumer { .. })
+            )
+        };
+
+        if is_work_queue {
+            self.work_queue_subs.insert(queue.clone());
+            self.try_acquire_work_queue_lease(&queue, data_tx).await;
+        } else {
+            self.subscriptions.insert((queue.clone(), pattern.clone()));
+        }
 
         // Check if queue is pubsub and has a retained message matching pattern
         {

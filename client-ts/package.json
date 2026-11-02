@@ -1,0 +1,22 @@
+{
+    "name": "@webergency/axon-client",
+    "version": "0.1.0",
+    "description": "Universal TypeScript client for the Axon Message Queue",
+    "type": "module",
+    "main": "./dist/index.js",
+    "types": "./dist/index.d.ts",
+    "scripts": {
+        "build": "tsc",
+        "example:pubsub": "tsx examples/01-pubsub.ts",
+        "example:work-queue": "tsx examples/02-work-queue.ts",
+        "example:stream": "tsx examples/03-stream.ts",
+        "example:all": "tsx examples/run-all.ts",
+        "test": "tsx test/client.test.ts"
+    },
+    "dependencies": {},
+    "devDependencies": {
+        "tsx": "^4.19.3",
+        "typescript": "^5.7.3",
+        "@types/node": "^22.13.1"
+    }
+}

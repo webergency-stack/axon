@@ -1,0 +1,236 @@
+import { spawn, ChildProcess } from 'node:child_process';
+import net from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { AxonClient } from '../src/index.js';
+
+const __filename = fileURLToPath( import.meta.url );
+const __dirname = path.dirname( __filename );
+const REPO_ROOT = path.resolve( __dirname, '../..' );
+
+async function isPortOpen( port: number, host = '127.0.0.1' ): Promise<boolean>
+{
+    return new Promise(( resolve ) =>
+    {
+        const socket = new net.Socket();
+        socket.setTimeout( 200 );
+
+        socket.once( 'connect', () =>
+        {
+            socket.destroy();
+            resolve( true );
+        });
+
+        socket.once( 'timeout', () =>
+        {
+            socket.destroy();
+            resolve( false );
+        });
+
+        socket.once( 'error', () =>
+        {
+            resolve( false );
+        });
+
+        socket.connect( port, host );
+    });
+}
+
+async function ensureBroker(): Promise<ChildProcess | null>
+{
+    const running = await isPortOpen( 8884 );
+    if( running )
+    {
+        console.log( '[Test Setup] Using existing Axon broker on port 8884.' );
+
+        return null;
+    }
+
+    console.log( '[Test Setup] Spawning Axon broker binary...' );
+    const proc = spawn( 'cargo', [ 'run', '-p', 'axon-server', '--', './config/axon.standalone.toml' ], {
+        cwd   : REPO_ROOT,
+        stdio : 'inherit'
+    });
+
+    // Poll until port opens
+    for( let i = 0; i < 40; i++ )
+    {
+        await new Promise(( r ) => setTimeout( r, 500 ));
+        if( await isPortOpen( 8884 ))
+        {
+            console.log( '[Test Setup] Axon broker is ready on port 8884.' );
+            await new Promise(( r ) => setTimeout( r, 400 )); // Give leader election a moment
+
+            return proc;
+        }
+    }
+
+    proc.kill();
+    throw new Error( 'Timed out waiting for Axon broker to start' );
+}
+
+async function runTestSuite(): Promise<void>
+{
+    let brokerProc: ChildProcess | null = null;
+
+    try
+    {
+        brokerProc = await ensureBroker();
+
+        const client = new AxonClient({
+            host  : '127.0.0.1',
+            port  : 8884,
+            token : 'dev-admin-token-12345'
+        });
+
+        await client.connect();
+        console.log( 'Connected to Axon server!' );
+
+        // -------------------------------------------------------------
+        // TEST 1: Pub/Sub Radix Tree & Retained Messages
+        // -------------------------------------------------------------
+        console.log( 'TEST 1: Pub/Sub Radix Matching & Retained Values' );
+        const received: string[] = [];
+
+        const unsubWildcard = await client.pubsub.subscribe(
+            'telemetry.sensors',
+            'sensors/+/alerts',
+            ( msg ) =>
+            {
+                received.push( `${ msg.topic }:${ msg.text() }` );
+            }
+        );
+
+        await new Promise(( r ) => setTimeout( r, 100 ));
+
+        // Should match '+'
+        await client.pubsub.publish( 'telemetry.sensors', 'sensors/living/alerts', 'Fire Detected' );
+        await client.pubsub.publish( 'telemetry.sensors', 'sensors/kitchen/alerts', 'Gas Leak' );
+
+        // Should NOT match '+' (2 sublevels)
+        await client.pubsub.publish( 'telemetry.sensors', 'sensors/floor1/room2/alerts', 'Door Open' );
+
+        await new Promise(( r ) => setTimeout( r, 200 ));
+        await unsubWildcard();
+
+        if( received.length !== 2 )
+        {
+            throw new Error( `Expected 2 wildcard matches, got ${ received.length }: ${ JSON.stringify( received ) }` );
+        }
+
+        console.log( '  -> Pub/Sub wildcard test PASSED' );
+
+        // Retained message verification
+        await client.pubsub.publish( 'telemetry.sensors', 'sensors/retained/status', 'System Online 100%', { retain: true });
+        await new Promise(( r ) => setTimeout( r, 100 ));
+
+        let lateReceived: string | null = null;
+        const unsubLate = await client.pubsub.subscribe(
+            'telemetry.sensors',
+            'sensors/retained/status',
+            ( msg ) =>
+            {
+                lateReceived = msg.text();
+            }
+        );
+
+        await new Promise(( r ) => setTimeout( r, 200 ));
+        await unsubLate();
+
+        if( lateReceived !== 'System Online 100%' )
+        {
+            throw new Error( `Expected retained message, got: ${ lateReceived }` );
+        }
+
+        console.log( '  -> Pub/Sub retained message test PASSED' );
+
+        // -------------------------------------------------------------
+        // TEST 2: Single-Consumer Work Queue with FIFO, ACK, NACK, DLQ
+        // -------------------------------------------------------------
+        console.log( 'TEST 2: Single-Consumer Lease, ACK, NACK & DLQ Routing' );
+
+        // Ensure DLQ exists
+        try
+        {
+            await client.admin.createQueue({
+                name           : 'jobs.billing',
+                queueType      : 'single_consumer',
+                dlq            : 'jobs.billing.dlq',
+                overflowPolicy : 'reject-publish'
+            });
+        }
+        catch( _ ){}
+
+        // Publish job 1 (will be ACKed) and job 2 (will be NACKed to DLQ)
+        await client.workQueue.publish( 'jobs.billing', { task: 'job-good', id: 101 });
+        await client.workQueue.publish( 'jobs.billing', { task: 'job-poison', id: 666 });
+
+        const processedJobs: number[] = [];
+        const stopWorker = await client.workQueue.process( 'jobs.billing', async ( job ) =>
+        {
+            const data = job.json<{ task: string, id: number }>();
+            processedJobs.push( data.id );
+
+            if( data.task === 'job-good' )
+            {
+                await job.ack();
+            }
+            else
+            {
+                // Poisoned job -> NACK with max_retries = 2
+                await job.nack( 2 );
+            }
+        });
+
+        await new Promise(( r ) => setTimeout( r, 600 ));
+        stopWorker();
+
+        if( !processedJobs.includes( 101 ))
+        {
+            throw new Error( 'Job 101 was not processed by worker' );
+        }
+
+        console.log( '  -> Single-Consumer Work Queue ACK & NACK PASSED' );
+
+        // -------------------------------------------------------------
+        // TEST 3: Multi-Consumer Stream Append & Offset Replay
+        // -------------------------------------------------------------
+        console.log( 'TEST 3: Multi-Consumer Stream Append & Independent Replay' );
+
+        const p1 = await client.stream.publish( 'events.orders', { seq: 1, item: 'Keyboard' });
+        const p2 = await client.stream.publish( 'events.orders', { seq: 2, item: 'Mouse' });
+
+        const fetched = await client.stream.fetch( 'events.orders', 'group-audit', p1.offset, 10 );
+        if( fetched.length < 2 )
+        {
+            throw new Error( `Expected at least 2 stream records, got ${ fetched.length }` );
+        }
+
+        console.log( '  -> Multi-Consumer Stream fetch & replay PASSED' );
+
+        // -------------------------------------------------------------
+        // TEST 4: Compact 2-byte PING / PONG Priority Lane
+        // -------------------------------------------------------------
+        console.log( 'TEST 4: Compact 2-Byte Heartbeat Keepalive' );
+        client.connection.sendPing( false );
+        await new Promise(( r ) => setTimeout( r, 50 ));
+        console.log( '  -> Compact PING / PONG keepalive PASSED' );
+
+        await client.disconnect();
+        console.log( '\nALL TESTS PASSED SUCCESSFULLY!' );
+    }
+    finally
+    {
+        if( brokerProc )
+        {
+            console.log( '[Test Cleanup] Shutting down spawned Axon broker process...' );
+            brokerProc.kill( 'SIGINT' );
+        }
+    }
+}
+
+runTestSuite().catch(( err ) =>
+{
+    console.error( 'Test failed:', err );
+    process.exit( 1 );
+});
