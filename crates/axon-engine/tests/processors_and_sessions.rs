@@ -347,3 +347,109 @@ fn test_session_grace_period_missed_message_drain_and_expiry() {
         .unwrap_err();
     assert_eq!(err, axon_engine::SessionError::SessionExpired);
 }
+
+#[test]
+fn test_work_queue_priority_ordering() {
+    let mut router = QueueRouter::new();
+    let config = QueueConfig::new("jobs.priority", QueueType::SingleConsumer);
+    router.create_queue(config).unwrap();
+
+    // Publish jobs with different priorities:
+    // Low priority (0), normal (10), high (50), urgent (255)
+    // Also publish two normal jobs to verify FIFO on equal priority
+    router
+        .publish_work_queue_with_options(
+            "jobs.priority",
+            Bytes::from("low-1"),
+            None,
+            None,
+            Some(0),
+            1000,
+        )
+        .unwrap();
+
+    router
+        .publish_work_queue_with_options(
+            "jobs.priority",
+            Bytes::from("normal-1"),
+            None,
+            None,
+            Some(10),
+            1000,
+        )
+        .unwrap();
+
+    router
+        .publish_work_queue_with_options(
+            "jobs.priority",
+            Bytes::from("urgent-1"),
+            None,
+            None,
+            Some(255),
+            1000,
+        )
+        .unwrap();
+
+    router
+        .publish_work_queue_with_options(
+            "jobs.priority",
+            Bytes::from("normal-2"),
+            None,
+            None,
+            Some(10),
+            1000,
+        )
+        .unwrap();
+
+    router
+        .publish_work_queue_with_options(
+            "jobs.priority",
+            Bytes::from("high-1"),
+            None,
+            None,
+            Some(50),
+            1000,
+        )
+        .unwrap();
+
+    // Acquire in order:
+    // 1st: urgent-1 (prio 255)
+    let item1 = router
+        .acquire_lease("jobs.priority", "worker", 1000, 5000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(item1.payload, Bytes::from("urgent-1"));
+    assert_eq!(item1.priority, 255);
+
+    // 2nd: high-1 (prio 50)
+    let item2 = router
+        .acquire_lease("jobs.priority", "worker", 1000, 5000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(item2.payload, Bytes::from("high-1"));
+    assert_eq!(item2.priority, 50);
+
+    // 3rd: normal-1 (prio 10, published earlier)
+    let item3 = router
+        .acquire_lease("jobs.priority", "worker", 1000, 5000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(item3.payload, Bytes::from("normal-1"));
+    assert_eq!(item3.priority, 10);
+
+    // 4th: normal-2 (prio 10, published later)
+    let item4 = router
+        .acquire_lease("jobs.priority", "worker", 1000, 5000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(item4.payload, Bytes::from("normal-2"));
+    assert_eq!(item4.priority, 10);
+
+    // 5th: low-1 (prio 0)
+    let item5 = router
+        .acquire_lease("jobs.priority", "worker", 1000, 5000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(item5.payload, Bytes::from("low-1"));
+    assert_eq!(item5.priority, 0);
+}

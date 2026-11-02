@@ -103,6 +103,7 @@ async fn test_three_node_mesh_consensus_and_replication() {
         retain: false,
         deliver_at_ms: None,
         job_id: None,
+        priority: None,
         now_ms: 0,
     };
     let pub_resp = write_or_forward(&raft3, &hub, publish_cmd).await.unwrap();
@@ -130,6 +131,7 @@ async fn test_three_node_mesh_consensus_and_replication() {
             message_id,
             payload,
             attempts,
+            ..
         } => {
             assert_eq!(message_id, 0);
             assert_eq!(payload, b"charge-credit-card-100");
@@ -232,6 +234,7 @@ async fn test_ae1_cross_node_reconnect_grace_period_buffer_drain() {
             retain: false,
             deliver_at_ms: None,
             job_id: None,
+            priority: None,
             now_ms: 0,
         };
         write_or_forward(&raft2, &hub, pub_cmd).await.unwrap();
@@ -311,6 +314,7 @@ async fn test_ae5_quorum_durability_survives_leader_shutdown() {
         retain: false,
         deliver_at_ms: None,
         job_id: None,
+        priority: None,
         now_ms: 0,
     };
     let resp = write_or_forward(&raft1, &hub, pub_m99).await.unwrap();
@@ -340,6 +344,7 @@ async fn test_ae5_quorum_durability_survives_leader_shutdown() {
         retain: false,
         deliver_at_ms: None,
         job_id: None,
+        priority: None,
         now_ms: 0,
     };
     let resp2 = write_or_forward(&raft2, &hub, pub_m100).await.unwrap();

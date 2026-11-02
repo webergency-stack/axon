@@ -74,7 +74,7 @@ impl ConnectionHandler {
     }
 
     pub async fn run(
-        mut self,
+        self,
         stream: TcpStream,
         max_frame_size: usize,
         tcp_nodelay: bool,
@@ -82,7 +82,17 @@ impl ConnectionHandler {
         if tcp_nodelay {
             let _ = stream.set_nodelay(true);
         }
+        self.run_stream(stream, max_frame_size).await
+    }
 
+    pub async fn run_stream<S>(
+        mut self,
+        stream: S,
+        max_frame_size: usize,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let codec = AxonFrameCodec::new(max_frame_size);
         let framed = Framed::new(stream, codec);
         let (mut frame_sink, mut frame_stream) = framed.split();
@@ -163,11 +173,14 @@ impl ConnectionHandler {
         Ok(())
     }
 
-    pub async fn run_websocket(
+    pub async fn run_websocket<S>(
         mut self,
-        stream: TcpStream,
+        stream: S,
         max_frame_size: usize,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let ws_stream = tokio_tungstenite::accept_async(stream).await?;
         let (mut ws_sink, mut ws_source) = ws_stream.split();
 
@@ -540,7 +553,7 @@ impl ConnectionHandler {
         }
 
         let now_ms = current_time_ms();
-        let (queue, topic, data, deliver_at_ms, job_id) =
+        let (queue, topic, data, deliver_at_ms, job_id, priority) =
             match parse_publish_payload(payload, now_ms) {
                 Some(res) => res,
                 None => {
@@ -583,6 +596,7 @@ impl ConnectionHandler {
             retain: flags.retain,
             deliver_at_ms,
             job_id,
+            priority,
             now_ms,
         };
 
@@ -820,12 +834,16 @@ impl ConnectionHandler {
             .clone()
             .unwrap_or_else(|| "anon".to_string());
         let cmd = MeshCommand::Ack {
-            queue,
+            queue: queue.clone(),
             message_id,
             consumer_id,
         };
 
         let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+        let _ = self
+            .ctx
+            .event_tx
+            .send(BrokerEvent::WorkQueueAvailable { queue });
 
         let cmd_ack = StandardFrame::new(
             StandardOpcode::CmdAck,
@@ -1146,6 +1164,7 @@ impl ConnectionHandler {
             message_id,
             payload,
             attempts: _,
+            ..
         }) = lease_res
         {
             let deliver_payload = encode_work_deliver(queue, message_id, &payload);
@@ -1209,9 +1228,18 @@ struct PublishJson {
     delay_ms: Option<u64>,
     #[serde(default)]
     job_id: Option<String>,
+    #[serde(default)]
+    priority: Option<u8>,
 }
 
-type ParsedPublish = (String, String, Vec<u8>, Option<u64>, Option<String>);
+type ParsedPublish = (
+    String,
+    String,
+    Vec<u8>,
+    Option<u64>,
+    Option<String>,
+    Option<u8>,
+);
 
 fn parse_publish_payload(payload: &[u8], now_ms: u64) -> Option<ParsedPublish> {
     if payload.starts_with(b"{")
@@ -1232,6 +1260,7 @@ fn parse_publish_payload(payload: &[u8], now_ms: u64) -> Option<ParsedPublish> {
             data,
             deliver_at_ms,
             j.job_id,
+            j.priority,
         ));
     }
 
@@ -1245,7 +1274,7 @@ fn parse_publish_payload(payload: &[u8], now_ms: u64) -> Option<ParsedPublish> {
             if payload.len() >= t_start + 2 + t_len {
                 let topic = std::str::from_utf8(&payload[t_start + 2..t_start + 2 + t_len]).ok()?;
                 let data = payload[t_start + 2 + t_len..].to_vec();
-                return Some((queue.to_string(), topic.to_string(), data, None, None));
+                return Some((queue.to_string(), topic.to_string(), data, None, None, None));
             }
         }
     }

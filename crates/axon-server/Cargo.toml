@@ -23,6 +23,10 @@ crc32fast = { workspace = true }
 openraft = { workspace = true }
 futures-util = { workspace = true }
 tokio-tungstenite = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+rustls-pemfile = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
+rcgen = { workspace = true }

@@ -39,6 +39,19 @@ pub struct ConnectorsConfig {
     pub high_throughput: Option<HighThroughputConfig>,
     pub low_bandwidth: Option<LowBandwidthConfig>,
     pub websocket: Option<WebSocketConfig>,
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TlsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    pub cert_path: String,
+    pub key_path: String,
+    pub ca_cert_path: Option<String>,
+    #[serde(default)]
+    pub require_client_cert: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +62,8 @@ pub struct WebSocketConfig {
     pub listen_addr: String,
     #[serde(default = "default_lb_max_frame")]
     pub max_frame_size: usize,
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
 }
 
 fn default_ws_listen_addr() -> String {
@@ -68,6 +83,8 @@ pub struct HighThroughputConfig {
     pub pipelining_enabled: bool,
     #[serde(default = "default_auth_timeout")]
     pub auth_timeout_ms: u64,
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +104,8 @@ pub struct LowBandwidthConfig {
     pub default_grace_period_ms: u64,
     #[serde(default = "default_auth_timeout")]
     pub auth_timeout_ms: u64,
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
 }
 
 fn default_true() -> bool {

@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod config;
 pub mod connector;
+pub mod tls;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -190,6 +191,15 @@ impl AxonServer {
             let bound_addr = listener.local_addr()?;
             ht_addr = Some(bound_addr);
 
+            let ht_tls = ht_cfg.tls.as_ref().or(config.connectors.tls.as_ref());
+            let ht_acceptor = if let Some(tls_cfg) = ht_tls
+                && tls_cfg.enabled
+            {
+                Some(crate::tls::create_tls_acceptor(tls_cfg)?)
+            } else {
+                None
+            };
+
             let ctx = context.clone();
             let token = cancel_token.clone();
             let max_frame = ht_cfg.max_frame_size;
@@ -202,8 +212,15 @@ impl AxonServer {
                             match accept_res {
                                 Ok((stream, _)) => {
                                     let h = ConnectionHandler::new(ctx.clone());
+                                    let tls = ht_acceptor.clone();
                                     tokio::spawn(async move {
-                                        let _ = h.run(stream, max_frame, false).await;
+                                        if let Some(acceptor) = tls {
+                                            if let Ok(tls_stream) = acceptor.accept(stream).await {
+                                                let _ = h.run_stream(tls_stream, max_frame).await;
+                                            }
+                                        } else {
+                                            let _ = h.run(stream, max_frame, false).await;
+                                        }
                                     });
                                 }
                                 Err(_) => break,
@@ -225,6 +242,15 @@ impl AxonServer {
             let bound_addr = listener.local_addr()?;
             lb_addr = Some(bound_addr);
 
+            let lb_tls = lb_cfg.tls.as_ref().or(config.connectors.tls.as_ref());
+            let lb_acceptor = if let Some(tls_cfg) = lb_tls
+                && tls_cfg.enabled
+            {
+                Some(crate::tls::create_tls_acceptor(tls_cfg)?)
+            } else {
+                None
+            };
+
             let ctx = context.clone();
             let token = cancel_token.clone();
             let max_frame = lb_cfg.max_frame_size;
@@ -238,8 +264,18 @@ impl AxonServer {
                             match accept_res {
                                 Ok((stream, _)) => {
                                     let h = ConnectionHandler::new(ctx.clone());
+                                    let tls = lb_acceptor.clone();
                                     tokio::spawn(async move {
-                                        let _ = h.run(stream, max_frame, nodelay).await;
+                                        if nodelay {
+                                            let _ = stream.set_nodelay(true);
+                                        }
+                                        if let Some(acceptor) = tls {
+                                            if let Ok(tls_stream) = acceptor.accept(stream).await {
+                                                let _ = h.run_stream(tls_stream, max_frame).await;
+                                            }
+                                        } else {
+                                            let _ = h.run_stream(stream, max_frame).await;
+                                        }
                                     });
                                 }
                                 Err(_) => break,
@@ -261,6 +297,15 @@ impl AxonServer {
             let bound_addr = listener.local_addr()?;
             ws_addr = Some(bound_addr);
 
+            let ws_tls = ws_cfg.tls.as_ref().or(config.connectors.tls.as_ref());
+            let ws_acceptor = if let Some(tls_cfg) = ws_tls
+                && tls_cfg.enabled
+            {
+                Some(crate::tls::create_tls_acceptor(tls_cfg)?)
+            } else {
+                None
+            };
+
             let ctx = context.clone();
             let token = cancel_token.clone();
             let max_frame = ws_cfg.max_frame_size;
@@ -273,8 +318,15 @@ impl AxonServer {
                             match accept_res {
                                 Ok((stream, _)) => {
                                     let h = ConnectionHandler::new(ctx.clone());
+                                    let tls = ws_acceptor.clone();
                                     tokio::spawn(async move {
-                                        let _ = h.run_websocket(stream, max_frame).await;
+                                        if let Some(acceptor) = tls {
+                                            if let Ok(tls_stream) = acceptor.accept(stream).await {
+                                                let _ = h.run_websocket(tls_stream, max_frame).await;
+                                            }
+                                        } else {
+                                            let _ = h.run_websocket(stream, max_frame).await;
+                                        }
                                     });
                                 }
                                 Err(_) => break,

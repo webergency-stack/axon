@@ -106,6 +106,8 @@ enum WorkQueueCommands {
         delay_ms: Option<u64>,
         #[arg(long)]
         job_id: Option<String>,
+        #[arg(long)]
+        priority: Option<u8>,
     },
     /// Claim a task from a work queue
     Claim {
@@ -293,12 +295,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 payload,
                 delay_ms,
                 job_id,
+                priority,
             } => {
                 let req = serde_json::to_vec(&serde_json::json!({
                     "queue": queue,
                     "payload": payload,
                     "delay_ms": delay_ms,
-                    "job_id": job_id
+                    "job_id": job_id,
+                    "priority": priority
                 }))?;
                 let resp = client.request(StandardOpcode::Publish, req).await?;
                 println!("Task enqueued: {}", String::from_utf8_lossy(&resp.payload));

@@ -17,10 +17,19 @@ use axon_server::admin::AdminRequest;
 use axon_server::config::{
     AclConfig, AuthConfig, AuthProviderConfig, ClusterConfig, ConnectorsConfig,
     HighThroughputConfig, LowBandwidthConfig, PeerConfig, QueueConfigEntry, ServerConfig,
-    TokenEntryConfig, WebSocketConfig,
+    TlsConfig, TokenEntryConfig, WebSocketConfig,
 };
 
 async fn create_test_server(node_id: u64, peers: Vec<u64>, hub: MeshNetworkHub) -> AxonServer {
+    create_test_server_with_tls(node_id, peers, hub, None).await
+}
+
+async fn create_test_server_with_tls(
+    node_id: u64,
+    peers: Vec<u64>,
+    hub: MeshNetworkHub,
+    tls: Option<TlsConfig>,
+) -> AxonServer {
     let peer_configs: Vec<PeerConfig> = peers
         .into_iter()
         .map(|pid| PeerConfig {
@@ -45,6 +54,7 @@ async fn create_test_server(node_id: u64, peers: Vec<u64>, hub: MeshNetworkHub) 
                 batch_enabled: true,
                 pipelining_enabled: true,
                 auth_timeout_ms: 5000,
+                tls: tls.clone(),
             }),
             low_bandwidth: Some(LowBandwidthConfig {
                 enabled: true,
@@ -55,12 +65,15 @@ async fn create_test_server(node_id: u64, peers: Vec<u64>, hub: MeshNetworkHub) 
                 heartbeat_timeout_ms: 5000,
                 default_grace_period_ms: 60000,
                 auth_timeout_ms: 5000,
+                tls: None,
             }),
             websocket: Some(WebSocketConfig {
                 enabled: true,
                 listen_addr: "127.0.0.1:0".into(),
                 max_frame_size: 65536,
+                tls: None,
             }),
+            tls,
         },
         auth: AuthConfig {
             providers: vec![AuthProviderConfig {
@@ -1016,4 +1029,198 @@ async fn test_ae7_delayed_tasks_deduplication_and_websocket_gateway() {
     }
 
     s1.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_ae8_mtls_authentication_and_enforcement() {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
+        KeyUsagePurpose,
+    };
+    use std::sync::Arc;
+    use tokio_rustls::TlsConnector;
+    use tokio_rustls::rustls::pki_types::ServerName;
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+    let test_dir = std::path::PathBuf::from("./target/test-mtls");
+    let _ = std::fs::remove_dir_all(&test_dir);
+    std::fs::create_dir_all(&test_dir).unwrap();
+
+    // 1. Generate CA
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let mut ca_dn = DistinguishedName::new();
+    ca_dn.push(DnType::CommonName, "Axon Test Root CA");
+    ca_params.distinguished_name = ca_dn;
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+    // 2. Generate Server Cert
+    let server_key = KeyPair::generate().unwrap();
+    let mut server_params =
+        CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
+    let mut server_dn = DistinguishedName::new();
+    server_dn.push(DnType::CommonName, "localhost");
+    server_params.distinguished_name = server_dn;
+    let server_cert = server_params
+        .signed_by(&server_key, &ca_cert, &ca_key)
+        .unwrap();
+
+    // 3. Generate Client Cert
+    let client_key = KeyPair::generate().unwrap();
+    let mut client_params = CertificateParams::new(vec!["client1".to_string()]).unwrap();
+    let mut client_dn = DistinguishedName::new();
+    client_dn.push(DnType::CommonName, "client1");
+    client_params.distinguished_name = client_dn;
+    let client_cert = client_params
+        .signed_by(&client_key, &ca_cert, &ca_key)
+        .unwrap();
+
+    let ca_path = test_dir.join("ca.crt");
+    let server_cert_path = test_dir.join("server.crt");
+    let server_key_path = test_dir.join("server.key");
+    let client_cert_path = test_dir.join("client.crt");
+    let client_key_path = test_dir.join("client.key");
+
+    std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+    std::fs::write(&server_cert_path, server_cert.pem()).unwrap();
+    std::fs::write(&server_key_path, server_key.serialize_pem()).unwrap();
+    std::fs::write(&client_cert_path, client_cert.pem()).unwrap();
+    std::fs::write(&client_key_path, client_key.serialize_pem()).unwrap();
+
+    // Configure Axon Server with mTLS enabled and requiring client certificate
+    let hub = MeshNetworkHub::new();
+    let server = create_test_server_with_tls(
+        42,
+        vec![],
+        hub,
+        Some(TlsConfig {
+            enabled: true,
+            cert_path: server_cert_path.to_str().unwrap().to_string(),
+            key_path: server_key_path.to_str().unwrap().to_string(),
+            ca_cert_path: Some(ca_path.to_str().unwrap().to_string()),
+            require_client_cert: true,
+        }),
+    )
+    .await;
+
+    // Initialize node 42
+    let mut members = BTreeMap::new();
+    members.insert(
+        42,
+        BasicNode {
+            addr: "127.0.0.1:9242".into(),
+        },
+    );
+    let _ = server.raft.initialize(members).await;
+    sleep(Duration::from_millis(200)).await;
+
+    let ht_addr = server.ht_addr().unwrap();
+
+    // Test A: Connection without client certificate must fail TLS handshake
+    {
+        let mut root_store = RootCertStore::empty();
+        for c in rustls_pemfile::certs(&mut std::io::BufReader::new(
+            std::fs::File::open(&ca_path).unwrap(),
+        )) {
+            root_store.add(c.unwrap()).unwrap();
+        }
+
+        let no_client_cert_config = ClientConfig::builder()
+            .with_root_certificates(root_store.clone())
+            .with_no_client_auth();
+
+        let connector = TlsConnector::from(Arc::new(no_client_cert_config));
+        let tcp_stream = TcpStream::connect(ht_addr).await.unwrap();
+        let domain = ServerName::try_from("localhost").unwrap().to_owned();
+
+        let handshake_res = connector.connect(domain, tcp_stream).await;
+        match handshake_res {
+            Ok(mut tls_stream) => {
+                use tokio::io::AsyncReadExt;
+                let mut buf = [0u8; 128];
+                let read_res = tls_stream.read(&mut buf).await;
+                assert!(
+                    read_res.is_err() || read_res.unwrap() == 0,
+                    "Server must reject client without certificate"
+                );
+            }
+            Err(_) => {
+                // Handshake error as expected
+            }
+        }
+    }
+
+    // Test B: Connection with valid client certificate must succeed
+    {
+        let mut root_store = RootCertStore::empty();
+        for c in rustls_pemfile::certs(&mut std::io::BufReader::new(
+            std::fs::File::open(&ca_path).unwrap(),
+        )) {
+            root_store.add(c.unwrap()).unwrap();
+        }
+
+        let client_certs = rustls_pemfile::certs(&mut std::io::BufReader::new(
+            std::fs::File::open(&client_cert_path).unwrap(),
+        ))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+        let client_key = rustls_pemfile::private_key(&mut std::io::BufReader::new(
+            std::fs::File::open(&client_key_path).unwrap(),
+        ))
+        .unwrap()
+        .unwrap();
+
+        let client_config = ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_client_auth_cert(client_certs, client_key)
+            .unwrap();
+
+        let connector = TlsConnector::from(Arc::new(client_config));
+        let tcp_stream = TcpStream::connect(ht_addr).await.unwrap();
+        let domain = ServerName::try_from("localhost").unwrap().to_owned();
+
+        let tls_stream = connector
+            .connect(domain, tcp_stream)
+            .await
+            .expect("mTLS handshake must succeed!");
+
+        let codec = AxonFrameCodec::new(1048576);
+        let mut framed = Framed::new(tls_stream, codec);
+
+        // Send Compact Ping and receive Compact Pong over mTLS connection
+        framed
+            .send(AxonFrame::Compact(CompactFrame::new_ping(false)))
+            .await
+            .unwrap();
+
+        let resp = framed.next().await.unwrap().unwrap();
+        if let AxonFrame::Compact(f) = resp {
+            assert_eq!(f.opcode, CompactOpcode::Pong);
+        } else {
+            panic!("Expected CompactFrame Pong, got: {:?}", resp);
+        }
+
+        // Also test Standard Auth frame over mTLS
+        let auth_payload = serde_json::json!({
+            "token": "admin-token-secret"
+        });
+        let auth_frame = StandardFrame::new(
+            StandardOpcode::Auth,
+            1,
+            Bytes::from(serde_json::to_vec(&auth_payload).unwrap()),
+        );
+        framed.send(AxonFrame::Standard(auth_frame)).await.unwrap();
+
+        let auth_resp = framed.next().await.unwrap().unwrap();
+        if let AxonFrame::Standard(f) = auth_resp {
+            assert_eq!(f.opcode, StandardOpcode::AuthOk);
+            assert_eq!(f.correlation_id, 1);
+        } else {
+            panic!("Expected StandardFrame AuthOk, got: {:?}", auth_resp);
+        }
+    }
+
+    server.shutdown().await;
 }

@@ -209,7 +209,7 @@ impl QueueRouter {
         queue_name: &str,
         payload: Bytes,
     ) -> Result<u64, QueueRouterError> {
-        self.publish_work_queue_with_options(queue_name, payload, None, None, 0)
+        self.publish_work_queue_with_options(queue_name, payload, None, None, None, 0)
             .map(|(id, _)| id)
     }
 
@@ -219,6 +219,7 @@ impl QueueRouter {
         payload: Bytes,
         deliver_at_ms: Option<u64>,
         job_id: Option<String>,
+        priority: Option<u8>,
         now_ms: u64,
     ) -> Result<(u64, bool), QueueRouterError> {
         let queue = self
@@ -248,7 +249,15 @@ impl QueueRouter {
                         }
                     }
                 }
-                Ok(processor.publish_with_options(payload, deliver_at_ms, job_id, now_ms))
+                Ok(
+                    processor.publish_with_options(
+                        payload,
+                        deliver_at_ms,
+                        job_id,
+                        priority,
+                        now_ms,
+                    ),
+                )
             }
             _ => Err(QueueRouterError::TypeMismatch {
                 expected: "SingleConsumer",

@@ -1,4 +1,5 @@
 import net from 'node:net';
+import tls from 'node:tls';
 import 
 { 
     CompactOpcode, 
@@ -9,6 +10,15 @@ import
     encodeStandardFrame 
 } 
 from './protocol.js';
+
+export type TlsClientOptions =
+{
+    ca                 ?: string | Buffer | Array<string | Buffer>
+    cert               ?: string | Buffer
+    key                ?: string | Buffer
+    rejectUnauthorized ?: boolean
+    servername         ?: string
+}
 
 export type ConnectionOptions =
 {
@@ -23,6 +33,7 @@ export type ConnectionOptions =
     tcpNoDelay          ?: boolean
     transport           ?: 'tcp' | 'ws'
     wsUrl               ?: string
+    tls                 ?: boolean | TlsClientOptions
 }
 
 export type AuthResult =
@@ -177,7 +188,28 @@ export class AxonConnection
 
     async #connectTcp(): Promise<void>
     {
-        const socket = new net.Socket();
+        let socket: net.Socket;
+
+        if( this.#options.tls )
+        {
+            const tlsOptions: tls.ConnectionOptions = typeof this.#options.tls === 'object'
+                ? { ...this.#options.tls }
+                : {};
+
+            tlsOptions.host = this.#options.host ?? '127.0.0.1';
+            tlsOptions.port = this.#options.port ?? 8884;
+            if( !tlsOptions.servername && tlsOptions.host !== '127.0.0.1' )
+            {
+                tlsOptions.servername = tlsOptions.host;
+            }
+
+            socket = tls.connect( tlsOptions );
+        }
+        else
+        {
+            socket = new net.Socket();
+        }
+
         this.#socket = socket;
 
         if( this.#options.tcpNoDelay )
@@ -195,14 +227,18 @@ export class AxonConnection
 
             const onError = ( err: Error ) =>
             {
-                socket.off( 'connect', onConnect );
+                socket.off( connectEvent, onConnect );
                 reject( err );
             };
 
-            socket.once( 'connect', onConnect );
+            const connectEvent = this.#options.tls ? 'secureConnect' : 'connect';
+            socket.once( connectEvent, onConnect );
             socket.once( 'error', onError );
 
-            socket.connect( this.#options.port ?? 8884, this.#options.host ?? '127.0.0.1' );
+            if( !this.#options.tls )
+            {
+                socket.connect( this.#options.port ?? 8884, this.#options.host ?? '127.0.0.1' );
+            }
         });
 
         socket.on( 'data', ( chunk: Buffer ) =>

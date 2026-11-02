@@ -265,6 +265,39 @@ async function runTestSuite(): Promise<void>
         }
         console.log( '  -> Delayed task execution and backoff retry PASSED' );
 
+        // 5c. Priority queue ordering
+        console.log( '  -> Testing priority task ordering...' );
+        await client.admin.createQueue({
+            name            : 'jobs.priority',
+            queueType       : 'single_consumer',
+            maxMessages     : 1000,
+            overflowPolicy  : 'reject-publish'
+        });
+
+        await client.workQueue.publish( 'jobs.priority', 'prio-low', { priority: 5 });
+        await client.workQueue.publish( 'jobs.priority', 'prio-urgent', { priority: 250 });
+        await client.workQueue.publish( 'jobs.priority', 'prio-medium', { priority: 50 });
+
+        const priorityOrder: string[] = [];
+        const stopPriorityWorker = await client.workQueue.process( 'jobs.priority', async ( job ) =>
+        {
+            priorityOrder.push( job.text() );
+            await job.ack();
+        });
+
+        for( let i = 0; i < 30; i++ )
+        {
+            if( priorityOrder.length >= 3 ){ break; }
+            await new Promise(( r ) => setTimeout( r, 50 ));
+        }
+        stopPriorityWorker();
+
+        if( priorityOrder[ 0 ] !== 'prio-urgent' || priorityOrder[ 1 ] !== 'prio-medium' || priorityOrder[ 2 ] !== 'prio-low' )
+        {
+            throw new Error( `Expected priority order [prio-urgent, prio-medium, prio-low], got: ${ JSON.stringify( priorityOrder ) }` );
+        }
+        console.log( '  -> Priority task ordering PASSED' );
+
         // -------------------------------------------------------------
         // TEST 6: WebSocket Gateway on Port 8885
         // -------------------------------------------------------------

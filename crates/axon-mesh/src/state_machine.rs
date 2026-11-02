@@ -95,6 +95,7 @@ impl AxonStateMachine {
                 retain,
                 deliver_at_ms,
                 job_id,
+                priority,
                 now_ms,
             } => {
                 let mut router = self.router.write().await;
@@ -128,6 +129,7 @@ impl AxonStateMachine {
                                 Bytes::from(payload),
                                 deliver_at_ms,
                                 job_id,
+                                priority,
                                 now_ms,
                             ) {
                                 Ok((msg_id, deduplicated)) => MeshResponse::Published {
@@ -186,6 +188,7 @@ impl AxonStateMachine {
                         message_id: item.message_id,
                         payload: item.payload.to_vec(),
                         attempts: item.attempts,
+                        priority: item.priority,
                     },
                     Ok(None) => MeshResponse::NoLeaseAvailable,
                     Err(e) => MeshResponse::Error(e.to_string()),

@@ -8,11 +8,21 @@ use crate::connector::connection::{ConnectionContext, ConnectionHandler};
 pub struct LowBandwidthConnector {
     config: LowBandwidthConfig,
     context: ConnectionContext,
+    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
 }
 
 impl LowBandwidthConnector {
     pub fn new(config: LowBandwidthConfig, context: ConnectionContext) -> Self {
-        Self { config, context }
+        Self {
+            config,
+            context,
+            tls_acceptor: None,
+        }
+    }
+
+    pub fn with_tls(mut self, tls_acceptor: Option<tokio_rustls::TlsAcceptor>) -> Self {
+        self.tls_acceptor = tls_acceptor;
+        self
     }
 
     pub async fn run(
@@ -38,8 +48,16 @@ impl LowBandwidthConnector {
                             let handler = ConnectionHandler::new(self.context.clone());
                             let max_frame = self.config.max_frame_size;
                             let nodelay = self.config.tcp_nodelay;
+                            let tls = self.tls_acceptor.clone();
                             tokio::spawn(async move {
-                                if let Err(e) = handler.run(stream, max_frame, nodelay).await {
+                                if nodelay {
+                                    let _ = stream.set_nodelay(true);
+                                }
+                                if let Some(acceptor) = tls {
+                                    if let Ok(tls_stream) = acceptor.accept(stream).await {
+                                        let _ = handler.run_stream(tls_stream, max_frame).await;
+                                    }
+                                } else if let Err(e) = handler.run(stream, max_frame, false).await {
                                     tracing::debug!("Connection from {} closed: {}", addr, e);
                                 }
                             });

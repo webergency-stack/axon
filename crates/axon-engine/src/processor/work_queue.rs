@@ -1,12 +1,31 @@
 use bytes::Bytes;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkItem {
     pub message_id: u64,
     pub attempts: u32,
+    pub priority: u8,
     pub payload: Bytes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrioritizedWorkItem(pub WorkItem);
+
+impl Ord for PrioritizedWorkItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .priority
+            .cmp(&other.0.priority)
+            .then_with(|| other.0.message_id.cmp(&self.0.message_id))
+    }
+}
+
+impl PartialOrd for PrioritizedWorkItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +38,7 @@ impl Ord for DelayedWorkItem {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.deliver_at_ms
             .cmp(&other.deliver_at_ms)
+            .then_with(|| other.item.priority.cmp(&self.item.priority))
             .then_with(|| self.item.message_id.cmp(&other.item.message_id))
     }
 }
@@ -54,7 +74,7 @@ pub enum LeaseExpiryOutcome {
 
 #[derive(Debug, Default)]
 pub struct SingleConsumerProcessor {
-    ready: VecDeque<WorkItem>,
+    ready: BinaryHeap<PrioritizedWorkItem>,
     delayed: BinaryHeap<Reverse<DelayedWorkItem>>,
     leases: HashMap<u64, LeaseState>,
     dedup_map: HashMap<String, (u64, u64)>, // job_id -> (message_id, expires_at_ms)
@@ -67,7 +87,7 @@ impl SingleConsumerProcessor {
     }
 
     pub fn publish(&mut self, payload: Bytes) -> u64 {
-        self.publish_with_options(payload, None, None, 0).0
+        self.publish_with_options(payload, None, None, None, 0).0
     }
 
     pub fn publish_with_options(
@@ -75,6 +95,7 @@ impl SingleConsumerProcessor {
         payload: Bytes,
         deliver_at_ms: Option<u64>,
         job_id: Option<String>,
+        priority: Option<u8>,
         now_ms: u64,
     ) -> (u64, bool) {
         // 1. Check idempotency / deduplication
@@ -96,6 +117,7 @@ impl SingleConsumerProcessor {
         let item = WorkItem {
             message_id,
             attempts: 0,
+            priority: priority.unwrap_or(0),
             payload,
         };
 
@@ -108,7 +130,7 @@ impl SingleConsumerProcessor {
                 item,
             }));
         } else {
-            self.ready.push_back(item);
+            self.ready.push(PrioritizedWorkItem(item));
         }
 
         (message_id, false)
@@ -119,7 +141,7 @@ impl SingleConsumerProcessor {
         while let Some(Reverse(d)) = self.delayed.peek() {
             if d.deliver_at_ms <= now_ms {
                 let Reverse(ready_item) = self.delayed.pop().unwrap();
-                self.ready.push_back(ready_item.item);
+                self.ready.push(PrioritizedWorkItem(ready_item.item));
                 promoted += 1;
             } else {
                 break;
@@ -136,7 +158,7 @@ impl SingleConsumerProcessor {
     ) -> Option<WorkItem> {
         self.promote_delayed(now_ms);
 
-        let mut item = self.ready.pop_front()?;
+        let PrioritizedWorkItem(mut item) = self.ready.pop()?;
         item.attempts += 1;
 
         let lease = LeaseState {
@@ -197,7 +219,7 @@ impl SingleConsumerProcessor {
             }));
             Some(NackOutcome::Delayed(target_time))
         } else {
-            self.ready.push_front(lease.item);
+            self.ready.push(PrioritizedWorkItem(lease.item));
             Some(NackOutcome::Requeued)
         }
     }
@@ -237,7 +259,7 @@ impl SingleConsumerProcessor {
             if lease.attempts >= max_retries {
                 outcomes.push((id, LeaseExpiryOutcome::DeadLetter(lease.item)));
             } else {
-                self.ready.push_front(lease.item);
+                self.ready.push(PrioritizedWorkItem(lease.item));
                 outcomes.push((id, LeaseExpiryOutcome::Requeued));
             }
         }
@@ -262,6 +284,6 @@ impl SingleConsumerProcessor {
     }
 
     pub fn evict_oldest_unleased(&mut self) -> Option<WorkItem> {
-        self.ready.pop_front()
+        self.ready.pop().map(|p| p.0)
     }
 }

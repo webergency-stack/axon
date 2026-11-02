@@ -12,6 +12,8 @@ pub enum MeshCommand {
         #[serde(default)]
         job_id: Option<String>,
         #[serde(default)]
+        priority: Option<u8>,
+        #[serde(default)]
         now_ms: u64,
     },
     Subscribe {
@@ -112,6 +114,8 @@ pub enum MeshResponse {
         message_id: u64,
         payload: Vec<u8>,
         attempts: u32,
+        #[serde(default)]
+        priority: u8,
     },
     NoLeaseAvailable,
     SessionRegistered {

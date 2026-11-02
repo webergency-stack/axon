@@ -3,8 +3,9 @@ import { FrameFlags, StandardFrame, StandardOpcode } from './protocol.js';
 
 export type WorkPublishOptions =
 {
-    delayMs  ?: number
-    jobId    ?: string
+    delayMs   ?: number
+    jobId     ?: string
+    priority  ?: number
 }
 
 export type WorkPublishResult =
@@ -78,6 +79,10 @@ export class AxonWorkQueue
         if( options?.jobId !== undefined )
         {
             bodyObj[ 'job_id' ] = options.jobId;
+        }
+        if( options?.priority !== undefined )
+        {
+            bodyObj[ 'priority' ] = options.priority;
         }
 
         const body = Buffer.from( JSON.stringify( bodyObj ));
