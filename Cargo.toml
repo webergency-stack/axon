@@ -1,0 +1,26 @@
+[workspace]
+members = [
+    "crates/axon-protocol",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Webergency Team"]
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+axon-protocol = { path = "crates/axon-protocol" }
+tokio = { version = "1.43", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+bytes = { version = "1.10", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+crc32fast = "1.4"
+openraft = { version = "0.9", features = ["serde"] }
+jsonwebtoken = "9.3"

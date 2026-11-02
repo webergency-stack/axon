@@ -1,0 +1,90 @@
+# Axon Broker Configuration Example
+
+node_id = 1
+data_dir = "./data/node-1"
+
+[cluster]
+secret = "axon-shared-cluster-secret-key-32b"
+peers = [
+    { node_id = 2, addr = "127.0.0.1:9102" },
+    { node_id = 3, addr = "127.0.0.1:9103" },
+]
+listen_addr = "127.0.0.1:9101"
+
+[connectors.high_throughput]
+enabled = true
+listen_addr = "0.0.0.0:8883"
+max_frame_size = 1048576 # 1 MB
+batch_enabled = true
+pipelining_enabled = true
+auth_timeout_ms = 5000
+
+[connectors.low_bandwidth]
+enabled = true
+listen_addr = "0.0.0.0:8884"
+max_frame_size = 65536 # 64 KB
+tcp_nodelay = true
+heartbeat_interval_ms = 5000
+heartbeat_timeout_ms = 15000
+default_grace_period_ms = 60000
+auth_timeout_ms = 5000
+
+[[auth.providers]]
+type = "api_token"
+tokens = [
+    { token = "dev-admin-token-12345", role = "admin", subject = "operator-admin" },
+    { token = "sensor-iot-token-67890", role = "device", subject = "sensor-fleet" },
+    { token = "worker-billing-token-abcde", role = "worker", subject = "worker-billing" },
+]
+
+[[auth.providers]]
+type = "jwt"
+algorithm = "HS256"
+secret = "jwt-secret-key-at-least-32-bytes-long"
+issuer = "axon-auth-service"
+
+[[acls]]
+role = "admin"
+permissions = ["admin", "publish", "consume"]
+pattern = "*"
+
+[[acls]]
+role = "device"
+permissions = ["publish", "consume"]
+pattern = "sensors/#"
+
+[[acls]]
+role = "worker"
+permissions = ["consume"]
+pattern = "jobs.*"
+
+[[queues]]
+name = "telemetry.sensors"
+queue_type = "pubsub"
+storage_tier = "memory"
+max_messages = 50000
+max_bytes = 67108864 # 64 MB
+overflow_policy = "drop-oldest"
+ack_mode = "local"
+
+[[queues]]
+name = "jobs.billing"
+queue_type = "single_consumer"
+storage_tier = "disk"
+max_messages = 10000
+max_bytes = 104857600 # 100 MB
+overflow_policy = "reject-publish"
+lease_timeout_ms = 10000
+max_retries = 3
+dlq = "jobs.billing.dlq"
+ack_mode = "quorum"
+
+[[queues]]
+name = "events.orders"
+queue_type = "multi_consumer"
+storage_tier = "disk"
+max_messages = 1000000
+max_bytes = 1073741824 # 1 GB
+overflow_policy = "reject-publish"
+retention_hours = 168
+ack_mode = "quorum"
