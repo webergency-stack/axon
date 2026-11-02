@@ -1,0 +1,193 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::segment::Segment;
+use crate::{AxonStorageError, Record, StorageEngine};
+
+pub const DEFAULT_MAX_SEGMENT_SIZE: u64 = 64 * 1024 * 1024; // 64 MB
+
+#[derive(Debug)]
+pub struct SegmentWalStore {
+    dir: PathBuf,
+    max_segment_size: u64,
+    segments: BTreeMap<u64, Segment>,
+    active_base_offset: u64,
+    /// Maps record offset -> (segment_base_offset, file_position)
+    index: BTreeMap<u64, (u64, u64)>,
+    next_offset: u64,
+}
+
+impl SegmentWalStore {
+    pub fn open<P: AsRef<Path>>(dir: P, max_segment_size: u64) -> Result<Self, AxonStorageError> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+
+        let mut segment_files = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_file()
+                && path.extension().and_then(|s| s.to_str()) == Some("seg")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && let Ok(base_offset) = stem.parse::<u64>()
+            {
+                segment_files.push((base_offset, path));
+            }
+        }
+
+        segment_files.sort_by_key(|(base, _)| *base);
+
+        let mut segments = BTreeMap::new();
+        let mut index = BTreeMap::new();
+        let mut next_offset = 0u64;
+
+        if segment_files.is_empty() {
+            let initial_seg = Segment::create(&dir, 0)?;
+            segments.insert(0, initial_seg);
+            let active_base_offset = 0;
+            return Ok(Self {
+                dir,
+                max_segment_size,
+                segments,
+                active_base_offset,
+                index,
+                next_offset: 0,
+            });
+        }
+
+        for (base_offset, path) in segment_files {
+            let mut seg = Segment::open(path, base_offset)?;
+            let entries = seg.recover()?;
+            for entry in entries {
+                index.insert(entry.offset, (base_offset, entry.file_pos));
+                if entry.offset >= next_offset {
+                    next_offset = entry.offset + 1;
+                }
+            }
+            segments.insert(base_offset, seg);
+        }
+
+        let &active_base_offset = segments.keys().last().unwrap();
+
+        Ok(Self {
+            dir,
+            max_segment_size,
+            segments,
+            active_base_offset,
+            index,
+            next_offset,
+        })
+    }
+
+    /// Deletes sealed segments that contain no live offsets anymore.
+    pub fn compact(&mut self) -> Result<usize, AxonStorageError> {
+        if self.index.is_empty() {
+            return Ok(0);
+        }
+        let first_live_offset = *self.index.keys().next().unwrap();
+
+        let mut deleted_count = 0;
+        let sealed_keys: Vec<u64> = self
+            .segments
+            .keys()
+            .filter(|&&base| base != self.active_base_offset)
+            .copied()
+            .collect();
+
+        for i in 0..sealed_keys.len() {
+            let current_base = sealed_keys[i];
+            let next_base = if i + 1 < sealed_keys.len() {
+                sealed_keys[i + 1]
+            } else {
+                self.active_base_offset
+            };
+
+            // If the next segment starts at or before first_live_offset,
+            // current segment has only records < first_live_offset, so it can be purged.
+            if next_base <= first_live_offset
+                && let Some(seg) = self.segments.remove(&current_base)
+            {
+                let _ = fs::remove_file(seg.path());
+                deleted_count += 1;
+            }
+        }
+
+        Ok(deleted_count)
+    }
+}
+
+impl StorageEngine for SegmentWalStore {
+    fn append(&mut self, mut record: Record) -> Result<u64, AxonStorageError> {
+        let offset = self.next_offset;
+        record.offset = offset;
+
+        // Check if active segment should roll
+        let active_seg_size = self
+            .segments
+            .get(&self.active_base_offset)
+            .map_or(0, |s| s.size());
+        if active_seg_size >= self.max_segment_size {
+            let new_seg = Segment::create(&self.dir, offset)?;
+            self.active_base_offset = offset;
+            self.segments.insert(offset, new_seg);
+        }
+
+        let seg = self.segments.get_mut(&self.active_base_offset).unwrap();
+        let file_pos = seg.append(&record)?;
+
+        self.index
+            .insert(offset, (self.active_base_offset, file_pos));
+        self.next_offset += 1;
+
+        Ok(offset)
+    }
+
+    fn read_at(&self, offset: u64) -> Result<Record, AxonStorageError> {
+        let (base_offset, file_pos) = self
+            .index
+            .get(&offset)
+            .copied()
+            .ok_or(AxonStorageError::NotFound(offset))?;
+
+        let seg = self
+            .segments
+            .get(&base_offset)
+            .ok_or(AxonStorageError::NotFound(offset))?;
+
+        seg.read_record(file_pos)
+    }
+
+    fn read_range(&self, start_offset: u64, limit: usize) -> Result<Vec<Record>, AxonStorageError> {
+        let mut results = Vec::new();
+        for &offset in self.index.range(start_offset..).map(|(k, _)| k).take(limit) {
+            results.push(self.read_at(offset)?);
+        }
+        Ok(results)
+    }
+
+    fn trim_prefix(&mut self, up_to_offset: u64) -> Result<usize, AxonStorageError> {
+        let keys_to_remove: Vec<u64> = self.index.range(..up_to_offset).map(|(&k, _)| k).collect();
+        let count = keys_to_remove.len();
+        for k in keys_to_remove {
+            self.index.remove(&k);
+        }
+        self.compact()?;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> Result<(), AxonStorageError> {
+        if let Some(seg) = self.segments.get_mut(&self.active_base_offset) {
+            seg.flush()?;
+        }
+        Ok(())
+    }
+
+    fn first_offset(&self) -> Option<u64> {
+        self.index.keys().next().copied()
+    }
+
+    fn next_offset(&self) -> u64 {
+        self.next_offset
+    }
+}

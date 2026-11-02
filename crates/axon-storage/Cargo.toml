@@ -1,0 +1,21 @@
+[package]
+name = "axon-storage"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+axon-protocol.workspace = true
+bytes.workspace = true
+crc32fast.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+openraft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tempfile = "3.17"

@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/axon-protocol",
+    "crates/axon-storage",
 ]
 resolver = "2"
 
@@ -12,6 +13,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 axon-protocol = { path = "crates/axon-protocol" }
+axon-storage = { path = "crates/axon-storage" }
 tokio = { version = "1.43", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 bytes = { version = "1.10", features = ["serde"] }
@@ -22,5 +24,5 @@ thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 crc32fast = "1.4"
-openraft = { version = "0.9", features = ["serde"] }
+openraft = { version = "0.9", features = ["serde", "storage-v2"] }
 jsonwebtoken = "9.3"
