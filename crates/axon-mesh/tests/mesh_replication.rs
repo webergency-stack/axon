@@ -239,6 +239,7 @@ async fn test_ae1_cross_node_reconnect_grace_period_buffer_drain() {
             missed_count,
             overflow,
             epoch,
+            ..
         } => {
             assert_eq!(missed_count, 3);
             assert!(!overflow);

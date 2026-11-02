@@ -1,0 +1,774 @@
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use openraft::BasicNode;
+use tokio::net::TcpStream;
+use tokio::time::sleep;
+use tokio_util::codec::Framed;
+
+use axon_mesh::network::MeshNetworkHub;
+use axon_protocol::{
+    AxonFrame, AxonFrameCodec, CompactFrame, CompactOpcode, StandardFrame, StandardOpcode,
+};
+use axon_server::AxonServer;
+use axon_server::admin::AdminRequest;
+use axon_server::config::{
+    AclConfig, AuthConfig, AuthProviderConfig, ClusterConfig, ConnectorsConfig,
+    HighThroughputConfig, LowBandwidthConfig, PeerConfig, QueueConfigEntry, ServerConfig,
+    TokenEntryConfig,
+};
+
+async fn create_test_server(node_id: u64, peers: Vec<u64>, hub: MeshNetworkHub) -> AxonServer {
+    let peer_configs: Vec<PeerConfig> = peers
+        .into_iter()
+        .map(|pid| PeerConfig {
+            node_id: pid,
+            addr: format!("127.0.0.1:920{}", pid),
+        })
+        .collect();
+
+    let config = ServerConfig {
+        node_id,
+        data_dir: format!("./target/test-data/node-{}", node_id),
+        cluster: ClusterConfig {
+            secret: "test-cluster-secret-32-bytes-long".into(),
+            peers: peer_configs,
+            listen_addr: format!("127.0.0.1:920{}", node_id),
+        },
+        connectors: ConnectorsConfig {
+            high_throughput: Some(HighThroughputConfig {
+                enabled: true,
+                listen_addr: "127.0.0.1:0".into(),
+                max_frame_size: 1048576,
+                batch_enabled: true,
+                pipelining_enabled: true,
+                auth_timeout_ms: 5000,
+            }),
+            low_bandwidth: Some(LowBandwidthConfig {
+                enabled: true,
+                listen_addr: "127.0.0.1:0".into(),
+                max_frame_size: 65536,
+                tcp_nodelay: true,
+                heartbeat_interval_ms: 1000,
+                heartbeat_timeout_ms: 5000,
+                default_grace_period_ms: 60000,
+                auth_timeout_ms: 5000,
+            }),
+        },
+        auth: AuthConfig {
+            providers: vec![AuthProviderConfig {
+                provider_type: "api_token".into(),
+                tokens: Some(vec![
+                    TokenEntryConfig {
+                        token: "admin-token-secret".into(),
+                        role: "admin".into(),
+                        subject: "admin-operator".into(),
+                    },
+                    TokenEntryConfig {
+                        token: "device-token-secret".into(),
+                        role: "device".into(),
+                        subject: "device-7".into(),
+                    },
+                    TokenEntryConfig {
+                        token: "worker-readonly-token".into(),
+                        role: "worker-readonly".into(),
+                        subject: "worker-readonly".into(),
+                    },
+                    TokenEntryConfig {
+                        token: "worker-billing-token".into(),
+                        role: "worker".into(),
+                        subject: "worker-billing".into(),
+                    },
+                ]),
+                algorithm: None,
+                secret: None,
+                issuer: None,
+            }],
+        },
+        acls: vec![
+            AclConfig {
+                role: "admin".into(),
+                permissions: vec!["admin".into(), "publish".into(), "consume".into()],
+                pattern: "*".into(),
+            },
+            AclConfig {
+                role: "device".into(),
+                permissions: vec!["publish".into(), "consume".into()],
+                pattern: "sensors/#".into(),
+            },
+            AclConfig {
+                role: "device".into(),
+                permissions: vec!["publish".into(), "consume".into()],
+                pattern: "iot/#".into(),
+            },
+            AclConfig {
+                role: "worker-readonly".into(),
+                permissions: vec!["consume".into()],
+                pattern: "orders.stream".into(),
+            },
+            AclConfig {
+                role: "worker".into(),
+                permissions: vec!["publish".into(), "consume".into()],
+                pattern: "jobs.*".into(),
+            },
+        ],
+        queues: vec![
+            QueueConfigEntry {
+                name: "iot.telemetry".into(),
+                queue_type: "pubsub".into(),
+                storage_tier: "memory".into(),
+                max_messages: 50000,
+                max_bytes: 67108864,
+                overflow_policy: "drop-oldest".into(),
+                lease_timeout_ms: None,
+                max_retries: None,
+                dlq: None,
+                retention_hours: None,
+                ack_mode: Some("quorum".into()),
+            },
+            QueueConfigEntry {
+                name: "orders.stream".into(),
+                queue_type: "multi_consumer".into(),
+                storage_tier: "memory".into(),
+                max_messages: 50000,
+                max_bytes: 67108864,
+                overflow_policy: "reject-publish".into(),
+                lease_timeout_ms: None,
+                max_retries: None,
+                dlq: None,
+                retention_hours: None,
+                ack_mode: Some("quorum".into()),
+            },
+        ],
+    };
+
+    AxonServer::start(config, Some(hub)).await.unwrap()
+}
+
+async fn setup_three_node_cluster() -> (AxonServer, AxonServer, AxonServer, MeshNetworkHub) {
+    let hub = MeshNetworkHub::new();
+    let s1 = create_test_server(1, vec![2, 3], hub.clone()).await;
+    let s2 = create_test_server(2, vec![1, 3], hub.clone()).await;
+    let s3 = create_test_server(3, vec![1, 2], hub.clone()).await;
+
+    // Initialize 3-node cluster
+    let mut members = BTreeMap::new();
+    members.insert(
+        1,
+        BasicNode {
+            addr: "127.0.0.1:9201".into(),
+        },
+    );
+    members.insert(
+        2,
+        BasicNode {
+            addr: "127.0.0.1:9202".into(),
+        },
+    );
+    members.insert(
+        3,
+        BasicNode {
+            addr: "127.0.0.1:9203".into(),
+        },
+    );
+
+    s1.raft.initialize(members).await.unwrap();
+
+    // Wait for leader election
+    sleep(Duration::from_millis(300)).await;
+
+    (s1, s2, s3, hub)
+}
+
+// Client TCP Helpers
+
+type ClientStream = Framed<TcpStream, AxonFrameCodec>;
+
+async fn connect_client(addr: std::net::SocketAddr) -> ClientStream {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    Framed::new(stream, AxonFrameCodec::default())
+}
+
+async fn send_auth(
+    client: &mut ClientStream,
+    token: &str,
+    grace_ms: u64,
+    resume_token: Option<&str>,
+    subject: Option<&str>,
+) -> serde_json::Value {
+    let mut auth_json = serde_json::json!({
+        "token": token,
+        "grace_ms": grace_ms,
+    });
+    if let Some(r) = resume_token {
+        auth_json["resume_token"] = serde_json::Value::String(r.into());
+    }
+    if let Some(s) = subject {
+        auth_json["subject"] = serde_json::Value::String(s.into());
+    }
+
+    let payload = serde_json::to_vec(&auth_json).unwrap();
+    let frame = StandardFrame::new(StandardOpcode::Auth, 1, Bytes::from(payload));
+    client.send(AxonFrame::Standard(frame)).await.unwrap();
+
+    let resp = client.next().await.unwrap().unwrap();
+    match resp {
+        AxonFrame::Standard(f) => {
+            if f.opcode == StandardOpcode::AuthOk {
+                serde_json::from_slice(&f.payload).unwrap()
+            } else {
+                panic!(
+                    "Auth failed with opcode {:?}: {:?}",
+                    f.opcode,
+                    String::from_utf8_lossy(&f.payload)
+                );
+            }
+        }
+        _ => panic!("Expected standard frame"),
+    }
+}
+
+async fn send_publish(
+    client: &mut ClientStream,
+    corr_id: u32,
+    queue: &str,
+    topic: &str,
+    payload: &[u8],
+    retain: bool,
+) -> AxonFrame {
+    let pub_json = serde_json::json!({
+        "queue": queue,
+        "topic": topic,
+        "payload": payload,
+    });
+    let body = serde_json::to_vec(&pub_json).unwrap();
+    let mut frame = StandardFrame::new(StandardOpcode::Publish, corr_id, Bytes::from(body));
+    if retain {
+        frame.flags.retain = true;
+    }
+    client.send(AxonFrame::Standard(frame)).await.unwrap();
+    client.next().await.unwrap().unwrap()
+}
+
+async fn send_subscribe(
+    client: &mut ClientStream,
+    corr_id: u32,
+    queue: &str,
+    pattern: &str,
+) -> AxonFrame {
+    let sub_json = serde_json::json!({
+        "queue": queue,
+        "pattern": pattern,
+    });
+    let body = serde_json::to_vec(&sub_json).unwrap();
+    let frame = StandardFrame::new(StandardOpcode::Subscribe, corr_id, Bytes::from(body));
+    client.send(AxonFrame::Standard(frame)).await.unwrap();
+    client.next().await.unwrap().unwrap()
+}
+
+async fn send_admin(
+    client: &mut ClientStream,
+    corr_id: u32,
+    req: AdminRequest,
+) -> Result<serde_json::Value, String> {
+    let body = serde_json::to_vec(&req).unwrap();
+    let frame = StandardFrame::new(StandardOpcode::Admin, corr_id, Bytes::from(body));
+    client.send(AxonFrame::Standard(frame)).await.unwrap();
+    let resp = client.next().await.unwrap().unwrap();
+    match resp {
+        AxonFrame::Standard(f) => {
+            if f.opcode == StandardOpcode::AdminOk {
+                Ok(serde_json::from_slice(&f.payload).unwrap())
+            } else {
+                Err(String::from_utf8_lossy(&f.payload).to_string())
+            }
+        }
+        _ => Err("Invalid frame".into()),
+    }
+}
+
+// -------------------------------------------------------------
+// ACCEPTANCE EXAMPLES TESTS (AE1 - AE6)
+// -------------------------------------------------------------
+
+#[tokio::test]
+async fn test_ae1_reconnect_within_grace_period_drains_missed_across_nodes() {
+    let (s1, s2, s3, _hub) = setup_three_node_cluster().await;
+
+    // 1. Connect client device-7 to Node 1's Low-Bandwidth connector
+    let mut client1 = connect_client(s1.lb_addr.unwrap()).await;
+    let auth_resp = send_auth(
+        &mut client1,
+        "device-token-secret",
+        60_000,
+        None,
+        Some("device-7"),
+    )
+    .await;
+    let resume_token = auth_resp["resume_token"].as_str().unwrap().to_string();
+
+    // Subscribe to sensors/+/alerts
+    let sub_resp = send_subscribe(&mut client1, 2, "iot.telemetry", "sensors/+/alerts").await;
+    if let AxonFrame::Standard(f) = sub_resp {
+        assert_eq!(f.opcode, StandardOpcode::SubAck);
+    }
+
+    // 2. Drop client1 socket (simulate unexpected disconnect)
+    drop(client1);
+    sleep(Duration::from_millis(150)).await;
+
+    // 3. Publish 3 alert messages via Node 2 from publisher client
+    let mut pub_client = connect_client(s2.ht_addr.unwrap()).await;
+    let _ = send_auth(&mut pub_client, "admin-token-secret", 0, None, None).await;
+
+    for i in 1..=3 {
+        let payload = format!("Alert payload #{}", i).into_bytes();
+        let pub_resp = send_publish(
+            &mut pub_client,
+            100 + i as u32,
+            "iot.telemetry",
+            "sensors/kitchen/alerts",
+            &payload,
+            false,
+        )
+        .await;
+        if let AxonFrame::Standard(f) = pub_resp {
+            assert_eq!(f.opcode, StandardOpcode::PubAck);
+        }
+    }
+
+    sleep(Duration::from_millis(150)).await;
+
+    // 4. Reconnect to Node 3 using resume_token within grace period
+    let mut client3 = connect_client(s3.lb_addr.unwrap()).await;
+    let resume_resp = send_auth(
+        &mut client3,
+        "device-token-secret",
+        60_000,
+        Some(&resume_token),
+        Some("device-7"),
+    )
+    .await;
+
+    assert_eq!(resume_resp["status"], "ok");
+    assert_eq!(resume_resp["missed_count"], 3);
+
+    // Verify all 3 buffered alert messages drain in order
+    for i in 1..=3 {
+        let frame = tokio::time::timeout(Duration::from_secs(2), client3.next())
+            .await
+            .expect("Drain timeout")
+            .unwrap()
+            .unwrap();
+
+        if let AxonFrame::Standard(f) = frame {
+            assert_eq!(f.opcode, StandardOpcode::Deliver);
+            let s = String::from_utf8_lossy(&f.payload);
+            assert!(
+                s.contains(&format!("Alert payload #{}", i)),
+                "Expected message {}, got {}",
+                i,
+                s
+            );
+        } else {
+            panic!("Expected deliver frame");
+        }
+    }
+
+    s1.shutdown().await;
+    s2.shutdown().await;
+    s3.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_ae2_expired_reconnect_grace_period_cleans_up_session() {
+    let (s1, _s2, s3, _hub) = setup_three_node_cluster().await;
+
+    // Connect with a very short grace period: 100ms
+    let mut client1 = connect_client(s1.lb_addr.unwrap()).await;
+    let auth_resp = send_auth(
+        &mut client1,
+        "device-token-secret",
+        100, // 100ms grace window
+        None,
+        Some("device-7"),
+    )
+    .await;
+    let resume_token = auth_resp["resume_token"].as_str().unwrap().to_string();
+
+    drop(client1);
+
+    // Wait 300ms so the 100ms grace period expires and leader timer expires it
+    sleep(Duration::from_millis(500)).await;
+
+    // Attempt to resume session on Node 3
+    let mut client3 = connect_client(s3.lb_addr.unwrap()).await;
+    let auth_json = serde_json::json!({
+        "token": "device-token-secret",
+        "grace_ms": 60000,
+        "resume_token": resume_token,
+        "subject": "device-7",
+    });
+
+    let payload = serde_json::to_vec(&auth_json).unwrap();
+    let frame = StandardFrame::new(StandardOpcode::Auth, 1, Bytes::from(payload));
+    client3.send(AxonFrame::Standard(frame)).await.unwrap();
+
+    let resp = client3.next().await.unwrap().unwrap();
+    if let AxonFrame::Standard(f) = resp {
+        // Expired session MUST be rejected with Error opcode
+        assert_eq!(f.opcode, StandardOpcode::Error);
+        let msg = String::from_utf8_lossy(&f.payload);
+        assert!(
+            msg.contains("expired") || msg.contains("Resume failed"),
+            "Expected expiry error, got: {}",
+            msg
+        );
+    } else {
+        panic!("Expected error frame");
+    }
+
+    s1.shutdown().await;
+    s3.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_ae3_single_consumer_lease_expiry_and_dead_letter_transition() {
+    let (s1, _s2, _s3, hub) = setup_three_node_cluster().await;
+
+    let mut admin_client = connect_client(s1.ht_addr.unwrap()).await;
+    let _ = send_auth(&mut admin_client, "admin-token-secret", 0, None, None).await;
+
+    // 1. Provision jobs.billing via ADMIN frame with dlq=jobs.billing.dlq
+    let create_req = AdminRequest::CreateQueue {
+        name: "jobs.billing".into(),
+        queue_type: "single_consumer".into(),
+        max_messages: 1000,
+        max_bytes: 1048576,
+        overflow_policy: "reject-publish".into(),
+        dlq: Some("jobs.billing.dlq".into()),
+        storage_tier: Some("memory".into()),
+    };
+    let resp = send_admin(&mut admin_client, 10, create_req).await.unwrap();
+    assert_eq!(resp["status"], "ok");
+
+    // 2. Publish job M1
+    let pub_resp = send_publish(
+        &mut admin_client,
+        11,
+        "jobs.billing",
+        "",
+        b"Invoice #999",
+        false,
+    )
+    .await;
+    if let AxonFrame::Standard(f) = pub_resp {
+        assert_eq!(f.opcode, StandardOpcode::PubAck);
+    }
+
+    // 3. Worker 1 claims message M1
+    let mut worker1 = connect_client(s1.lb_addr.unwrap()).await;
+    let _ = send_auth(
+        &mut worker1,
+        "worker-billing-token",
+        0,
+        None,
+        Some("worker-1"),
+    )
+    .await;
+
+    let sub_resp = send_subscribe(&mut worker1, 20, "jobs.billing", "").await;
+    if let AxonFrame::Standard(f) = sub_resp {
+        assert_eq!(f.opcode, StandardOpcode::SubAck);
+    }
+
+    let job_frame = worker1.next().await.unwrap().unwrap();
+    let msg_id = if let AxonFrame::Standard(f) = job_frame {
+        assert_eq!(f.opcode, StandardOpcode::Deliver);
+        let q_len = u16::from_be_bytes([f.payload[0], f.payload[1]]) as usize;
+        let m_idx = 2 + q_len;
+        u64::from_be_bytes(f.payload[m_idx..m_idx + 8].try_into().unwrap())
+    } else {
+        panic!("Expected Deliver for worker 1");
+    };
+
+    // 4. Worker 1 crashes (socket dropped without ACK)
+    drop(worker1);
+
+    // 5. Lease expires (simulated deadline passing): proposed via Raft consensus
+    let expire_cmd = axon_mesh::types::MeshCommand::ExpireLease {
+        queue: "jobs.billing".into(),
+        now_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 20_000,
+        max_retries: 2,
+    };
+    axon_mesh::write_or_forward(&s1.raft, &hub, expire_cmd)
+        .await
+        .unwrap();
+
+    // 6. Worker 2 connects and claims re-queued M1 (attempt 2)
+    let mut worker2 = connect_client(s1.lb_addr.unwrap()).await;
+    let _ = send_auth(
+        &mut worker2,
+        "worker-billing-token",
+        0,
+        None,
+        Some("worker-2"),
+    )
+    .await;
+
+    let sub_w2 = send_subscribe(&mut worker2, 30, "jobs.billing", "").await;
+    if let AxonFrame::Standard(f) = sub_w2 {
+        assert_eq!(f.opcode, StandardOpcode::SubAck);
+    }
+
+    let w2_job = worker2.next().await.unwrap().unwrap();
+    let msg_id_2 = if let AxonFrame::Standard(f) = w2_job {
+        assert_eq!(f.opcode, StandardOpcode::Deliver);
+        let q_len = u16::from_be_bytes([f.payload[0], f.payload[1]]) as usize;
+        let m_idx = 2 + q_len;
+        u64::from_be_bytes(f.payload[m_idx..m_idx + 8].try_into().unwrap())
+    } else {
+        panic!("Expected Deliver for worker 2");
+    };
+    assert_eq!(msg_id_2, msg_id);
+
+    // 7. Worker 2 sends NACK for M1 (attempt 2 >= max_retries 2 -> dead-lettered into DLQ)
+    let nack_json = serde_json::json!({
+        "queue": "jobs.billing",
+        "message_id": msg_id_2,
+        "max_retries": 2,
+    });
+    let nack_frame = StandardFrame::new(
+        StandardOpcode::Nack,
+        35,
+        Bytes::from(serde_json::to_vec(&nack_json).unwrap()),
+    );
+    worker2.send(AxonFrame::Standard(nack_frame)).await.unwrap();
+
+    let nack_ack = worker2.next().await.unwrap().unwrap();
+    if let AxonFrame::Standard(f) = nack_ack {
+        assert_eq!(f.opcode, StandardOpcode::CmdAck);
+    }
+
+    // 8. Worker 2 subscribes to jobs.billing.dlq and receives the dead-lettered job
+    let sub_dlq = send_subscribe(&mut worker2, 40, "jobs.billing.dlq", "").await;
+    if let AxonFrame::Standard(f) = sub_dlq {
+        assert_eq!(f.opcode, StandardOpcode::SubAck);
+    }
+
+    let dlq_job = worker2.next().await.unwrap().unwrap();
+    if let AxonFrame::Standard(f) = dlq_job {
+        assert_eq!(f.opcode, StandardOpcode::Deliver);
+        let s = String::from_utf8_lossy(&f.payload);
+        assert!(
+            s.contains("Invoice #999"),
+            "Expected Invoice #999 in DLQ, got: {}",
+            s
+        );
+    } else {
+        panic!("Expected Deliver from DLQ");
+    }
+
+    s1.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_ae4_high_throughput_burst_does_not_starve_low_bandwidth_ping() {
+    let (s1, _s2, _s3, _hub) = setup_three_node_cluster().await;
+
+    // 1. Connect low-bandwidth client
+    let mut lb_client = connect_client(s1.lb_addr.unwrap()).await;
+    let _ = send_auth(
+        &mut lb_client,
+        "device-token-secret",
+        60_000,
+        None,
+        Some("iot-client"),
+    )
+    .await;
+
+    // 2. High-throughput client floods queue
+    let mut ht_client = connect_client(s1.ht_addr.unwrap()).await;
+    let _ = send_auth(&mut ht_client, "admin-token-secret", 0, None, None).await;
+
+    tokio::spawn(async move {
+        for i in 0..500 {
+            let _ = send_publish(
+                &mut ht_client,
+                i,
+                "iot.telemetry",
+                "sensors/bulk/stream",
+                b"flood-payload-bytes",
+                false,
+            )
+            .await;
+        }
+    });
+
+    // 3. During the flood, low-bandwidth client sends compact 2-byte PING frames
+    for _ in 0..5 {
+        let ping = AxonFrame::Compact(CompactFrame::new_ping(false));
+        let start = Instant::now();
+        lb_client.send(ping).await.unwrap();
+
+        let resp = lb_client.next().await.unwrap().unwrap();
+        let elapsed = start.elapsed();
+
+        match resp {
+            AxonFrame::Compact(c) => {
+                assert_eq!(c.opcode, CompactOpcode::Pong);
+                assert!(
+                    elapsed < Duration::from_millis(50),
+                    "PONG latency was {:?}, expected < 50ms",
+                    elapsed
+                );
+            }
+            AxonFrame::Standard(_) => {
+                // If standard frames arrived, read until Pong
+                let pong = lb_client.next().await.unwrap().unwrap();
+                if let AxonFrame::Compact(c) = pong {
+                    assert_eq!(c.opcode, CompactOpcode::Pong);
+                }
+            }
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+
+    s1.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_ae5_quorum_durability_survives_single_node_crash() {
+    let (s1, s2, s3, _hub) = setup_three_node_cluster().await;
+
+    // Publish message M99 with quorum acknowledgment to Node 1
+    let mut client1 = connect_client(s1.ht_addr.unwrap()).await;
+    let _ = send_auth(&mut client1, "admin-token-secret", 0, None, None).await;
+
+    let pub_resp = send_publish(
+        &mut client1,
+        99,
+        "orders.stream",
+        "",
+        b"Order-M99-payload",
+        false,
+    )
+    .await;
+    if let AxonFrame::Standard(f) = pub_resp {
+        assert_eq!(f.opcode, StandardOpcode::PubAck);
+    }
+
+    // Immediately shut down Node 1 (simulating crash)
+    s1.shutdown().await;
+    drop(client1);
+
+    // Wait for remaining nodes (2 & 3) to continue serving
+    sleep(Duration::from_millis(300)).await;
+
+    // Connect to Node 2 and fetch stream from offset 0
+    let mut client2 = connect_client(s2.ht_addr.unwrap()).await;
+    let _ = send_auth(&mut client2, "admin-token-secret", 0, None, None).await;
+
+    let fetch_json = serde_json::json!({
+        "queue": "orders.stream",
+        "group_id": "auditors",
+        "offset": 0,
+        "max_count": 10,
+    });
+    let fetch_frame = StandardFrame::new(
+        StandardOpcode::FetchOffset,
+        100,
+        Bytes::from(serde_json::to_vec(&fetch_json).unwrap()),
+    );
+    client2
+        .send(AxonFrame::Standard(fetch_frame))
+        .await
+        .unwrap();
+
+    let fetch_resp = client2.next().await.unwrap().unwrap();
+    if let AxonFrame::Standard(f) = fetch_resp {
+        assert_eq!(f.opcode, StandardOpcode::FetchResp);
+        let records: Vec<serde_json::Value> = serde_json::from_slice(&f.payload).unwrap();
+        assert!(!records.is_empty(), "Expected at least 1 record");
+        let payload_bytes = records[0]["payload"].as_array().unwrap();
+        let payload_vec: Vec<u8> = payload_bytes
+            .iter()
+            .filter_map(|v| v.as_u64().map(|b| b as u8))
+            .collect();
+        assert_eq!(&payload_vec[..], b"Order-M99-payload");
+    } else {
+        panic!("Expected FetchResp");
+    }
+
+    s2.shutdown().await;
+    s3.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_ae6_acl_blocks_unauthorized_queue_publish() {
+    let (s1, _s2, _s3, _hub) = setup_three_node_cluster().await;
+
+    // Connect worker-readonly: has 'consume' on orders.stream, but NO 'publish'
+    let mut client = connect_client(s1.lb_addr.unwrap()).await;
+    let _ = send_auth(
+        &mut client,
+        "worker-readonly-token",
+        0,
+        None,
+        Some("worker-ro"),
+    )
+    .await;
+
+    // Attempt to PUBLISH to orders.stream
+    let pub_resp = send_publish(
+        &mut client,
+        42,
+        "orders.stream",
+        "",
+        b"malicious-injected-order",
+        false,
+    )
+    .await;
+
+    if let AxonFrame::Standard(f) = pub_resp {
+        // ACL MUST reject with Error opcode
+        assert_eq!(f.opcode, StandardOpcode::Error);
+        let err_msg = String::from_utf8_lossy(&f.payload);
+        assert!(
+            err_msg.contains("Unauthorized"),
+            "Expected Unauthorized error, got: {}",
+            err_msg
+        );
+    } else {
+        panic!("Expected standard error frame");
+    }
+
+    // Verify session remains open for permitted consume operations (FetchOffset)
+    let fetch_json = serde_json::json!({
+        "queue": "orders.stream",
+        "group_id": "worker-ro-group",
+        "offset": 0,
+        "max_count": 5,
+    });
+    let fetch_frame = StandardFrame::new(
+        StandardOpcode::FetchOffset,
+        43,
+        Bytes::from(serde_json::to_vec(&fetch_json).unwrap()),
+    );
+    client.send(AxonFrame::Standard(fetch_frame)).await.unwrap();
+
+    let fetch_resp = client.next().await.unwrap().unwrap();
+    if let AxonFrame::Standard(f) = fetch_resp {
+        assert_eq!(f.opcode, StandardOpcode::FetchResp);
+    } else {
+        panic!("Expected FetchResp on authorized session");
+    }
+
+    s1.shutdown().await;
+}

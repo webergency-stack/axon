@@ -101,6 +101,7 @@ pub enum MeshResponse {
     },
     SessionResumed {
         missed_count: usize,
+        missed_messages: Vec<Vec<u8>>,
         overflow: bool,
         epoch: u64,
     },

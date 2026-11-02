@@ -86,7 +86,7 @@ pub fn matches_acl_pattern(pattern: &str, target: &str) -> bool {
         if p.is_empty() {
             return t.is_empty();
         }
-        if p[0] == "#" || p[0] == "**" {
+        if p[0] == "#" || p[0] == "**" || (p.len() == 1 && p[0] == "*") {
             return true;
         }
         if t.is_empty() {

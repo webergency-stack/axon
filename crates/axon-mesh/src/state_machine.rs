@@ -238,6 +238,7 @@ impl AxonStateMachine {
                 match sessions.resume_session(&session_id, &resume_token, now_ms) {
                     Ok((missed, overflow, _new_token, epoch)) => MeshResponse::SessionResumed {
                         missed_count: missed.len(),
+                        missed_messages: missed.into_iter().map(|b| b.to_vec()).collect(),
                         overflow,
                         epoch,
                     },

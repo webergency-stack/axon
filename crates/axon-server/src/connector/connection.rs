@@ -1,0 +1,1242 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::{BufMut, Bytes, BytesMut};
+use futures_util::{SinkExt, StreamExt};
+use openraft::Raft;
+use serde::Deserialize;
+use tokio::net::TcpStream;
+use tokio::sync::{broadcast, mpsc};
+use tokio_util::codec::Framed;
+
+use axon_engine::processor::pubsub::matches_topic;
+use axon_engine::{AuthProvider, Permission};
+use axon_mesh::network::MeshNetworkHub;
+use axon_mesh::state_machine::AxonStateMachine;
+use axon_mesh::types::{MeshCommand, MeshResponse, MeshTypeConfig};
+use axon_mesh::write_or_forward;
+use axon_protocol::{
+    AxonFrame, AxonFrameCodec, CompactFrame, FrameFlags, StandardFrame, StandardOpcode,
+};
+
+use crate::admin::{AdminRequest, handle_admin_request};
+
+#[derive(Debug, Clone)]
+pub enum BrokerEvent {
+    PubSubMessage {
+        queue: String,
+        topic: String,
+        payload: Vec<u8>,
+        retain: bool,
+    },
+    WorkQueueAvailable {
+        queue: String,
+    },
+}
+
+#[derive(Clone)]
+pub struct ConnectionContext {
+    pub raft: Raft<MeshTypeConfig>,
+    pub network_hub: Arc<MeshNetworkHub>,
+    pub state_machine: AxonStateMachine,
+    pub auth_provider: Arc<AuthProvider>,
+    pub event_tx: broadcast::Sender<BrokerEvent>,
+    pub default_grace_period_ms: u64,
+    pub max_grace_period_ms: u64,
+    pub default_lease_timeout_ms: u64,
+    pub default_max_retries: u32,
+}
+
+pub struct ConnectionHandler {
+    ctx: ConnectionContext,
+    session_id: Option<String>,
+    authenticated_role: Option<String>,
+    epoch: u64,
+    grace_ms: u64,
+    subscriptions: HashSet<(String, String)>,
+    work_queue_subs: HashSet<String>,
+    last_ping_time: Instant,
+}
+
+impl ConnectionHandler {
+    pub fn new(ctx: ConnectionContext) -> Self {
+        Self {
+            ctx,
+            session_id: None,
+            authenticated_role: None,
+            epoch: 0,
+            grace_ms: 0,
+            subscriptions: HashSet::new(),
+            work_queue_subs: HashSet::new(),
+            last_ping_time: Instant::now(),
+        }
+    }
+
+    pub async fn run(
+        mut self,
+        stream: TcpStream,
+        max_frame_size: usize,
+        tcp_nodelay: bool,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if tcp_nodelay {
+            let _ = stream.set_nodelay(true);
+        }
+
+        let codec = AxonFrameCodec::new(max_frame_size);
+        let framed = Framed::new(stream, codec);
+        let (mut frame_sink, mut frame_stream) = framed.split();
+
+        // Priority outbound channels: control preempts data
+        let (control_tx, mut control_rx) = mpsc::channel::<AxonFrame>(64);
+        let (data_tx, mut data_rx) = mpsc::channel::<AxonFrame>(1024);
+
+        let mut event_rx = self.ctx.event_tx.subscribe();
+
+        // Biased writer task
+        let writer_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(frame) = control_rx.recv() => {
+                        if let Err(e) = frame_sink.send(frame).await {
+                            tracing::debug!("Connection writer control send error: {}", e);
+                            break;
+                        }
+                    }
+                    Some(frame) = data_rx.recv() => {
+                        if let Err(e) = frame_sink.send(frame).await {
+                            tracing::debug!("Connection writer data send error: {}", e);
+                            break;
+                        }
+                    }
+                    else => break,
+                }
+            }
+        });
+
+        // Main reader loop
+        loop {
+            tokio::select! {
+                // Inbound network frames
+                inbound = frame_stream.next() => {
+                    match inbound {
+                        Some(Ok(frame)) => {
+                            let should_continue = self.handle_inbound_frame(frame, &control_tx, &data_tx).await;
+                            if !should_continue {
+                                break;
+                            }
+                        }
+                        Some(Err(err)) => {
+                            tracing::debug!("Connection decode error: {}", err);
+                            break;
+                        }
+                        None => {
+                            // Socket closed by client
+                            break;
+                        }
+                    }
+                }
+
+                // Inbound broker broadcast events (PubSub deliveries & work queue wakeups)
+                Ok(event) = event_rx.recv() => {
+                    self.handle_broker_event(event, &data_tx).await;
+                }
+            }
+        }
+
+        // On connection drop: if session was active and has grace period, mark disconnected
+        if let Some(ref s_id) = self.session_id
+            && self.grace_ms > 0
+        {
+            let now_ms = current_time_ms();
+            let cmd = MeshCommand::DisconnectSession {
+                session_id: s_id.clone(),
+                now_ms,
+            };
+            let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+        }
+
+        // Drop writer task
+        writer_handle.abort();
+
+        Ok(())
+    }
+
+    async fn handle_inbound_frame(
+        &mut self,
+        frame: AxonFrame,
+        control_tx: &mpsc::Sender<AxonFrame>,
+        data_tx: &mpsc::Sender<AxonFrame>,
+    ) -> bool {
+        match frame {
+            AxonFrame::Compact(compact) => match compact.opcode {
+                axon_protocol::CompactOpcode::Ping => {
+                    self.last_ping_time = Instant::now();
+                    // Prioritized instant PONG response
+                    let pong = AxonFrame::Compact(CompactFrame::new_pong(compact.urgent_flush));
+                    let _ = control_tx.send(pong).await;
+                    true
+                }
+                axon_protocol::CompactOpcode::Pong => {
+                    self.last_ping_time = Instant::now();
+                    true
+                }
+            },
+            AxonFrame::Standard(std_frame) => {
+                self.handle_standard_frame(std_frame, control_tx, data_tx)
+                    .await
+            }
+        }
+    }
+
+    async fn handle_standard_frame(
+        &mut self,
+        frame: StandardFrame,
+        control_tx: &mpsc::Sender<AxonFrame>,
+        data_tx: &mpsc::Sender<AxonFrame>,
+    ) -> bool {
+        let correlation_id = frame.correlation_id;
+
+        match frame.opcode {
+            StandardOpcode::Auth => {
+                self.handle_auth(correlation_id, &frame.payload, control_tx, data_tx)
+                    .await
+            }
+
+            StandardOpcode::Disconnect => {
+                if let Some(ref s_id) = self.session_id {
+                    let now_ms = current_time_ms();
+                    let cmd = MeshCommand::DisconnectSession {
+                        session_id: s_id.clone(),
+                        now_ms,
+                    };
+                    let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+                }
+                false
+            }
+
+            StandardOpcode::Publish => {
+                self.handle_publish(correlation_id, frame.flags, &frame.payload, control_tx)
+                    .await;
+                true
+            }
+
+            StandardOpcode::Subscribe => {
+                self.handle_subscribe(correlation_id, &frame.payload, control_tx, data_tx)
+                    .await;
+                true
+            }
+
+            StandardOpcode::Ack => {
+                self.handle_ack(correlation_id, &frame.payload, control_tx)
+                    .await;
+                true
+            }
+
+            StandardOpcode::Nack => {
+                self.handle_nack(correlation_id, &frame.payload, control_tx)
+                    .await;
+                true
+            }
+
+            StandardOpcode::FetchOffset => {
+                self.handle_fetch_offset(correlation_id, &frame.payload, control_tx, data_tx)
+                    .await;
+                true
+            }
+
+            StandardOpcode::CommitOffset => {
+                self.handle_commit_offset(correlation_id, &frame.payload, control_tx)
+                    .await;
+                true
+            }
+
+            StandardOpcode::Admin => {
+                self.handle_admin(correlation_id, &frame.payload, control_tx)
+                    .await;
+                true
+            }
+
+            _ => {
+                let err_frame = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Unsupported frame opcode"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+                true
+            }
+        }
+    }
+
+    async fn handle_auth(
+        &mut self,
+        correlation_id: u32,
+        payload: &[u8],
+        control_tx: &mpsc::Sender<AxonFrame>,
+        data_tx: &mpsc::Sender<AxonFrame>,
+    ) -> bool {
+        let (token, grace_ms, resume_token, client_subject) =
+            parse_auth_payload(payload, self.ctx.default_grace_period_ms);
+
+        let auth_res = if token.contains('.') {
+            self.ctx.auth_provider.authenticate_jwt(&token)
+        } else {
+            self.ctx.auth_provider.authenticate_token(&token)
+        };
+
+        let identity = match auth_res {
+            Ok(id) => id,
+            Err(e) => {
+                let err_frame = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from(format!("Authentication failed: {}", e)),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+                return true;
+            }
+        };
+
+        self.authenticated_role = Some(identity.role.clone());
+        let session_id = client_subject.unwrap_or(identity.subject);
+        self.session_id = Some(session_id.clone());
+        self.grace_ms = grace_ms;
+
+        let now_ms = current_time_ms();
+
+        // If resume token provided, attempt resume
+        if let Some(r_token) = resume_token {
+            let cmd = MeshCommand::ResumeSession {
+                session_id: session_id.clone(),
+                resume_token: r_token,
+                now_ms,
+            };
+
+            match write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await {
+                Ok(MeshResponse::SessionResumed {
+                    missed_count,
+                    missed_messages,
+                    overflow,
+                    epoch,
+                }) => {
+                    self.epoch = epoch;
+
+                    let mut flags = FrameFlags::default();
+                    if overflow {
+                        flags.missed_overflow = true;
+                    }
+
+                    let resp_payload = serde_json::to_vec(&serde_json::json!({
+                        "status": "ok",
+                        "session_id": session_id,
+                        "epoch": epoch,
+                        "missed_count": missed_count,
+                    }))
+                    .unwrap_or_default();
+
+                    let auth_ok = StandardFrame::new(
+                        StandardOpcode::AuthOk,
+                        correlation_id,
+                        Bytes::from(resp_payload),
+                    )
+                    .with_flags(flags);
+                    let _ = control_tx.send(AxonFrame::Standard(auth_ok)).await;
+
+                    // Deliver missed messages in order
+                    for msg in missed_messages {
+                        let deliver_frame =
+                            StandardFrame::new(StandardOpcode::Deliver, 0, Bytes::from(msg));
+                        let _ = data_tx.send(AxonFrame::Standard(deliver_frame)).await;
+                    }
+
+                    return true;
+                }
+                Ok(MeshResponse::Error(err)) => {
+                    let err_frame = StandardFrame::new(
+                        StandardOpcode::Error,
+                        correlation_id,
+                        Bytes::from(format!("Resume failed: {}", err)),
+                    );
+                    let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+                    return true;
+                }
+                Err(err) => {
+                    let err_frame = StandardFrame::new(
+                        StandardOpcode::Error,
+                        correlation_id,
+                        Bytes::from(format!("Raft resume error: {}", err)),
+                    );
+                    let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        // Fresh session registration
+        let cmd = MeshCommand::RegisterSession {
+            session_id: session_id.clone(),
+            requested_grace_ms: grace_ms,
+            max_grace_ms: self.ctx.max_grace_period_ms,
+        };
+
+        match write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await {
+            Ok(MeshResponse::SessionRegistered {
+                resume_token,
+                epoch,
+            }) => {
+                self.epoch = epoch;
+
+                let resp_payload = serde_json::to_vec(&serde_json::json!({
+                    "status": "ok",
+                    "session_id": session_id,
+                    "resume_token": resume_token,
+                    "epoch": epoch,
+                }))
+                .unwrap_or_default();
+
+                let auth_ok = StandardFrame::new(
+                    StandardOpcode::AuthOk,
+                    correlation_id,
+                    Bytes::from(resp_payload),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(auth_ok)).await;
+            }
+            Ok(MeshResponse::Error(err)) => {
+                let err_frame = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from(format!("Register session failed: {}", err)),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+            }
+            Err(err) => {
+                let err_frame = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from(format!("Raft register error: {}", err)),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+            }
+            _ => {}
+        }
+
+        true
+    }
+
+    async fn handle_publish(
+        &mut self,
+        correlation_id: u32,
+        flags: FrameFlags,
+        payload: &[u8],
+        control_tx: &mpsc::Sender<AxonFrame>,
+    ) {
+        if self.session_id.is_none() {
+            let err = StandardFrame::new(
+                StandardOpcode::Error,
+                correlation_id,
+                Bytes::from("Unauthenticated: please send AUTH frame first"),
+            );
+            let _ = control_tx.send(AxonFrame::Standard(err)).await;
+            return;
+        }
+
+        let (queue, topic, data) = match parse_publish_payload(payload) {
+            Some(res) => res,
+            None => {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Invalid PUBLISH payload framing"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+        };
+
+        // ACL check
+        if let Some(ref role) = self.authenticated_role {
+            let acls = self.ctx.state_machine.acls().read().await;
+            let check_target = if topic.is_empty() {
+                queue.clone()
+            } else {
+                format!("{}/{}", queue, topic)
+            };
+            if !acls.is_authorized(role, Permission::Publish, &check_target)
+                && !acls.is_authorized(role, Permission::Publish, &topic)
+                && !acls.is_authorized(role, Permission::Publish, &queue)
+            {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Unauthorized: publish permission denied by ACL"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+        }
+
+        let cmd = MeshCommand::Publish {
+            queue: queue.clone(),
+            topic: topic.clone(),
+            payload: data.clone(),
+            retain: flags.retain,
+        };
+
+        let write_res = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+
+        match write_res {
+            Ok(MeshResponse::Published { offset }) => {
+                // Broadcast to active local / cluster subscribers
+                let _ = self.ctx.event_tx.send(BrokerEvent::PubSubMessage {
+                    queue: queue.clone(),
+                    topic: topic.clone(),
+                    payload: data.clone(),
+                    retain: flags.retain,
+                });
+                let _ = self.ctx.event_tx.send(BrokerEvent::WorkQueueAvailable {
+                    queue: queue.clone(),
+                });
+
+                let ack_payload = serde_json::to_vec(&serde_json::json!({
+                    "status": "ok",
+                    "offset": offset,
+                }))
+                .unwrap_or_default();
+
+                let pub_ack = StandardFrame::new(
+                    StandardOpcode::PubAck,
+                    correlation_id,
+                    Bytes::from(ack_payload),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(pub_ack)).await;
+            }
+            Ok(MeshResponse::Ok) => {
+                let _ = self.ctx.event_tx.send(BrokerEvent::PubSubMessage {
+                    queue: queue.clone(),
+                    topic: topic.clone(),
+                    payload: data.clone(),
+                    retain: flags.retain,
+                });
+                let _ = self.ctx.event_tx.send(BrokerEvent::WorkQueueAvailable {
+                    queue: queue.clone(),
+                });
+
+                let ack_payload = serde_json::to_vec(&serde_json::json!({
+                    "status": "ok",
+                }))
+                .unwrap_or_default();
+
+                let pub_ack = StandardFrame::new(
+                    StandardOpcode::PubAck,
+                    correlation_id,
+                    Bytes::from(ack_payload),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(pub_ack)).await;
+            }
+            Ok(MeshResponse::Error(err)) => {
+                let err_frame = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from(format!("Publish rejected: {}", err)),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+            }
+            Err(err) => {
+                let err_frame = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from(format!("Publish Raft error: {}", err)),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+            }
+            _ => {}
+        }
+    }
+
+    async fn handle_subscribe(
+        &mut self,
+        correlation_id: u32,
+        payload: &[u8],
+        control_tx: &mpsc::Sender<AxonFrame>,
+        data_tx: &mpsc::Sender<AxonFrame>,
+    ) {
+        if self.session_id.is_none() {
+            let err = StandardFrame::new(
+                StandardOpcode::Error,
+                correlation_id,
+                Bytes::from("Unauthenticated"),
+            );
+            let _ = control_tx.send(AxonFrame::Standard(err)).await;
+            return;
+        }
+
+        let (queue, pattern) = match parse_subscribe_payload(payload) {
+            Some(res) => res,
+            None => {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Invalid SUBSCRIBE payload framing"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+        };
+
+        // ACL check
+        if let Some(ref role) = self.authenticated_role {
+            let acls = self.ctx.state_machine.acls().read().await;
+            let check_target = if pattern.is_empty() {
+                queue.clone()
+            } else {
+                format!("{}/{}", queue, pattern)
+            };
+            if !acls.is_authorized(role, Permission::Consume, &check_target)
+                && !acls.is_authorized(role, Permission::Consume, &pattern)
+                && !acls.is_authorized(role, Permission::Consume, &queue)
+            {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Unauthorized: consume permission denied by ACL"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+        }
+
+        // Register in session registry and local subscription set
+        if let Some(ref s_id) = self.session_id {
+            let full_sub = format!("{}:{}", queue, pattern);
+            let cmd = MeshCommand::Subscribe {
+                queue: queue.clone(),
+                session_id: s_id.clone(),
+                pattern: full_sub.clone(),
+            };
+            let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+        }
+
+        self.subscriptions.insert((queue.clone(), pattern.clone()));
+        self.work_queue_subs.insert(queue.clone());
+
+        // Check if queue is pubsub and has a retained message matching pattern
+        {
+            let mut router = self.ctx.state_machine.router().write().await;
+            if let Some(axon_engine::QueueInstance::PubSub { processor, .. }) =
+                router.get_queue_mut(&queue)
+            {
+                let session_name = self.session_id.clone().unwrap_or_default();
+                let retained_list = processor.subscribe(&session_name, &pattern);
+                for (top, val) in retained_list {
+                    let deliver_payload = encode_pubsub_deliver(&queue, &top, &val);
+                    let deliver_frame =
+                        StandardFrame::new(StandardOpcode::Deliver, 0, deliver_payload).with_flags(
+                            FrameFlags {
+                                retain: true,
+                                ..Default::default()
+                            },
+                        );
+                    let _ = data_tx.send(AxonFrame::Standard(deliver_frame)).await;
+                }
+            }
+        }
+
+        let sub_ack = StandardFrame::new(
+            StandardOpcode::SubAck,
+            correlation_id,
+            Bytes::from(
+                serde_json::to_vec(&serde_json::json!({ "status": "ok" })).unwrap_or_default(),
+            ),
+        );
+        let _ = control_tx.send(AxonFrame::Standard(sub_ack)).await;
+
+        // If queue is single consumer work queue, attempt immediate lease
+        self.try_acquire_work_queue_lease(&queue, data_tx).await;
+    }
+
+    async fn handle_ack(
+        &mut self,
+        correlation_id: u32,
+        payload: &[u8],
+        control_tx: &mpsc::Sender<AxonFrame>,
+    ) {
+        let (queue, message_id) = match parse_ack_payload(payload) {
+            Some(res) => res,
+            None => {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Invalid ACK payload framing"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+        };
+
+        let consumer_id = self
+            .session_id
+            .clone()
+            .unwrap_or_else(|| "anon".to_string());
+        let cmd = MeshCommand::Ack {
+            queue,
+            message_id,
+            consumer_id,
+        };
+
+        let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+
+        let cmd_ack = StandardFrame::new(
+            StandardOpcode::CmdAck,
+            correlation_id,
+            Bytes::from(
+                serde_json::to_vec(&serde_json::json!({ "status": "ok" })).unwrap_or_default(),
+            ),
+        );
+        let _ = control_tx.send(AxonFrame::Standard(cmd_ack)).await;
+    }
+
+    async fn handle_nack(
+        &mut self,
+        correlation_id: u32,
+        payload: &[u8],
+        control_tx: &mpsc::Sender<AxonFrame>,
+    ) {
+        let (queue, message_id, max_retries) =
+            match parse_nack_payload(payload, self.ctx.default_max_retries) {
+                Some(res) => res,
+                None => {
+                    let err = StandardFrame::new(
+                        StandardOpcode::Error,
+                        correlation_id,
+                        Bytes::from("Invalid NACK payload framing"),
+                    );
+                    let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                    return;
+                }
+            };
+
+        let consumer_id = self
+            .session_id
+            .clone()
+            .unwrap_or_else(|| "anon".to_string());
+        let cmd = MeshCommand::Nack {
+            queue: queue.clone(),
+            message_id,
+            consumer_id,
+            max_retries,
+        };
+
+        let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+
+        // Wake up other waiting workers
+        let _ = self
+            .ctx
+            .event_tx
+            .send(BrokerEvent::WorkQueueAvailable { queue });
+
+        let cmd_ack = StandardFrame::new(
+            StandardOpcode::CmdAck,
+            correlation_id,
+            Bytes::from(
+                serde_json::to_vec(&serde_json::json!({ "status": "ok" })).unwrap_or_default(),
+            ),
+        );
+        let _ = control_tx.send(AxonFrame::Standard(cmd_ack)).await;
+    }
+
+    async fn handle_fetch_offset(
+        &mut self,
+        correlation_id: u32,
+        payload: &[u8],
+        control_tx: &mpsc::Sender<AxonFrame>,
+        data_tx: &mpsc::Sender<AxonFrame>,
+    ) {
+        let (queue, group_id, offset, max_count) = match parse_fetch_offset_payload(payload) {
+            Some(res) => res,
+            None => {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Invalid FETCH_OFFSET payload framing"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+        };
+
+        let router = self.ctx.state_machine.router().read().await;
+        if let Some(axon_engine::QueueInstance::MultiConsumer { processor, .. }) =
+            router.get_queue(&queue)
+        {
+            let records = processor.fetch_offset(&group_id, offset, max_count);
+            let resp_payload = serde_json::to_vec(&records).unwrap_or_default();
+            let fetch_resp = StandardFrame::new(
+                StandardOpcode::FetchResp,
+                correlation_id,
+                Bytes::from(resp_payload),
+            );
+            let _ = data_tx.send(AxonFrame::Standard(fetch_resp)).await;
+        } else {
+            let err = StandardFrame::new(
+                StandardOpcode::Error,
+                correlation_id,
+                Bytes::from("Queue is not a MultiConsumer stream"),
+            );
+            let _ = control_tx.send(AxonFrame::Standard(err)).await;
+        }
+    }
+
+    async fn handle_commit_offset(
+        &mut self,
+        correlation_id: u32,
+        payload: &[u8],
+        control_tx: &mpsc::Sender<AxonFrame>,
+    ) {
+        let (queue, group_id, offset) = match parse_commit_offset_payload(payload) {
+            Some(res) => res,
+            None => {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Invalid COMMIT_OFFSET payload framing"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+        };
+
+        let cmd = MeshCommand::CommitOffset {
+            queue,
+            group_id,
+            offset,
+        };
+        let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+
+        let cmd_ack = StandardFrame::new(
+            StandardOpcode::CmdAck,
+            correlation_id,
+            Bytes::from(
+                serde_json::to_vec(&serde_json::json!({ "status": "ok" })).unwrap_or_default(),
+            ),
+        );
+        let _ = control_tx.send(AxonFrame::Standard(cmd_ack)).await;
+    }
+
+    async fn handle_admin(
+        &mut self,
+        correlation_id: u32,
+        payload: &[u8],
+        control_tx: &mpsc::Sender<AxonFrame>,
+    ) {
+        if self.session_id.is_none() {
+            let err = StandardFrame::new(
+                StandardOpcode::Error,
+                correlation_id,
+                Bytes::from("Unauthenticated"),
+            );
+            let _ = control_tx.send(AxonFrame::Standard(err)).await;
+            return;
+        }
+
+        // ACL check for Admin permission
+        if let Some(ref role) = self.authenticated_role {
+            let acls = self.ctx.state_machine.acls().read().await;
+            if !acls.is_authorized(role, Permission::Admin, "*") {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Unauthorized: admin permission required"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+        }
+
+        let admin_req: AdminRequest = match serde_json::from_slice(payload) {
+            Ok(req) => req,
+            Err(e) => {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from(format!("Invalid ADMIN JSON payload: {}", e)),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+        };
+
+        match handle_admin_request(&self.ctx.raft, admin_req).await {
+            Ok(resp) => {
+                let resp_bytes = serde_json::to_vec(&resp).unwrap_or_default();
+                let admin_ok = StandardFrame::new(
+                    StandardOpcode::AdminOk,
+                    correlation_id,
+                    Bytes::from(resp_bytes),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(admin_ok)).await;
+            }
+            Err(err_msg) => {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from(format!("Admin error: {}", err_msg)),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+            }
+        }
+    }
+
+    async fn handle_broker_event(&mut self, event: BrokerEvent, data_tx: &mpsc::Sender<AxonFrame>) {
+        match event {
+            BrokerEvent::PubSubMessage {
+                queue,
+                topic,
+                payload,
+                retain,
+            } => {
+                let mut matched = false;
+                for (sub_q, sub_pat) in &self.subscriptions {
+                    if sub_q == &queue && matches_topic(sub_pat, &topic) {
+                        matched = true;
+                        break;
+                    }
+                }
+
+                if matched {
+                    let deliver_payload = encode_pubsub_deliver(&queue, &topic, &payload);
+                    let mut flags = FrameFlags::default();
+                    if retain {
+                        flags.retain = true;
+                    }
+                    let deliver_frame =
+                        StandardFrame::new(StandardOpcode::Deliver, 0, deliver_payload)
+                            .with_flags(flags);
+                    let _ = data_tx.send(AxonFrame::Standard(deliver_frame)).await;
+                }
+            }
+
+            BrokerEvent::WorkQueueAvailable { queue } => {
+                if self.work_queue_subs.contains(&queue) {
+                    self.try_acquire_work_queue_lease(&queue, data_tx).await;
+                }
+            }
+        }
+    }
+
+    async fn try_acquire_work_queue_lease(
+        &mut self,
+        queue: &str,
+        data_tx: &mpsc::Sender<AxonFrame>,
+    ) {
+        let consumer_id = match self.session_id {
+            Some(ref s) => s.clone(),
+            None => return,
+        };
+
+        let now_ms = current_time_ms();
+        let cmd = MeshCommand::AcquireLease {
+            queue: queue.to_string(),
+            consumer_id,
+            now_ms,
+            lease_timeout_ms: self.ctx.default_lease_timeout_ms,
+        };
+
+        let lease_res = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+        if let Ok(MeshResponse::LeaseAcquired {
+            message_id,
+            payload,
+            attempts: _,
+        }) = lease_res
+        {
+            let deliver_payload = encode_work_deliver(queue, message_id, &payload);
+            let deliver_frame = StandardFrame::new(StandardOpcode::Deliver, 0, deliver_payload);
+            let _ = data_tx.send(AxonFrame::Standard(deliver_frame)).await;
+        } else {
+            tracing::debug!("try_acquire_work_queue_lease result: {:?}", lease_res);
+        }
+    }
+}
+
+fn current_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_millis() as u64
+}
+
+// Payload Parsers & Encoders
+
+#[derive(Deserialize)]
+struct AuthJson {
+    token: String,
+    #[serde(default)]
+    grace_ms: Option<u64>,
+    #[serde(default)]
+    resume_token: Option<String>,
+    #[serde(default)]
+    subject: Option<String>,
+}
+
+fn parse_auth_payload(
+    payload: &[u8],
+    default_grace_ms: u64,
+) -> (String, u64, Option<String>, Option<String>) {
+    if payload.starts_with(b"{")
+        && let Ok(j) = serde_json::from_slice::<AuthJson>(payload)
+    {
+        return (
+            j.token,
+            j.grace_ms.unwrap_or(default_grace_ms),
+            j.resume_token,
+            j.subject,
+        );
+    }
+
+    // Binary / plain string fallback
+    let s = String::from_utf8_lossy(payload).trim().to_string();
+    (s, default_grace_ms, None, None)
+}
+
+#[derive(Deserialize)]
+struct PublishJson {
+    queue: String,
+    #[serde(default)]
+    topic: Option<String>,
+    payload: serde_json::Value,
+}
+
+fn parse_publish_payload(payload: &[u8]) -> Option<(String, String, Vec<u8>)> {
+    if payload.starts_with(b"{")
+        && let Ok(j) = serde_json::from_slice::<PublishJson>(payload)
+    {
+        let data = match j.payload {
+            serde_json::Value::String(s) => s.into_bytes(),
+            serde_json::Value::Array(arr) => arr
+                .into_iter()
+                .filter_map(|v| v.as_u64().map(|b| b as u8))
+                .collect(),
+            other => other.to_string().into_bytes(),
+        };
+        return Some((j.queue, j.topic.unwrap_or_default(), data));
+    }
+
+    // Binary format: [queue_len: u16 BE][queue][topic_len: u16 BE][topic][payload...]
+    if payload.len() >= 4 {
+        let q_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+        if payload.len() >= 2 + q_len + 2 {
+            let queue = std::str::from_utf8(&payload[2..2 + q_len]).ok()?;
+            let t_start = 2 + q_len;
+            let t_len = u16::from_be_bytes([payload[t_start], payload[t_start + 1]]) as usize;
+            if payload.len() >= t_start + 2 + t_len {
+                let topic = std::str::from_utf8(&payload[t_start + 2..t_start + 2 + t_len]).ok()?;
+                let data = payload[t_start + 2 + t_len..].to_vec();
+                return Some((queue.to_string(), topic.to_string(), data));
+            }
+        }
+    }
+
+    None
+}
+
+#[derive(Deserialize)]
+struct SubscribeJson {
+    queue: String,
+    #[serde(default)]
+    pattern: Option<String>,
+}
+
+fn parse_subscribe_payload(payload: &[u8]) -> Option<(String, String)> {
+    if payload.starts_with(b"{")
+        && let Ok(j) = serde_json::from_slice::<SubscribeJson>(payload)
+    {
+        return Some((j.queue, j.pattern.unwrap_or_default()));
+    }
+
+    // Binary format: [queue_len: u16 BE][queue][pattern_len: u16 BE][pattern]
+    if payload.len() >= 4 {
+        let q_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+        if payload.len() >= 2 + q_len + 2 {
+            let queue = std::str::from_utf8(&payload[2..2 + q_len]).ok()?;
+            let p_start = 2 + q_len;
+            let p_len = u16::from_be_bytes([payload[p_start], payload[p_start + 1]]) as usize;
+            if payload.len() >= p_start + 2 + p_len {
+                let pattern =
+                    std::str::from_utf8(&payload[p_start + 2..p_start + 2 + p_len]).ok()?;
+                return Some((queue.to_string(), pattern.to_string()));
+            }
+        }
+    }
+
+    // String split
+    let s = std::str::from_utf8(payload).ok()?;
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let q = parts[0].to_string();
+    let pat = if parts.len() > 1 {
+        parts[1].to_string()
+    } else {
+        String::new()
+    };
+    Some((q, pat))
+}
+
+#[derive(Deserialize)]
+struct AckJson {
+    queue: String,
+    message_id: u64,
+    #[serde(default)]
+    max_retries: Option<u32>,
+}
+
+fn parse_ack_payload(payload: &[u8]) -> Option<(String, u64)> {
+    if payload.starts_with(b"{")
+        && let Ok(j) = serde_json::from_slice::<AckJson>(payload)
+    {
+        return Some((j.queue, j.message_id));
+    }
+
+    // Binary format: [queue_len: u16 BE][queue][message_id: u64 BE]
+    if payload.len() >= 10 {
+        let q_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+        if payload.len() >= 2 + q_len + 8 {
+            let queue = std::str::from_utf8(&payload[2..2 + q_len]).ok()?;
+            let m_start = 2 + q_len;
+            let msg_id = u64::from_be_bytes(payload[m_start..m_start + 8].try_into().ok()?);
+            return Some((queue.to_string(), msg_id));
+        }
+    }
+
+    None
+}
+
+fn parse_nack_payload(payload: &[u8], default_max_retries: u32) -> Option<(String, u64, u32)> {
+    if payload.starts_with(b"{")
+        && let Ok(j) = serde_json::from_slice::<AckJson>(payload)
+    {
+        return Some((
+            j.queue,
+            j.message_id,
+            j.max_retries.unwrap_or(default_max_retries),
+        ));
+    }
+
+    if payload.len() >= 10 {
+        let q_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+        if payload.len() >= 2 + q_len + 8 {
+            let queue = std::str::from_utf8(&payload[2..2 + q_len]).ok()?;
+            let m_start = 2 + q_len;
+            let msg_id = u64::from_be_bytes(payload[m_start..m_start + 8].try_into().ok()?);
+            let retries = if payload.len() >= m_start + 8 + 4 {
+                u32::from_be_bytes(payload[m_start + 8..m_start + 12].try_into().ok()?)
+            } else {
+                default_max_retries
+            };
+            return Some((queue.to_string(), msg_id, retries));
+        }
+    }
+
+    None
+}
+
+#[derive(Deserialize)]
+struct FetchOffsetJson {
+    queue: String,
+    group_id: String,
+    offset: u64,
+    #[serde(default = "default_fetch_count")]
+    max_count: usize,
+}
+
+fn default_fetch_count() -> usize {
+    100
+}
+
+fn parse_fetch_offset_payload(payload: &[u8]) -> Option<(String, String, u64, usize)> {
+    if payload.starts_with(b"{")
+        && let Ok(j) = serde_json::from_slice::<FetchOffsetJson>(payload)
+    {
+        return Some((j.queue, j.group_id, j.offset, j.max_count));
+    }
+
+    // Binary format: [queue_len: u16 BE][queue][group_len: u16 BE][group][offset: u64 BE][max_count: u32 BE]
+    if payload.len() >= 16 {
+        let q_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+        let mut idx = 2 + q_len;
+        if payload.len() >= idx + 2 {
+            let queue = std::str::from_utf8(&payload[2..idx]).ok()?;
+            let g_len = u16::from_be_bytes([payload[idx], payload[idx + 1]]) as usize;
+            idx += 2;
+            if payload.len() >= idx + g_len + 8 + 4 {
+                let group_id = std::str::from_utf8(&payload[idx..idx + g_len]).ok()?;
+                idx += g_len;
+                let offset = u64::from_be_bytes(payload[idx..idx + 8].try_into().ok()?);
+                idx += 8;
+                let max_count = u32::from_be_bytes(payload[idx..idx + 4].try_into().ok()?) as usize;
+                return Some((queue.to_string(), group_id.to_string(), offset, max_count));
+            }
+        }
+    }
+
+    None
+}
+
+#[derive(Deserialize)]
+struct CommitOffsetJson {
+    queue: String,
+    group_id: String,
+    offset: u64,
+}
+
+fn parse_commit_offset_payload(payload: &[u8]) -> Option<(String, String, u64)> {
+    if payload.starts_with(b"{")
+        && let Ok(j) = serde_json::from_slice::<CommitOffsetJson>(payload)
+    {
+        return Some((j.queue, j.group_id, j.offset));
+    }
+
+    // Binary format: [queue_len: u16 BE][queue][group_len: u16 BE][group][offset: u64 BE]
+    if payload.len() >= 12 {
+        let q_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+        let mut idx = 2 + q_len;
+        if payload.len() >= idx + 2 {
+            let queue = std::str::from_utf8(&payload[2..idx]).ok()?;
+            let g_len = u16::from_be_bytes([payload[idx], payload[idx + 1]]) as usize;
+            idx += 2;
+            if payload.len() >= idx + g_len + 8 {
+                let group_id = std::str::from_utf8(&payload[idx..idx + g_len]).ok()?;
+                idx += g_len;
+                let offset = u64::from_be_bytes(payload[idx..idx + 8].try_into().ok()?);
+                return Some((queue.to_string(), group_id.to_string(), offset));
+            }
+        }
+    }
+
+    None
+}
+
+fn encode_pubsub_deliver(queue: &str, topic: &str, payload: &[u8]) -> Bytes {
+    let q_bytes = queue.as_bytes();
+    let t_bytes = topic.as_bytes();
+    let mut buf = BytesMut::with_capacity(4 + q_bytes.len() + t_bytes.len() + payload.len());
+    buf.put_u16(q_bytes.len() as u16);
+    buf.put_slice(q_bytes);
+    buf.put_u16(t_bytes.len() as u16);
+    buf.put_slice(t_bytes);
+    buf.put_slice(payload);
+    buf.freeze()
+}
+
+fn encode_work_deliver(queue: &str, message_id: u64, payload: &[u8]) -> Bytes {
+    let q_bytes = queue.as_bytes();
+    let mut buf = BytesMut::with_capacity(2 + q_bytes.len() + 8 + payload.len());
+    buf.put_u16(q_bytes.len() as u16);
+    buf.put_slice(q_bytes);
+    buf.put_u64(message_id);
+    buf.put_slice(payload);
+    buf.freeze()
+}

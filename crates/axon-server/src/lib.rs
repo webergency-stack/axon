@@ -1,0 +1,278 @@
+pub mod admin;
+pub mod config;
+pub mod connector;
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tokio::sync::{RwLock, broadcast};
+use tokio_util::sync::CancellationToken;
+
+use axon_engine::processor::pubsub::OverflowPolicy;
+use axon_engine::{
+    AclEngine, AclRule, AuthIdentity, AuthProvider, Permission, QueueConfig, QueueRouter,
+    QueueType, SessionRegistry,
+};
+use axon_mesh::leader_timers::LeaderTimerLoop;
+use axon_mesh::network::{MeshNetworkFactory, MeshNetworkHub};
+use axon_mesh::state_machine::AxonStateMachine;
+use axon_mesh::types::MeshTypeConfig;
+use axon_storage::RaftLogStore;
+use openraft::{BasicNode, Config, Raft};
+
+use crate::config::ServerConfig;
+use crate::connector::connection::{BrokerEvent, ConnectionContext, ConnectionHandler};
+
+pub struct AxonServer {
+    pub node_id: u64,
+    pub config: ServerConfig,
+    pub raft: Raft<MeshTypeConfig>,
+    pub state_machine: AxonStateMachine,
+    pub network_hub: Arc<MeshNetworkHub>,
+    pub auth_provider: Arc<AuthProvider>,
+    pub leader_timers: LeaderTimerLoop,
+    pub cancel_token: CancellationToken,
+    pub ht_addr: Option<SocketAddr>,
+    pub lb_addr: Option<SocketAddr>,
+    ht_handle: Option<tokio::task::JoinHandle<()>>,
+    lb_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl AxonServer {
+    pub async fn start(
+        config: ServerConfig,
+        hub: Option<MeshNetworkHub>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let node_id = config.node_id;
+
+        // 1. Auth Provider setup
+        let mut auth_provider = AuthProvider::new();
+        for p in &config.auth.providers {
+            if p.provider_type == "api_token" {
+                if let Some(ref tokens) = p.tokens {
+                    for t in tokens {
+                        auth_provider.add_static_token(
+                            &t.token,
+                            AuthIdentity {
+                                subject: t.subject.clone(),
+                                role: t.role.clone(),
+                            },
+                        );
+                    }
+                }
+            } else if p.provider_type == "jwt"
+                && let Some(ref secret) = p.secret
+            {
+                auth_provider.set_jwt_secret(secret.as_bytes());
+            }
+        }
+        let auth_provider = Arc::new(auth_provider);
+
+        // 2. ACL Engine setup
+        let mut acl_engine = AclEngine::new();
+        for acl in &config.acls {
+            let mut perms = Vec::new();
+            for p_str in &acl.permissions {
+                match p_str.to_lowercase().as_str() {
+                    "publish" => perms.push(Permission::Publish),
+                    "consume" => perms.push(Permission::Consume),
+                    "admin" => perms.push(Permission::Admin),
+                    _ => {}
+                }
+            }
+            acl_engine.add_rule(AclRule::new(&acl.role, perms, &acl.pattern));
+        }
+        let acl_engine = Arc::new(RwLock::new(acl_engine));
+
+        // 3. Queue Router setup
+        let mut router = QueueRouter::new();
+        for q in &config.queues {
+            let q_type = match q.queue_type.as_str() {
+                "pubsub" => QueueType::PubSub,
+                "single_consumer" => QueueType::SingleConsumer,
+                "multi_consumer" => QueueType::MultiConsumer,
+                _ => QueueType::PubSub,
+            };
+            let policy = match q.overflow_policy.as_str() {
+                "drop-oldest" => OverflowPolicy::DropOldest,
+                "drop-newest" => OverflowPolicy::DropNewest,
+                _ => OverflowPolicy::RejectPublish,
+            };
+
+            let mut qc = QueueConfig::new(&q.name, q_type).with_capacity(q.max_messages, policy);
+            qc.max_bytes = q.max_bytes;
+            if let Some(ref dlq) = q.dlq {
+                qc = qc.with_dlq(dlq);
+            }
+            let _ = router.create_queue(qc);
+        }
+        let router = Arc::new(RwLock::new(router));
+
+        // 4. Session Registry setup
+        let sessions = Arc::new(RwLock::new(SessionRegistry::new()));
+
+        // 5. State Machine setup
+        let state_machine = AxonStateMachine::new(router, sessions, acl_engine);
+
+        // 6. Mesh & Raft consensus setup
+        let mesh_hub = hub.unwrap_or_default();
+        let network_hub = Arc::new(mesh_hub.clone());
+
+        let raft_cfg = Config {
+            election_timeout_min: 100,
+            election_timeout_max: 200,
+            heartbeat_interval: 30,
+            ..Default::default()
+        };
+
+        let log_store = RaftLogStore::<MeshTypeConfig>::new();
+        let network = MeshNetworkFactory::new(mesh_hub.clone(), &config.cluster.secret);
+
+        let raft = Raft::new(
+            node_id,
+            Arc::new(raft_cfg),
+            network,
+            log_store,
+            state_machine.clone(),
+        )
+        .await?;
+
+        mesh_hub.register(node_id, raft.clone()).await;
+
+        // Auto-initialize cluster if no peers defined (standalone bootstrap)
+        if config.cluster.peers.is_empty() {
+            let mut members = BTreeMap::new();
+            members.insert(
+                node_id,
+                BasicNode {
+                    addr: config.cluster.listen_addr.clone(),
+                },
+            );
+            let _ = raft.initialize(members).await;
+        }
+
+        // 7. Leader Timers
+        let leader_timers = LeaderTimerLoop::new();
+        leader_timers.start(raft.clone(), 300);
+
+        // 8. Event Broadcast Channel
+        let (event_tx, _) = broadcast::channel::<BrokerEvent>(4096);
+
+        let context = ConnectionContext {
+            raft: raft.clone(),
+            network_hub: network_hub.clone(),
+            state_machine: state_machine.clone(),
+            auth_provider: auth_provider.clone(),
+            event_tx,
+            default_grace_period_ms: config
+                .connectors
+                .low_bandwidth
+                .as_ref()
+                .map(|c| c.default_grace_period_ms)
+                .unwrap_or(60_000),
+            max_grace_period_ms: 300_000,
+            default_lease_timeout_ms: 10_000,
+            default_max_retries: 3,
+        };
+
+        let cancel_token = CancellationToken::new();
+
+        // 9. Start High-Throughput Listener (if enabled)
+        let mut ht_addr = None;
+        let mut ht_handle = None;
+        if let Some(ref ht_cfg) = config.connectors.high_throughput
+            && ht_cfg.enabled
+        {
+            let listener = TcpListener::bind(&ht_cfg.listen_addr).await?;
+            let bound_addr = listener.local_addr()?;
+            ht_addr = Some(bound_addr);
+
+            let ctx = context.clone();
+            let token = cancel_token.clone();
+            let max_frame = ht_cfg.max_frame_size;
+
+            let handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = token.cancelled() => break,
+                        accept_res = listener.accept() => {
+                            match accept_res {
+                                Ok((stream, _)) => {
+                                    let h = ConnectionHandler::new(ctx.clone());
+                                    tokio::spawn(async move {
+                                        let _ = h.run(stream, max_frame, false).await;
+                                    });
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            });
+            ht_handle = Some(handle);
+        }
+
+        // 10. Start Low-Bandwidth Listener (if enabled)
+        let mut lb_addr = None;
+        let mut lb_handle = None;
+        if let Some(ref lb_cfg) = config.connectors.low_bandwidth
+            && lb_cfg.enabled
+        {
+            let listener = TcpListener::bind(&lb_cfg.listen_addr).await?;
+            let bound_addr = listener.local_addr()?;
+            lb_addr = Some(bound_addr);
+
+            let ctx = context.clone();
+            let token = cancel_token.clone();
+            let max_frame = lb_cfg.max_frame_size;
+            let nodelay = lb_cfg.tcp_nodelay;
+
+            let handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = token.cancelled() => break,
+                        accept_res = listener.accept() => {
+                            match accept_res {
+                                Ok((stream, _)) => {
+                                    let h = ConnectionHandler::new(ctx.clone());
+                                    tokio::spawn(async move {
+                                        let _ = h.run(stream, max_frame, nodelay).await;
+                                    });
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            });
+            lb_handle = Some(handle);
+        }
+
+        Ok(Self {
+            node_id,
+            config,
+            raft,
+            state_machine,
+            network_hub,
+            auth_provider,
+            leader_timers,
+            cancel_token,
+            ht_addr,
+            lb_addr,
+            ht_handle,
+            lb_handle,
+        })
+    }
+
+    pub async fn shutdown(&self) {
+        self.cancel_token.cancel();
+        self.leader_timers.stop();
+        if let Some(ref h) = self.ht_handle {
+            h.abort();
+        }
+        if let Some(ref h) = self.lb_handle {
+            h.abort();
+        }
+    }
+}

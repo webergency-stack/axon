@@ -1,0 +1,176 @@
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerConfig {
+    pub node_id: u64,
+    #[serde(default = "default_data_dir")]
+    pub data_dir: String,
+    pub cluster: ClusterConfig,
+    pub connectors: ConnectorsConfig,
+    #[serde(default)]
+    pub auth: AuthConfig,
+    #[serde(default)]
+    pub acls: Vec<AclConfig>,
+    #[serde(default)]
+    pub queues: Vec<QueueConfigEntry>,
+}
+
+fn default_data_dir() -> String {
+    "./data".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterConfig {
+    pub secret: String,
+    #[serde(default)]
+    pub peers: Vec<PeerConfig>,
+    pub listen_addr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerConfig {
+    pub node_id: u64,
+    pub addr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ConnectorsConfig {
+    pub high_throughput: Option<HighThroughputConfig>,
+    pub low_bandwidth: Option<LowBandwidthConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HighThroughputConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub listen_addr: String,
+    #[serde(default = "default_ht_max_frame")]
+    pub max_frame_size: usize,
+    #[serde(default = "default_true")]
+    pub batch_enabled: bool,
+    #[serde(default = "default_true")]
+    pub pipelining_enabled: bool,
+    #[serde(default = "default_auth_timeout")]
+    pub auth_timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LowBandwidthConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub listen_addr: String,
+    #[serde(default = "default_lb_max_frame")]
+    pub max_frame_size: usize,
+    #[serde(default = "default_true")]
+    pub tcp_nodelay: bool,
+    #[serde(default = "default_heartbeat_interval")]
+    pub heartbeat_interval_ms: u64,
+    #[serde(default = "default_heartbeat_timeout")]
+    pub heartbeat_timeout_ms: u64,
+    #[serde(default = "default_grace_period")]
+    pub default_grace_period_ms: u64,
+    #[serde(default = "default_auth_timeout")]
+    pub auth_timeout_ms: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_ht_max_frame() -> usize {
+    1024 * 1024
+}
+
+fn default_lb_max_frame() -> usize {
+    65536
+}
+
+fn default_heartbeat_interval() -> u64 {
+    5000
+}
+
+fn default_heartbeat_timeout() -> u64 {
+    15000
+}
+
+fn default_grace_period() -> u64 {
+    60000
+}
+
+fn default_auth_timeout() -> u64 {
+    5000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AuthConfig {
+    #[serde(default)]
+    pub providers: Vec<AuthProviderConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthProviderConfig {
+    #[serde(rename = "type")]
+    pub provider_type: String,
+    pub tokens: Option<Vec<TokenEntryConfig>>,
+    pub algorithm: Option<String>,
+    pub secret: Option<String>,
+    pub issuer: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenEntryConfig {
+    pub token: String,
+    pub role: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AclConfig {
+    pub role: String,
+    pub permissions: Vec<String>,
+    pub pattern: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueConfigEntry {
+    pub name: String,
+    pub queue_type: String,
+    #[serde(default = "default_storage_tier")]
+    pub storage_tier: String,
+    #[serde(default = "default_max_messages")]
+    pub max_messages: usize,
+    #[serde(default = "default_max_bytes")]
+    pub max_bytes: usize,
+    #[serde(default = "default_overflow_policy")]
+    pub overflow_policy: String,
+    pub lease_timeout_ms: Option<u64>,
+    pub max_retries: Option<u32>,
+    pub dlq: Option<String>,
+    pub retention_hours: Option<u64>,
+    pub ack_mode: Option<String>,
+}
+
+fn default_storage_tier() -> String {
+    "memory".to_string()
+}
+
+fn default_max_messages() -> usize {
+    50000
+}
+
+fn default_max_bytes() -> usize {
+    64 * 1024 * 1024
+}
+
+fn default_overflow_policy() -> String {
+    "reject-publish".to_string()
+}
+
+impl ServerConfig {
+    pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
+        let content = std::fs::read_to_string(path)?;
+        let config: Self = toml::from_str(&content)?;
+        Ok(config)
+    }
+}
