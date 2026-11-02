@@ -1,0 +1,349 @@
+use bytes::Bytes;
+
+use axon_engine::processor::pubsub::OverflowPolicy;
+use axon_engine::processor::work_queue::NackOutcome;
+use axon_engine::{
+    AclEngine, AclRule, AuthIdentity, AuthProvider, Permission, PubSubProcessor, QueueConfig,
+    QueueRouter, QueueRouterError, QueueType, SessionRegistry,
+};
+
+#[test]
+fn test_pubsub_wildcard_routing() {
+    let mut ps = PubSubProcessor::new();
+
+    ps.subscribe("sub-1", "sensors/+/temp");
+    ps.subscribe("sub-2", "sensors/#");
+    ps.subscribe("sub-3", "alerts/#");
+
+    let matched = ps.publish("sensors/kitchen/temp", Bytes::from("22.5C"), false);
+
+    assert!(matched.contains("sub-1"));
+    assert!(matched.contains("sub-2"));
+    assert!(!matched.contains("sub-3"));
+
+    // Deeper sub-topic: "sensors/kitchen/fridge/temp"
+    // "sensors/+/temp" should NOT match, but "sensors/#" SHOULD match
+    let matched_deep = ps.publish("sensors/kitchen/fridge/temp", Bytes::from("-4C"), false);
+    assert!(!matched_deep.contains("sub-1"));
+    assert!(matched_deep.contains("sub-2"));
+}
+
+#[test]
+fn test_pubsub_retained_messages() {
+    let mut ps = PubSubProcessor::new();
+
+    ps.publish("config/network", Bytes::from("dhcp=enabled"), true);
+
+    // Late subscriber subscribing to config/+ should immediately get the retained message
+    let retained = ps.subscribe("late-sub", "config/+");
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].0, "config/network");
+    assert_eq!(retained[0].1, Bytes::from("dhcp=enabled"));
+}
+
+#[test]
+fn test_single_consumer_lease_ack_nack_and_requeue() {
+    let mut router = QueueRouter::new();
+    let config = QueueConfig::new("jobs.orders", QueueType::SingleConsumer);
+    router.create_queue(config).unwrap();
+
+    // Publish 5 jobs
+    for i in 0..5 {
+        router
+            .publish_work_queue("jobs.orders", Bytes::from(format!("job-{}", i)))
+            .unwrap();
+    }
+
+    // Worker 1 claims 4 jobs
+    let mut leased = Vec::new();
+    for _ in 0..4 {
+        let item = router
+            .acquire_lease("jobs.orders", "worker-1", 1000, 5000)
+            .unwrap()
+            .unwrap();
+        leased.push(item);
+    }
+    assert_eq!(leased.len(), 4);
+
+    // ACK jobs 0, 1, 2
+    for item in &leased[0..3] {
+        assert!(
+            router
+                .ack("jobs.orders", item.message_id, "worker-1")
+                .unwrap()
+        );
+    }
+
+    // NACK job 3 (max_retries = 2, first attempt -> requeued)
+    let nack_res = router
+        .nack("jobs.orders", leased[3].message_id, "worker-1", 2)
+        .unwrap();
+    assert_eq!(nack_res, Some(NackOutcome::Requeued));
+
+    // Next worker should immediately acquire job 3 at the head of the queue
+    let reacquired = router
+        .acquire_lease("jobs.orders", "worker-2", 1050, 5000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reacquired.message_id, leased[3].message_id);
+    assert_eq!(reacquired.attempts, 2);
+}
+
+#[test]
+fn test_single_consumer_dlq_auto_routing() {
+    let mut router = QueueRouter::new();
+    let config =
+        QueueConfig::new("jobs.billing", QueueType::SingleConsumer).with_dlq("jobs.billing.dlq");
+    router.create_queue(config).unwrap();
+
+    // DLQ companion queue was auto-created
+    assert!(router.get_queue("jobs.billing.dlq").is_some());
+
+    // Publish a fragile job
+    router
+        .publish_work_queue("jobs.billing", Bytes::from("bad-payment-charge"))
+        .unwrap();
+
+    let job = router
+        .acquire_lease("jobs.billing", "worker-1", 1000, 5000)
+        .unwrap()
+        .unwrap();
+
+    // NACK with max_retries = 1 -> DeadLetter
+    let outcome = router
+        .nack("jobs.billing", job.message_id, "worker-1", 1)
+        .unwrap();
+    assert!(matches!(outcome, Some(NackOutcome::DeadLetter(_))));
+
+    // Verify job landed in companion DLQ
+    let dlq_job = router
+        .acquire_lease("jobs.billing.dlq", "dlq-inspector", 1010, 5000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(dlq_job.payload, Bytes::from("bad-payment-charge"));
+}
+
+#[test]
+fn test_multi_consumer_stream_independent_cursors_and_replay() {
+    let mut router = QueueRouter::new();
+    let config = QueueConfig::new("events.orders", QueueType::MultiConsumer);
+    router.create_queue(config).unwrap();
+
+    // Publish 100 events
+    for i in 0..100 {
+        router
+            .publish_stream("events.orders", Bytes::from(format!("order-{}", i)))
+            .unwrap();
+    }
+
+    // Group A reads 50 messages
+    let batch_a1 = router.fetch_stream("events.orders", "group-a", 50).unwrap();
+    assert_eq!(batch_a1.len(), 50);
+    assert_eq!(batch_a1[0].offset, 0);
+    assert_eq!(batch_a1[49].offset, 49);
+
+    // Group B reads 100 messages independently
+    let batch_b = router
+        .fetch_stream("events.orders", "group-b", 100)
+        .unwrap();
+    assert_eq!(batch_b.len(), 100);
+    assert_eq!(batch_b[99].offset, 99);
+
+    // Group A replays from offset 0
+    let replay_a = router
+        .fetch_stream_offset("events.orders", "group-a", 0, 10)
+        .unwrap();
+    assert_eq!(replay_a.len(), 10);
+    assert_eq!(replay_a[0].offset, 0);
+
+    // Group A continues live stream from cursor (offset 50)
+    let batch_a2 = router.fetch_stream("events.orders", "group-a", 50).unwrap();
+    assert_eq!(batch_a2.len(), 50);
+    assert_eq!(batch_a2[0].offset, 50);
+}
+
+#[test]
+fn test_queue_overflow_policies() {
+    // 1. RejectPublish
+    {
+        let mut router = QueueRouter::new();
+        let config = QueueConfig::new("q.reject", QueueType::SingleConsumer)
+            .with_capacity(3, OverflowPolicy::RejectPublish);
+        router.create_queue(config).unwrap();
+
+        for i in 0..3 {
+            router
+                .publish_work_queue("q.reject", Bytes::from(format!("m-{}", i)))
+                .unwrap();
+        }
+
+        let err = router
+            .publish_work_queue("q.reject", Bytes::from("m-4"))
+            .unwrap_err();
+        assert_eq!(err, QueueRouterError::CapacityReached { max: 3 });
+    }
+
+    // 2. DropNewest
+    {
+        let mut router = QueueRouter::new();
+        let config = QueueConfig::new("q.dropnew", QueueType::SingleConsumer)
+            .with_capacity(3, OverflowPolicy::DropNewest);
+        router.create_queue(config).unwrap();
+
+        for i in 0..3 {
+            router
+                .publish_work_queue("q.dropnew", Bytes::from(format!("m-{}", i)))
+                .unwrap();
+        }
+
+        let dropped = router
+            .publish_work_queue("q.dropnew", Bytes::from("m-4"))
+            .unwrap();
+        assert_eq!(dropped, u64::MAX);
+    }
+
+    // 3. DropOldest
+    {
+        let mut router = QueueRouter::new();
+        let config = QueueConfig::new("q.dropold", QueueType::SingleConsumer)
+            .with_capacity(3, OverflowPolicy::DropOldest);
+        router.create_queue(config).unwrap();
+
+        for i in 0..3 {
+            router
+                .publish_work_queue("q.dropold", Bytes::from(format!("m-{}", i)))
+                .unwrap();
+        }
+
+        // 4th message should evict message 0
+        router
+            .publish_work_queue("q.dropold", Bytes::from("m-3"))
+            .unwrap();
+
+        let item = router
+            .acquire_lease("q.dropold", "w1", 1000, 5000)
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.payload, Bytes::from("m-1")); // m-0 was evicted!
+    }
+}
+
+#[test]
+fn test_auth_and_acl_enforcement() {
+    let mut auth = AuthProvider::new();
+    auth.add_static_token(
+        "admin-secret-token",
+        AuthIdentity {
+            subject: "admin-user".into(),
+            role: "admin".into(),
+        },
+    );
+    auth.add_static_token(
+        "sensor-token",
+        AuthIdentity {
+            subject: "sensor-01".into(),
+            role: "device".into(),
+        },
+    );
+
+    let id = auth.authenticate_token("sensor-token").unwrap();
+    assert_eq!(id.subject, "sensor-01");
+    assert_eq!(id.role, "device");
+
+    let mut acl = AclEngine::new();
+    acl.add_rule(AclRule::new("admin", vec![Permission::Admin], "*"));
+    acl.add_rule(AclRule::new(
+        "device",
+        vec![Permission::Publish],
+        "sensors/#",
+    ));
+    acl.add_rule(AclRule::new("worker", vec![Permission::Consume], "jobs/*"));
+
+    assert!(acl.is_authorized("admin", Permission::Publish, "anything"));
+    assert!(acl.is_authorized("device", Permission::Publish, "sensors/kitchen/temp"));
+    assert!(!acl.is_authorized("device", Permission::Consume, "sensors/kitchen/temp"));
+    assert!(!acl.is_authorized("device", Permission::Publish, "jobs/billing"));
+    assert!(acl.is_authorized("worker", Permission::Consume, "jobs/billing"));
+}
+
+#[test]
+fn test_jwt_authentication_valid_and_expired() {
+    let mut auth = AuthProvider::new();
+    let secret = b"my-secure-jwt-secret-at-least-32-bytes";
+    auth.set_jwt_secret(secret);
+
+    // Create valid JWT with exp in the future
+    let claims = axon_engine::auth::Claims {
+        sub: "device-9".to_string(),
+        role: "sensor".to_string(),
+        exp: Some(2500000000), // Far in future
+        iss: Some("axon-auth".to_string()),
+    };
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(secret),
+    )
+    .unwrap();
+
+    let id = auth.authenticate_jwt(&token).unwrap();
+    assert_eq!(id.subject, "device-9");
+    assert_eq!(id.role, "sensor");
+
+    // Create expired JWT
+    let expired_claims = axon_engine::auth::Claims {
+        sub: "device-old".to_string(),
+        role: "sensor".to_string(),
+        exp: Some(1000000000), // Far in past
+        iss: Some("axon-auth".to_string()),
+    };
+    let expired_token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &expired_claims,
+        &jsonwebtoken::EncodingKey::from_secret(secret),
+    )
+    .unwrap();
+
+    let err = auth.authenticate_jwt(&expired_token).unwrap_err();
+    assert!(matches!(err, axon_engine::AuthError::Jwt(_)));
+}
+
+#[test]
+fn test_session_grace_period_missed_message_drain_and_expiry() {
+    let mut registry = SessionRegistry::new();
+
+    // Register session with 5000ms grace
+    let (token, epoch1) = registry.register_session("device-7", 5000, 10000);
+    assert_eq!(epoch1, 1);
+
+    // Client disconnects at t=1000
+    registry.disconnect_session("device-7", 1000).unwrap();
+
+    // Broker buffers 3 missed messages while disconnected
+    registry.buffer_missed_message("device-7", Bytes::from("msg-1"));
+    registry.buffer_missed_message("device-7", Bytes::from("msg-2"));
+    registry.buffer_missed_message("device-7", Bytes::from("msg-3"));
+
+    // Client reconnects at t=3000 (within grace period)
+    let (missed, overflow, new_token, epoch2) =
+        registry.resume_session("device-7", &token, 3000).unwrap();
+
+    assert_eq!(missed.len(), 3);
+    assert_eq!(missed[0], Bytes::from("msg-1"));
+    assert_eq!(missed[2], Bytes::from("msg-3"));
+    assert!(!overflow);
+    assert_eq!(epoch2, 2); // Monotonic epoch incremented
+
+    // Client disconnects again at t=4000
+    registry.disconnect_session("device-7", 4000).unwrap();
+
+    // 6000ms elapse -> deadline was 9000ms, current is 10500ms
+    let expired = registry.expire_sessions(10500);
+    assert_eq!(expired, vec!["device-7"]);
+
+    // Attempting to resume after expiry returns SessionExpired
+    let err = registry
+        .resume_session("device-7", &new_token, 10600)
+        .unwrap_err();
+    assert_eq!(err, axon_engine::SessionError::SessionExpired);
+}
