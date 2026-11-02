@@ -3,6 +3,7 @@ members = [
     "crates/axon-protocol",
     "crates/axon-storage",
     "crates/axon-engine",
+    "crates/axon-mesh",
 ]
 resolver = "2"
 
@@ -16,6 +17,7 @@ license = "MIT OR Apache-2.0"
 axon-protocol = { path = "crates/axon-protocol" }
 axon-storage = { path = "crates/axon-storage" }
 axon-engine = { path = "crates/axon-engine" }
+axon-mesh = { path = "crates/axon-mesh" }
 tokio = { version = "1.43", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 bytes = { version = "1.10", features = ["serde"] }
