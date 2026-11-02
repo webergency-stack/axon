@@ -233,18 +233,9 @@ fn test_auth_and_acl_enforcement() {
     let mut auth = AuthProvider::new();
     auth.add_static_token(
         "admin-secret-token",
-        AuthIdentity {
-            subject: "admin-user".into(),
-            role: "admin".into(),
-        },
+        AuthIdentity::new("admin-user", "admin"),
     );
-    auth.add_static_token(
-        "sensor-token",
-        AuthIdentity {
-            subject: "sensor-01".into(),
-            role: "device".into(),
-        },
-    );
+    auth.add_static_token("sensor-token", AuthIdentity::new("sensor-01", "device"));
 
     let id = auth.authenticate_token("sensor-token").unwrap();
     assert_eq!(id.subject, "sensor-01");
@@ -275,7 +266,9 @@ fn test_jwt_authentication_valid_and_expired() {
     // Create valid JWT with exp in the future
     let claims = axon_engine::auth::Claims {
         sub: "device-9".to_string(),
-        role: "sensor".to_string(),
+        role: Some("sensor".to_string()),
+        roles: None,
+        tenant_id: None,
         exp: Some(2500000000), // Far in future
         iss: Some("axon-auth".to_string()),
     };
@@ -293,7 +286,9 @@ fn test_jwt_authentication_valid_and_expired() {
     // Create expired JWT
     let expired_claims = axon_engine::auth::Claims {
         sub: "device-old".to_string(),
-        role: "sensor".to_string(),
+        role: Some("sensor".to_string()),
+        roles: None,
+        tenant_id: None,
         exp: Some(1000000000), // Far in past
         iss: Some("axon-auth".to_string()),
     };
@@ -452,4 +447,162 @@ fn test_work_queue_priority_ordering() {
         .unwrap();
     assert_eq!(item5.payload, Bytes::from("low-1"));
     assert_eq!(item5.priority, 0);
+}
+
+#[test]
+fn test_multitenant_acl_isolation() {
+    let mut acl = AclEngine::new();
+
+    // 1. Acme tenant rules
+    acl.add_rule(AclRule::new_tenant(
+        "acme",
+        "worker",
+        vec![Permission::Consume, Permission::Acknowledge],
+        "jobs/*",
+    ));
+    acl.add_rule(AclRule::new_tenant(
+        "acme",
+        "producer",
+        vec![Permission::Publish],
+        "events/*",
+    ));
+
+    // 2. Globex tenant rules
+    acl.add_rule(AclRule::new_tenant(
+        "globex",
+        "worker",
+        vec![Permission::Consume],
+        "alerts/*",
+    ));
+
+    // 3. SuperAdmin rule
+    acl.add_rule(AclRule::new_tenant(
+        "*",
+        "admin",
+        vec![Permission::Admin],
+        "*",
+    ));
+
+    let acme_worker = vec!["worker".to_string()];
+    let acme_producer = vec!["producer".to_string()];
+    let globex_worker = vec!["worker".to_string()];
+    let super_admin = vec!["admin".to_string()];
+
+    // Acme worker can consume Acme jobs
+    assert!(acl.is_authorized_tenant(
+        "acme",
+        &acme_worker,
+        Permission::Consume,
+        "acme/jobs/billing"
+    ));
+    assert!(acl.is_authorized_tenant("acme", &acme_worker, Permission::Consume, "jobs/billing"));
+
+    // Acme worker CANNOT consume Globex alerts
+    assert!(!acl.is_authorized_tenant(
+        "acme",
+        &acme_worker,
+        Permission::Consume,
+        "globex/alerts/fire"
+    ));
+
+    // Acme worker CANNOT publish to Acme events (only producer can)
+    assert!(!acl.is_authorized_tenant(
+        "acme",
+        &acme_worker,
+        Permission::Publish,
+        "acme/events/order"
+    ));
+    assert!(acl.is_authorized_tenant(
+        "acme",
+        &acme_producer,
+        Permission::Publish,
+        "acme/events/order"
+    ));
+
+    // Globex worker CANNOT access Acme jobs
+    assert!(!acl.is_authorized_tenant(
+        "globex",
+        &globex_worker,
+        Permission::Consume,
+        "acme/jobs/billing"
+    ));
+    assert!(acl.is_authorized_tenant(
+        "globex",
+        &globex_worker,
+        Permission::Consume,
+        "globex/alerts/fire"
+    ));
+
+    // SuperAdmin can access any resource in any tenant
+    assert!(acl.is_authorized_tenant("*", &super_admin, Permission::Publish, "acme/jobs/billing"));
+    assert!(acl.is_authorized_tenant("*", &super_admin, Permission::Consume, "globex/alerts/fire"));
+}
+
+#[test]
+fn test_quota_manager_enforcement() {
+    use axon_engine::quotas::{QuotaError, QuotaManager, TenantQuotas};
+
+    let mut qm = QuotaManager::new();
+    qm.set_tenant_quotas(
+        "tenant-a",
+        TenantQuotas {
+            max_queues: 2,
+            max_storage_bytes: 500,
+            max_publish_rate_bytes_per_sec: 1000,
+            max_connections: 2,
+            max_inflight_leases: 10,
+        },
+    );
+
+    // 1. Connection limit
+    assert!(qm.check_connection_limit("tenant-a").is_ok());
+    qm.record_connection_opened("tenant-a");
+    assert!(qm.check_connection_limit("tenant-a").is_ok());
+    qm.record_connection_opened("tenant-a");
+    // 3rd connection exceeds limit of 2
+    assert_eq!(
+        qm.check_connection_limit("tenant-a"),
+        Err(QuotaError::ConnectionLimitExceeded {
+            tenant: "tenant-a".into(),
+            max: 2,
+        })
+    );
+    qm.record_connection_closed("tenant-a");
+    assert!(qm.check_connection_limit("tenant-a").is_ok());
+
+    // 2. Storage quota
+    assert!(qm.check_storage_quota("tenant-a", 300).is_ok());
+    qm.record_storage_delta("tenant-a", 400);
+    // 400 + 200 = 600 > 500 max
+    assert_eq!(
+        qm.check_storage_quota("tenant-a", 200),
+        Err(QuotaError::StorageQuotaExceeded {
+            tenant: "tenant-a".into(),
+            max_bytes: 500,
+        })
+    );
+    qm.record_storage_delta("tenant-a", -200); // usage down to 200
+    assert!(qm.check_storage_quota("tenant-a", 200).is_ok());
+
+    // 3. Queue count limit
+    assert!(qm.check_queue_limit("tenant-a", 1).is_ok());
+    assert_eq!(
+        qm.check_queue_limit("tenant-a", 2),
+        Err(QuotaError::QueueLimitReached {
+            tenant: "tenant-a".into(),
+            max: 2,
+        })
+    );
+
+    // 4. Rate limiter (burst limit)
+    // 1000 bytes available in bucket initially
+    assert!(qm.check_publish_rate("tenant-a", 600).is_ok());
+    // 400 remaining, trying to consume 500 fails
+    assert_eq!(
+        qm.check_publish_rate("tenant-a", 500),
+        Err(QuotaError::RateLimitExceeded {
+            tenant: "tenant-a".into(),
+            max_bytes_per_sec: 1000,
+        })
+    );
 }

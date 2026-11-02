@@ -8,7 +8,8 @@ use openraft::{EntryPayload, LogId, RaftLogId, StorageError, StoredMembership};
 
 use axon_engine::processor::pubsub::OverflowPolicy;
 use axon_engine::{
-    AclEngine, AclRule, Permission, QueueConfig, QueueRouter, QueueType, SessionRegistry,
+    AclEngine, AclRule, Permission, QueueConfig, QueueRouter, QueueType, QuotaManager,
+    SessionRegistry,
 };
 
 use crate::types::{MeshCommand, MeshResponse, MeshTypeConfig};
@@ -43,6 +44,7 @@ pub struct AxonStateMachine {
     router: Arc<RwLock<QueueRouter>>,
     sessions: Arc<RwLock<SessionRegistry>>,
     acls: Arc<RwLock<AclEngine>>,
+    quotas: Arc<RwLock<QuotaManager>>,
     last_applied_log: Arc<RwLock<Option<LogId<u64>>>>,
     last_membership: Arc<RwLock<StoredMembership<u64, openraft::BasicNode>>>,
     current_snapshot: Arc<RwLock<Option<Snapshot<MeshTypeConfig>>>>,
@@ -54,6 +56,7 @@ impl Default for AxonStateMachine {
             Arc::new(RwLock::new(QueueRouter::new())),
             Arc::new(RwLock::new(SessionRegistry::new())),
             Arc::new(RwLock::new(AclEngine::new())),
+            Arc::new(RwLock::new(QuotaManager::new())),
         )
     }
 }
@@ -63,11 +66,13 @@ impl AxonStateMachine {
         router: Arc<RwLock<QueueRouter>>,
         sessions: Arc<RwLock<SessionRegistry>>,
         acls: Arc<RwLock<AclEngine>>,
+        quotas: Arc<RwLock<QuotaManager>>,
     ) -> Self {
         Self {
             router,
             sessions,
             acls,
+            quotas,
             last_applied_log: Arc::new(RwLock::new(None)),
             last_membership: Arc::new(RwLock::new(StoredMembership::default())),
             current_snapshot: Arc::new(RwLock::new(None)),
@@ -84,6 +89,10 @@ impl AxonStateMachine {
 
     pub fn acls(&self) -> &Arc<RwLock<AclEngine>> {
         &self.acls
+    }
+
+    pub fn quotas(&self) -> &Arc<RwLock<QuotaManager>> {
+        &self.quotas
     }
 
     pub async fn apply_command(&self, cmd: MeshCommand) -> MeshResponse {
@@ -362,27 +371,37 @@ impl AxonStateMachine {
             }
 
             MeshCommand::UpsertAcl {
+                tenant_id,
                 role,
                 permissions,
                 pattern,
             } => {
                 let mut perms = Vec::new();
                 for p in permissions {
-                    match p.to_lowercase().as_str() {
-                        "publish" => perms.push(Permission::Publish),
-                        "consume" => perms.push(Permission::Consume),
-                        "admin" => perms.push(Permission::Admin),
-                        _ => {}
+                    if let Some(perm) = Permission::from_str_name(&p) {
+                        perms.push(perm);
                     }
                 }
                 let mut acls = self.acls.write().await;
-                acls.add_rule(AclRule::new(role, perms, pattern));
+                acls.add_rule(AclRule::new_tenant(tenant_id, role, perms, pattern));
                 MeshResponse::Ok
             }
 
             MeshCommand::DeleteAcl { role } => {
                 let mut acls = self.acls.write().await;
                 let _ = acls.remove_rules_for_role(&role);
+                MeshResponse::Ok
+            }
+
+            MeshCommand::DeleteTenantAcl { tenant_id } => {
+                let mut acls = self.acls.write().await;
+                let _ = acls.remove_rules_for_tenant(&tenant_id);
+                MeshResponse::Ok
+            }
+
+            MeshCommand::UpsertTenantQuotas { tenant_id, quotas } => {
+                let mut qm = self.quotas.write().await;
+                qm.set_tenant_quotas(&tenant_id, quotas);
                 MeshResponse::Ok
             }
         }

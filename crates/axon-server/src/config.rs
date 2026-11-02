@@ -14,6 +14,8 @@ pub struct ServerConfig {
     pub acls: Vec<AclConfig>,
     #[serde(default)]
     pub queues: Vec<QueueConfigEntry>,
+    #[serde(default)]
+    pub tenants: Vec<TenantEntryConfig>,
 }
 
 fn default_data_dir() -> String {
@@ -157,13 +159,65 @@ pub struct TokenEntryConfig {
     pub token: String,
     pub role: String,
     pub subject: String,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub roles: Option<Vec<String>>,
+}
+
+impl TokenEntryConfig {
+    pub fn new(
+        token: impl Into<String>,
+        role: impl Into<String>,
+        subject: impl Into<String>,
+    ) -> Self {
+        Self {
+            token: token.into(),
+            role: role.into(),
+            subject: subject.into(),
+            tenant_id: None,
+            roles: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AclConfig {
+    #[serde(default)]
+    pub tenant_id: Option<String>,
     pub role: String,
     pub permissions: Vec<String>,
     pub pattern: String,
+}
+
+impl AclConfig {
+    pub fn new(
+        role: impl Into<String>,
+        permissions: Vec<String>,
+        pattern: impl Into<String>,
+    ) -> Self {
+        Self {
+            tenant_id: None,
+            role: role.into(),
+            permissions,
+            pattern: pattern.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TenantEntryConfig {
+    pub name: String,
+    #[serde(default)]
+    pub max_queues: Option<usize>,
+    #[serde(default)]
+    pub max_storage_bytes: Option<usize>,
+    #[serde(default)]
+    pub max_publish_rate_bytes_per_sec: Option<u64>,
+    #[serde(default)]
+    pub max_connections: Option<usize>,
+    #[serde(default)]
+    pub max_inflight_leases: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

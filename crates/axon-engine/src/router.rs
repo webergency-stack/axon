@@ -140,6 +140,10 @@ impl QueueRouter {
         self.queues.get_mut(name)
     }
 
+    pub fn queue_names(&self) -> impl Iterator<Item = &String> {
+        self.queues.keys()
+    }
+
     pub fn publish_pubsub(
         &mut self,
         queue_name: &str,

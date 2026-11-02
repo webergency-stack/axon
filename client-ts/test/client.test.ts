@@ -329,6 +329,53 @@ async function runTestSuite(): Promise<void>
         }
         console.log( '  -> WebSocket Gateway publish & subscribe PASSED' );
 
+        // -------------------------------------------------------------
+        // TEST 7: Multi-Tenancy & Tenant Quotas
+        // -------------------------------------------------------------
+        console.log( 'TEST 7: Multi-Tenancy & Tenant Quotas' );
+
+        // 7a. Set tenant quotas for tenant 'tenant-a'
+        await client.admin.setTenantQuotas( 'tenant-a', {
+            maxConnections : 1,
+            maxQueues      : 5
+        });
+
+        // 7b. Connect as tenant-a
+        const tenantAClient1 = new AxonClient({
+            port     : 8884,
+            token    : 'dev-admin-token-12345',
+            tenantId : 'tenant-a'
+        });
+        await tenantAClient1.connect();
+
+        // 7c. Second connection under tenant-a must fail due to maxConnections: 1 quota
+        const tenantAClient2 = new AxonClient({
+            port     : 8884,
+            token    : 'dev-admin-token-12345',
+            tenantId : 'tenant-a'
+        });
+
+        let quotaRejected = false;
+        try
+        {
+            await tenantAClient2.connect();
+        }
+        catch( err: any )
+        {
+            if( err.message.includes( 'Quota error' ))
+            {
+                quotaRejected = true;
+            }
+        }
+
+        if( !quotaRejected )
+        {
+            throw new Error( 'Expected tenant connection quota to reject 2nd connection' );
+        }
+        console.log( '  -> Tenant connection limit quota PASSED' );
+
+        await tenantAClient1.disconnect();
+
         await client.disconnect();
         console.log( '\nALL TESTS PASSED SUCCESSFULLY!' );
     }

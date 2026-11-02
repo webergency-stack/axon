@@ -75,30 +75,19 @@ async fn create_test_server_with_tls(
             }),
             tls,
         },
+        tenants: Vec::new(),
         auth: AuthConfig {
             providers: vec![AuthProviderConfig {
                 provider_type: "api_token".into(),
                 tokens: Some(vec![
-                    TokenEntryConfig {
-                        token: "admin-token-secret".into(),
-                        role: "admin".into(),
-                        subject: "admin-operator".into(),
-                    },
-                    TokenEntryConfig {
-                        token: "device-token-secret".into(),
-                        role: "device".into(),
-                        subject: "device-7".into(),
-                    },
-                    TokenEntryConfig {
-                        token: "worker-readonly-token".into(),
-                        role: "worker-readonly".into(),
-                        subject: "worker-readonly".into(),
-                    },
-                    TokenEntryConfig {
-                        token: "worker-billing-token".into(),
-                        role: "worker".into(),
-                        subject: "worker-billing".into(),
-                    },
+                    TokenEntryConfig::new("admin-token-secret", "admin", "admin-operator"),
+                    TokenEntryConfig::new("device-token-secret", "device", "device-7"),
+                    TokenEntryConfig::new(
+                        "worker-readonly-token",
+                        "worker-readonly",
+                        "worker-readonly",
+                    ),
+                    TokenEntryConfig::new("worker-billing-token", "worker", "worker-billing"),
                 ]),
                 algorithm: None,
                 secret: None,
@@ -106,31 +95,19 @@ async fn create_test_server_with_tls(
             }],
         },
         acls: vec![
-            AclConfig {
-                role: "admin".into(),
-                permissions: vec!["admin".into(), "publish".into(), "consume".into()],
-                pattern: "*".into(),
-            },
-            AclConfig {
-                role: "device".into(),
-                permissions: vec!["publish".into(), "consume".into()],
-                pattern: "sensors/#".into(),
-            },
-            AclConfig {
-                role: "device".into(),
-                permissions: vec!["publish".into(), "consume".into()],
-                pattern: "iot/#".into(),
-            },
-            AclConfig {
-                role: "worker-readonly".into(),
-                permissions: vec!["consume".into()],
-                pattern: "orders.stream".into(),
-            },
-            AclConfig {
-                role: "worker".into(),
-                permissions: vec!["publish".into(), "consume".into()],
-                pattern: "jobs.*".into(),
-            },
+            AclConfig::new(
+                "admin",
+                vec!["admin".into(), "publish".into(), "consume".into()],
+                "*",
+            ),
+            AclConfig::new(
+                "device",
+                vec!["publish".into(), "consume".into()],
+                "sensors/#",
+            ),
+            AclConfig::new("device", vec!["publish".into(), "consume".into()], "iot/#"),
+            AclConfig::new("worker-readonly", vec!["consume".into()], "orders.stream"),
+            AclConfig::new("worker", vec!["publish".into(), "consume".into()], "jobs.*"),
         ],
         queues: vec![
             QueueConfigEntry {
@@ -1220,6 +1197,364 @@ async fn test_ae8_mtls_authentication_and_enforcement() {
         } else {
             panic!("Expected StandardFrame AuthOk, got: {:?}", auth_resp);
         }
+    }
+
+    server.shutdown().await;
+}
+
+async fn create_multitenant_test_server(node_id: u64, hub: MeshNetworkHub) -> AxonServer {
+    use axon_server::config::TenantEntryConfig;
+    let config = ServerConfig {
+        node_id,
+        data_dir: format!("./target/test-data/node-{}", node_id),
+        cluster: ClusterConfig {
+            secret: "test-cluster-secret-32-bytes-long".into(),
+            peers: vec![],
+            listen_addr: format!("127.0.0.1:930{}", node_id),
+        },
+        connectors: ConnectorsConfig {
+            high_throughput: Some(HighThroughputConfig {
+                enabled: true,
+                listen_addr: "127.0.0.1:0".into(),
+                max_frame_size: 1048576,
+                batch_enabled: true,
+                pipelining_enabled: true,
+                auth_timeout_ms: 5000,
+                tls: None,
+            }),
+            low_bandwidth: None,
+            websocket: None,
+            tls: None,
+        },
+        tenants: vec![
+            TenantEntryConfig {
+                name: "acme".into(),
+                max_queues: Some(2),
+                max_storage_bytes: Some(10 * 1024 * 1024),
+                max_publish_rate_bytes_per_sec: Some(500_000),
+                max_connections: Some(2),
+                max_inflight_leases: Some(10),
+            },
+            TenantEntryConfig {
+                name: "globex".into(),
+                max_queues: Some(5),
+                max_storage_bytes: Some(10 * 1024 * 1024),
+                max_publish_rate_bytes_per_sec: Some(500_000),
+                max_connections: Some(5),
+                max_inflight_leases: Some(10),
+            },
+        ],
+        auth: AuthConfig {
+            providers: vec![AuthProviderConfig {
+                provider_type: "api_token".into(),
+                tokens: Some(vec![
+                    TokenEntryConfig {
+                        token: "admin-token-secret".into(),
+                        role: "admin".into(),
+                        subject: "admin-operator".into(),
+                        tenant_id: Some("default".into()),
+                        roles: Some(vec!["admin".into()]),
+                    },
+                    TokenEntryConfig {
+                        token: "acme-admin-token".into(),
+                        role: "tenant-admin".into(),
+                        subject: "acme-admin".into(),
+                        tenant_id: Some("acme".into()),
+                        roles: Some(vec!["tenant-admin".into()]),
+                    },
+                    TokenEntryConfig {
+                        token: "acme-worker-token".into(),
+                        role: "worker".into(),
+                        subject: "acme-worker".into(),
+                        tenant_id: Some("acme".into()),
+                        roles: Some(vec!["worker".into()]),
+                    },
+                    TokenEntryConfig {
+                        token: "globex-worker-token".into(),
+                        role: "worker".into(),
+                        subject: "globex-worker".into(),
+                        tenant_id: Some("globex".into()),
+                        roles: Some(vec!["worker".into()]),
+                    },
+                ]),
+                algorithm: None,
+                secret: None,
+                issuer: None,
+            }],
+        },
+        acls: vec![
+            AclConfig {
+                tenant_id: Some("*".into()),
+                role: "admin".into(),
+                permissions: vec!["admin".into(), "publish".into(), "consume".into()],
+                pattern: "*".into(),
+            },
+            AclConfig {
+                tenant_id: Some("acme".into()),
+                role: "tenant-admin".into(),
+                permissions: vec![
+                    "tenant-admin".into(),
+                    "queue-create".into(),
+                    "queue-delete".into(),
+                    "publish".into(),
+                    "consume".into(),
+                ],
+                pattern: "*".into(),
+            },
+            AclConfig {
+                tenant_id: Some("acme".into()),
+                role: "worker".into(),
+                permissions: vec!["publish".into(), "consume".into(), "acknowledge".into()],
+                pattern: "*".into(),
+            },
+            AclConfig {
+                tenant_id: Some("globex".into()),
+                role: "worker".into(),
+                permissions: vec!["publish".into(), "consume".into(), "acknowledge".into()],
+                pattern: "*".into(),
+            },
+        ],
+        queues: vec![],
+    };
+
+    AxonServer::start(config, Some(hub)).await.unwrap()
+}
+
+#[tokio::test]
+async fn test_ae9_multitenancy_rbac_and_quotas() {
+    let hub = MeshNetworkHub::new();
+    let server = create_multitenant_test_server(50, hub).await;
+
+    let mut members = BTreeMap::new();
+    members.insert(
+        50,
+        BasicNode {
+            addr: "127.0.0.1:93050".into(),
+        },
+    );
+    let _ = server.raft.initialize(members).await;
+    sleep(Duration::from_millis(200)).await;
+
+    let ht_addr = server.ht_addr().unwrap();
+
+    // 1. Acme Admin creates queues and hits queue limit quota (max 2)
+    {
+        let stream = TcpStream::connect(ht_addr).await.unwrap();
+        let mut framed = Framed::new(stream, AxonFrameCodec::new(1048576));
+
+        // Auth as acme tenant admin
+        let auth_payload = serde_json::json!({
+            "token": "acme-admin-token"
+        });
+        framed
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::Auth,
+                1,
+                Bytes::from(serde_json::to_vec(&auth_payload).unwrap()),
+            )))
+            .await
+            .unwrap();
+        let resp = framed.next().await.unwrap().unwrap();
+        assert!(matches!(resp, AxonFrame::Standard(ref f) if f.opcode == StandardOpcode::AuthOk));
+
+        // Create 1st queue: "tasks"
+        let create_q1 = serde_json::json!({
+            "action": "create_queue",
+            "name": "tasks",
+            "queue_type": "single-consumer"
+        });
+        framed
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::Admin,
+                2,
+                Bytes::from(serde_json::to_vec(&create_q1).unwrap()),
+            )))
+            .await
+            .unwrap();
+        let resp = framed.next().await.unwrap().unwrap();
+        assert!(matches!(resp, AxonFrame::Standard(ref f) if f.opcode == StandardOpcode::AdminOk));
+
+        // Create 2nd queue: "events"
+        let create_q2 = serde_json::json!({
+            "action": "create_queue",
+            "name": "events",
+            "queue_type": "single-consumer"
+        });
+        framed
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::Admin,
+                3,
+                Bytes::from(serde_json::to_vec(&create_q2).unwrap()),
+            )))
+            .await
+            .unwrap();
+        let resp = framed.next().await.unwrap().unwrap();
+        assert!(matches!(resp, AxonFrame::Standard(ref f) if f.opcode == StandardOpcode::AdminOk));
+
+        // Create 3rd queue: "overflow" -> should exceed max_queues (2)
+        let create_q3 = serde_json::json!({
+            "action": "create_queue",
+            "name": "overflow",
+            "queue_type": "single-consumer"
+        });
+        framed
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::Admin,
+                4,
+                Bytes::from(serde_json::to_vec(&create_q3).unwrap()),
+            )))
+            .await
+            .unwrap();
+        let resp = framed.next().await.unwrap().unwrap();
+        if let AxonFrame::Standard(f) = resp {
+            assert_eq!(f.opcode, StandardOpcode::Error);
+            let err_msg = String::from_utf8_lossy(&f.payload);
+            assert!(err_msg.contains("Quota error"));
+        } else {
+            panic!("Expected Error frame for queue quota overflow");
+        }
+    }
+
+    // 2. Cross-tenant isolation: Acme worker publishes to "tasks", Globex worker cannot access it
+    {
+        // Acme worker publishes to "tasks"
+        let stream = TcpStream::connect(ht_addr).await.unwrap();
+        let mut framed = Framed::new(stream, AxonFrameCodec::new(1048576));
+
+        let auth_payload = serde_json::json!({ "token": "acme-worker-token" });
+        framed
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::Auth,
+                10,
+                Bytes::from(serde_json::to_vec(&auth_payload).unwrap()),
+            )))
+            .await
+            .unwrap();
+        let _ = framed.next().await.unwrap().unwrap();
+
+        // Publish to "tasks"
+        let pub_payload = serde_json::json!({
+            "queue": "tasks",
+            "data": "acme secret payload"
+        });
+        framed
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::Publish,
+                11,
+                Bytes::from(serde_json::to_vec(&pub_payload).unwrap()),
+            )))
+            .await
+            .unwrap();
+        let resp = framed.next().await.unwrap().unwrap();
+        assert!(matches!(resp, AxonFrame::Standard(ref f) if f.opcode == StandardOpcode::PubAck));
+
+        // Globex worker attempts to publish directly to "acme/tasks"
+        let globex_stream = TcpStream::connect(ht_addr).await.unwrap();
+        let mut globex_framed = Framed::new(globex_stream, AxonFrameCodec::new(1048576));
+
+        let globex_auth = serde_json::json!({ "token": "globex-worker-token" });
+        globex_framed
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::Auth,
+                20,
+                Bytes::from(serde_json::to_vec(&globex_auth).unwrap()),
+            )))
+            .await
+            .unwrap();
+        let _ = globex_framed.next().await.unwrap().unwrap();
+
+        let illicit_pub = serde_json::json!({
+            "queue": "acme/tasks",
+            "data": "globex illicit message"
+        });
+        globex_framed
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::Publish,
+                21,
+                Bytes::from(serde_json::to_vec(&illicit_pub).unwrap()),
+            )))
+            .await
+            .unwrap();
+        let resp = globex_framed.next().await.unwrap().unwrap();
+        if let AxonFrame::Standard(f) = resp {
+            assert_eq!(f.opcode, StandardOpcode::Error);
+            let err_msg = String::from_utf8_lossy(&f.payload);
+            assert!(err_msg.contains("Unauthorized"));
+        } else {
+            panic!("Expected Unauthorized Error for cross-tenant publish");
+        }
+    }
+
+    // 3. Tenant Connection Limit Quota enforcement (Acme max_connections = 2)
+    {
+        // Conn 1
+        let s1 = TcpStream::connect(ht_addr).await.unwrap();
+        let mut f1 = Framed::new(s1, AxonFrameCodec::new(1048576));
+        f1.send(AxonFrame::Standard(StandardFrame::new(
+            StandardOpcode::Auth,
+            1,
+            Bytes::from(
+                serde_json::to_vec(&serde_json::json!({ "token": "acme-worker-token" })).unwrap(),
+            ),
+        )))
+        .await
+        .unwrap();
+        let r1 = f1.next().await.unwrap().unwrap();
+        assert!(matches!(r1, AxonFrame::Standard(ref f) if f.opcode == StandardOpcode::AuthOk));
+
+        // Conn 2
+        let s2 = TcpStream::connect(ht_addr).await.unwrap();
+        let mut f2 = Framed::new(s2, AxonFrameCodec::new(1048576));
+        f2.send(AxonFrame::Standard(StandardFrame::new(
+            StandardOpcode::Auth,
+            2,
+            Bytes::from(
+                serde_json::to_vec(&serde_json::json!({ "token": "acme-worker-token" })).unwrap(),
+            ),
+        )))
+        .await
+        .unwrap();
+        let r2 = f2.next().await.unwrap().unwrap();
+        assert!(matches!(r2, AxonFrame::Standard(ref f) if f.opcode == StandardOpcode::AuthOk));
+
+        // Conn 3 -> exceeds max_connections (2)
+        let s3 = TcpStream::connect(ht_addr).await.unwrap();
+        let mut f3 = Framed::new(s3, AxonFrameCodec::new(1048576));
+        f3.send(AxonFrame::Standard(StandardFrame::new(
+            StandardOpcode::Auth,
+            3,
+            Bytes::from(
+                serde_json::to_vec(&serde_json::json!({ "token": "acme-worker-token" })).unwrap(),
+            ),
+        )))
+        .await
+        .unwrap();
+        let r3 = f3.next().await.unwrap().unwrap();
+        if let AxonFrame::Standard(f) = r3 {
+            assert_eq!(f.opcode, StandardOpcode::Error);
+            let err_msg = String::from_utf8_lossy(&f.payload);
+            assert!(err_msg.contains("Quota error"));
+        } else {
+            panic!("Expected Quota error on connection limit exceeded");
+        }
+
+        // Drop conn 1 and verify a new connection can now be accepted
+        drop(f1);
+        sleep(Duration::from_millis(50)).await;
+
+        let s4 = TcpStream::connect(ht_addr).await.unwrap();
+        let mut f4 = Framed::new(s4, AxonFrameCodec::new(1048576));
+        f4.send(AxonFrame::Standard(StandardFrame::new(
+            StandardOpcode::Auth,
+            4,
+            Bytes::from(
+                serde_json::to_vec(&serde_json::json!({ "token": "acme-worker-token" })).unwrap(),
+            ),
+        )))
+        .await
+        .unwrap();
+        let r4 = f4.next().await.unwrap().unwrap();
+        assert!(matches!(r4, AxonFrame::Standard(ref f) if f.opcode == StandardOpcode::AuthOk));
     }
 
     server.shutdown().await;

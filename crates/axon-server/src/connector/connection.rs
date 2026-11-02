@@ -52,6 +52,8 @@ pub struct ConnectionHandler {
     ctx: ConnectionContext,
     session_id: Option<String>,
     authenticated_role: Option<String>,
+    authenticated_tenant: String,
+    authenticated_roles: Vec<String>,
     epoch: u64,
     grace_ms: u64,
     subscriptions: HashSet<(String, String)>,
@@ -65,11 +67,30 @@ impl ConnectionHandler {
             ctx,
             session_id: None,
             authenticated_role: None,
+            authenticated_tenant: "default".to_string(),
+            authenticated_roles: Vec::new(),
             epoch: 0,
             grace_ms: 0,
             subscriptions: HashSet::new(),
             work_queue_subs: HashSet::new(),
             last_ping_time: Instant::now(),
+        }
+    }
+
+    fn scoped_queue(&self, raw_queue: &str) -> String {
+        if self.authenticated_tenant == "*"
+            || self
+                .authenticated_roles
+                .iter()
+                .any(|r| r == "admin" || r == "SuperAdmin")
+        {
+            raw_queue.to_string()
+        } else if let Some((_tenant, _)) = raw_queue.split_once('/') {
+            raw_queue.to_string()
+        } else if self.authenticated_tenant == "default" {
+            raw_queue.to_string()
+        } else {
+            format!("{}/{}", self.authenticated_tenant, raw_queue)
         }
     }
 
@@ -134,6 +155,7 @@ impl ConnectionHandler {
                         Some(Ok(frame)) => {
                             let should_continue = self.handle_inbound_frame(frame, &control_tx, &data_tx).await;
                             if !should_continue {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                                 break;
                             }
                         }
@@ -169,6 +191,15 @@ impl ConnectionHandler {
 
         // Drop writer task
         writer_handle.abort();
+
+        if self.session_id.is_some() {
+            self.ctx
+                .state_machine
+                .quotas()
+                .write()
+                .await
+                .record_connection_closed(&self.authenticated_tenant);
+        }
 
         Ok(())
     }
@@ -230,6 +261,7 @@ impl ConnectionHandler {
                             while let Ok(Some(frame)) = codec.decode(&mut read_buf) {
                                 let should_continue = self.handle_inbound_frame(frame, &control_tx, &data_tx).await;
                                 if !should_continue {
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
                                     break;
                                 }
                             }
@@ -263,6 +295,16 @@ impl ConnectionHandler {
         }
 
         writer_handle.abort();
+
+        if self.session_id.is_some() {
+            self.ctx
+                .state_machine
+                .quotas()
+                .write()
+                .await
+                .record_connection_closed(&self.authenticated_tenant);
+        }
+
         Ok(())
     }
 
@@ -386,7 +428,7 @@ impl ConnectionHandler {
         control_tx: &mpsc::Sender<AxonFrame>,
         data_tx: &mpsc::Sender<AxonFrame>,
     ) -> bool {
-        let (token, grace_ms, resume_token, client_subject) =
+        let (token, grace_ms, resume_token, client_subject, client_tenant) =
             parse_auth_payload(payload, self.ctx.default_grace_period_ms);
 
         let auth_res = if token.contains('.') {
@@ -408,6 +450,36 @@ impl ConnectionHandler {
             }
         };
 
+        let effective_tenant = client_tenant
+            .or_else(|| (identity.tenant_id != "default").then(|| identity.tenant_id.clone()))
+            .unwrap_or_else(|| identity.tenant_id.clone());
+
+        // Check connection quota limit
+        if let Err(e) = self
+            .ctx
+            .state_machine
+            .quotas()
+            .read()
+            .await
+            .check_connection_limit(&effective_tenant)
+        {
+            let err_frame = StandardFrame::new(
+                StandardOpcode::Error,
+                correlation_id,
+                Bytes::from(format!("Quota error: {}", e)),
+            );
+            let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+            return false;
+        }
+
+        self.ctx
+            .state_machine
+            .quotas()
+            .write()
+            .await
+            .record_connection_opened(&effective_tenant);
+        self.authenticated_tenant = effective_tenant;
+        self.authenticated_roles = identity.get_roles();
         self.authenticated_role = Some(identity.role.clone());
         let session_id = client_subject.unwrap_or(identity.subject);
         self.session_id = Some(session_id.clone());
@@ -553,7 +625,7 @@ impl ConnectionHandler {
         }
 
         let now_ms = current_time_ms();
-        let (queue, topic, data, deliver_at_ms, job_id, priority) =
+        let (raw_queue, topic, data, deliver_at_ms, job_id, priority) =
             match parse_publish_payload(payload, now_ms) {
                 Some(res) => res,
                 None => {
@@ -567,18 +639,58 @@ impl ConnectionHandler {
                 }
             };
 
+        let queue = self.scoped_queue(&raw_queue);
+
+        // Check tenant rate limit and storage quotas
+        {
+            let mut qm = self.ctx.state_machine.quotas().write().await;
+            if let Err(e) = qm.check_publish_rate(&self.authenticated_tenant, data.len()) {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from(format!("Quota error: {}", e)),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+            if let Err(e) = qm.check_storage_quota(&self.authenticated_tenant, data.len()) {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from(format!("Quota error: {}", e)),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+            qm.record_storage_delta(&self.authenticated_tenant, data.len() as i64);
+        }
+
         // ACL check
-        if let Some(ref role) = self.authenticated_role {
+        if self.authenticated_role.is_some() {
             let acls = self.ctx.state_machine.acls().read().await;
             let check_target = if topic.is_empty() {
                 queue.clone()
             } else {
                 format!("{}/{}", queue, topic)
             };
-            if !acls.is_authorized(role, Permission::Publish, &check_target)
-                && !acls.is_authorized(role, Permission::Publish, &topic)
-                && !acls.is_authorized(role, Permission::Publish, &queue)
-            {
+            let authorized = acls.is_authorized_tenant(
+                &self.authenticated_tenant,
+                &self.authenticated_roles,
+                Permission::Publish,
+                &check_target,
+            ) || acls.is_authorized_tenant(
+                &self.authenticated_tenant,
+                &self.authenticated_roles,
+                Permission::Publish,
+                &queue,
+            ) || (!topic.is_empty()
+                && acls.is_authorized_tenant(
+                    &self.authenticated_tenant,
+                    &self.authenticated_roles,
+                    Permission::Publish,
+                    &topic,
+                ));
+            if !authorized {
                 let err = StandardFrame::new(
                     StandardOpcode::Error,
                     correlation_id,
@@ -714,7 +826,7 @@ impl ConnectionHandler {
             return;
         }
 
-        let (queue, pattern) = match parse_subscribe_payload(payload) {
+        let (raw_queue, pattern) = match parse_subscribe_payload(payload) {
             Some(res) => res,
             None => {
                 let err = StandardFrame::new(
@@ -727,18 +839,34 @@ impl ConnectionHandler {
             }
         };
 
+        let queue = self.scoped_queue(&raw_queue);
+
         // ACL check
-        if let Some(ref role) = self.authenticated_role {
+        if self.authenticated_role.is_some() {
             let acls = self.ctx.state_machine.acls().read().await;
             let check_target = if pattern.is_empty() {
                 queue.clone()
             } else {
                 format!("{}/{}", queue, pattern)
             };
-            if !acls.is_authorized(role, Permission::Consume, &check_target)
-                && !acls.is_authorized(role, Permission::Consume, &pattern)
-                && !acls.is_authorized(role, Permission::Consume, &queue)
-            {
+            let authorized = acls.is_authorized_tenant(
+                &self.authenticated_tenant,
+                &self.authenticated_roles,
+                Permission::Consume,
+                &check_target,
+            ) || acls.is_authorized_tenant(
+                &self.authenticated_tenant,
+                &self.authenticated_roles,
+                Permission::Consume,
+                &queue,
+            ) || (!pattern.is_empty()
+                && acls.is_authorized_tenant(
+                    &self.authenticated_tenant,
+                    &self.authenticated_roles,
+                    Permission::Consume,
+                    &pattern,
+                ));
+            if !authorized {
                 let err = StandardFrame::new(
                     StandardOpcode::Error,
                     correlation_id,
@@ -816,7 +944,7 @@ impl ConnectionHandler {
         payload: &[u8],
         control_tx: &mpsc::Sender<AxonFrame>,
     ) {
-        let (queue, message_id) = match parse_ack_payload(payload) {
+        let (raw_queue, message_id) = match parse_ack_payload(payload) {
             Some(res) => res,
             None => {
                 let err = StandardFrame::new(
@@ -829,6 +957,36 @@ impl ConnectionHandler {
             }
         };
 
+        let queue = self.scoped_queue(&raw_queue);
+
+        if self.authenticated_role.is_some() {
+            let acls = self.ctx.state_machine.acls().read().await;
+            if !acls.is_authorized_tenant(
+                &self.authenticated_tenant,
+                &self.authenticated_roles,
+                Permission::Acknowledge,
+                &queue,
+            ) && !acls.is_authorized_tenant(
+                &self.authenticated_tenant,
+                &self.authenticated_roles,
+                Permission::Acknowledge,
+                &raw_queue,
+            ) && !acls.is_authorized_tenant(
+                &self.authenticated_tenant,
+                &self.authenticated_roles,
+                Permission::Consume,
+                &queue,
+            ) {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Unauthorized: acknowledge permission denied by ACL"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+        }
+
         let consumer_id = self
             .session_id
             .clone()
@@ -840,6 +998,14 @@ impl ConnectionHandler {
         };
 
         let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+
+        self.ctx
+            .state_machine
+            .quotas()
+            .write()
+            .await
+            .record_storage_delta(&self.authenticated_tenant, -512);
+
         let _ = self
             .ctx
             .event_tx
@@ -861,7 +1027,7 @@ impl ConnectionHandler {
         payload: &[u8],
         control_tx: &mpsc::Sender<AxonFrame>,
     ) {
-        let (queue, message_id, max_retries, backoff_ms) =
+        let (raw_queue, message_id, max_retries, backoff_ms) =
             match parse_nack_payload(payload, self.ctx.default_max_retries) {
                 Some(res) => res,
                 None => {
@@ -874,6 +1040,36 @@ impl ConnectionHandler {
                     return;
                 }
             };
+
+        let queue = self.scoped_queue(&raw_queue);
+
+        if self.authenticated_role.is_some() {
+            let acls = self.ctx.state_machine.acls().read().await;
+            if !acls.is_authorized_tenant(
+                &self.authenticated_tenant,
+                &self.authenticated_roles,
+                Permission::Acknowledge,
+                &queue,
+            ) && !acls.is_authorized_tenant(
+                &self.authenticated_tenant,
+                &self.authenticated_roles,
+                Permission::Acknowledge,
+                &raw_queue,
+            ) && !acls.is_authorized_tenant(
+                &self.authenticated_tenant,
+                &self.authenticated_roles,
+                Permission::Consume,
+                &queue,
+            ) {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Unauthorized: nack permission denied by ACL"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+        }
 
         let consumer_id = self
             .session_id
@@ -924,7 +1120,7 @@ impl ConnectionHandler {
         payload: &[u8],
         control_tx: &mpsc::Sender<AxonFrame>,
     ) {
-        let (queue, message_id, progress, data) = match parse_job_progress_payload(payload) {
+        let (raw_queue, message_id, progress, data) = match parse_job_progress_payload(payload) {
             Some(res) => res,
             None => {
                 let err = StandardFrame::new(
@@ -936,6 +1132,8 @@ impl ConnectionHandler {
                 return;
             }
         };
+
+        let queue = self.scoped_queue(&raw_queue);
 
         let consumer_id = self
             .session_id
@@ -969,7 +1167,7 @@ impl ConnectionHandler {
         control_tx: &mpsc::Sender<AxonFrame>,
         data_tx: &mpsc::Sender<AxonFrame>,
     ) {
-        let (queue, group_id, offset, max_count) = match parse_fetch_offset_payload(payload) {
+        let (raw_queue, group_id, offset, max_count) = match parse_fetch_offset_payload(payload) {
             Some(res) => res,
             None => {
                 let err = StandardFrame::new(
@@ -981,6 +1179,31 @@ impl ConnectionHandler {
                 return;
             }
         };
+
+        let queue = self.scoped_queue(&raw_queue);
+
+        if self.authenticated_role.is_some() {
+            let acls = self.ctx.state_machine.acls().read().await;
+            if !acls.is_authorized_tenant(
+                &self.authenticated_tenant,
+                &self.authenticated_roles,
+                Permission::Consume,
+                &queue,
+            ) && !acls.is_authorized_tenant(
+                &self.authenticated_tenant,
+                &self.authenticated_roles,
+                Permission::Consume,
+                &raw_queue,
+            ) {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Unauthorized: fetch offset permission denied by ACL"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+        }
 
         let router = self.ctx.state_machine.router().read().await;
         if let Some(axon_engine::QueueInstance::MultiConsumer { processor, .. }) =
@@ -1010,7 +1233,7 @@ impl ConnectionHandler {
         payload: &[u8],
         control_tx: &mpsc::Sender<AxonFrame>,
     ) {
-        let (queue, group_id, offset) = match parse_commit_offset_payload(payload) {
+        let (raw_queue, group_id, offset) = match parse_commit_offset_payload(payload) {
             Some(res) => res,
             None => {
                 let err = StandardFrame::new(
@@ -1022,6 +1245,31 @@ impl ConnectionHandler {
                 return;
             }
         };
+
+        let queue = self.scoped_queue(&raw_queue);
+
+        if self.authenticated_role.is_some() {
+            let acls = self.ctx.state_machine.acls().read().await;
+            if !acls.is_authorized_tenant(
+                &self.authenticated_tenant,
+                &self.authenticated_roles,
+                Permission::Acknowledge,
+                &queue,
+            ) && !acls.is_authorized_tenant(
+                &self.authenticated_tenant,
+                &self.authenticated_roles,
+                Permission::Consume,
+                &queue,
+            ) {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Unauthorized: commit offset permission denied by ACL"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+        }
 
         let cmd = MeshCommand::CommitOffset {
             queue,
@@ -1056,20 +1304,6 @@ impl ConnectionHandler {
             return;
         }
 
-        // ACL check for Admin permission
-        if let Some(ref role) = self.authenticated_role {
-            let acls = self.ctx.state_machine.acls().read().await;
-            if !acls.is_authorized(role, Permission::Admin, "*") {
-                let err = StandardFrame::new(
-                    StandardOpcode::Error,
-                    correlation_id,
-                    Bytes::from("Unauthorized: admin permission required"),
-                );
-                let _ = control_tx.send(AxonFrame::Standard(err)).await;
-                return;
-            }
-        }
-
         let admin_req: AdminRequest = match serde_json::from_slice(payload) {
             Ok(req) => req,
             Err(e) => {
@@ -1080,6 +1314,208 @@ impl ConnectionHandler {
                 );
                 let _ = control_tx.send(AxonFrame::Standard(err)).await;
                 return;
+            }
+        };
+
+        let is_super_admin = {
+            let acls = self.ctx.state_machine.acls().read().await;
+            acls.is_authorized_tenant(
+                &self.authenticated_tenant,
+                &self.authenticated_roles,
+                Permission::Admin,
+                "*",
+            ) || self
+                .authenticated_roles
+                .iter()
+                .any(|r| r == "admin" || r == "SuperAdmin")
+                || self.authenticated_role.as_deref() == Some("admin")
+        };
+
+        let admin_req = match admin_req {
+            AdminRequest::CreateQueue {
+                name,
+                queue_type,
+                max_messages,
+                max_bytes,
+                overflow_policy,
+                dlq,
+                storage_tier,
+            } => {
+                let scoped_name = self.scoped_queue(&name);
+                if !is_super_admin {
+                    let acls = self.ctx.state_machine.acls().read().await;
+                    if !acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::QueueCreate,
+                        &scoped_name,
+                    ) && !acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::TenantAdmin,
+                        "*",
+                    ) {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from("Unauthorized: queue create permission denied"),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+
+                    let router = self.ctx.state_machine.router().read().await;
+                    let current_count = router
+                        .queue_names()
+                        .filter(|q| q.starts_with(&format!("{}/", self.authenticated_tenant)))
+                        .count();
+                    let qm = self.ctx.state_machine.quotas().read().await;
+                    if let Err(e) = qm.check_queue_limit(&self.authenticated_tenant, current_count)
+                    {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from(format!("Quota error: {}", e)),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                }
+                AdminRequest::CreateQueue {
+                    name: scoped_name,
+                    queue_type,
+                    max_messages,
+                    max_bytes,
+                    overflow_policy,
+                    dlq,
+                    storage_tier,
+                }
+            }
+            AdminRequest::DeleteQueue { name } => {
+                let scoped_name = self.scoped_queue(&name);
+                if !is_super_admin {
+                    let acls = self.ctx.state_machine.acls().read().await;
+                    if !acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::QueueDelete,
+                        &scoped_name,
+                    ) && !acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::TenantAdmin,
+                        "*",
+                    ) {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from("Unauthorized: queue delete permission denied"),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                }
+                AdminRequest::DeleteQueue { name: scoped_name }
+            }
+            AdminRequest::SetAcl {
+                tenant_id,
+                role,
+                permissions,
+                pattern,
+            } => {
+                if !is_super_admin {
+                    if tenant_id != self.authenticated_tenant {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from("Unauthorized: cannot set ACL for another tenant"),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                    let acls = self.ctx.state_machine.acls().read().await;
+                    if !acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::TenantAdmin,
+                        "*",
+                    ) {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from("Unauthorized: tenant admin permission required"),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                }
+                AdminRequest::SetAcl {
+                    tenant_id,
+                    role,
+                    permissions,
+                    pattern,
+                }
+            }
+            AdminRequest::DeleteTenantAcl { tenant_id } => {
+                if !is_super_admin {
+                    if tenant_id != self.authenticated_tenant {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from("Unauthorized: cannot delete ACL for another tenant"),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                    let acls = self.ctx.state_machine.acls().read().await;
+                    if !acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::TenantAdmin,
+                        "*",
+                    ) {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from("Unauthorized: tenant admin permission required"),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                }
+                AdminRequest::DeleteTenantAcl { tenant_id }
+            }
+            AdminRequest::ClusterStatus => {
+                if !is_super_admin {
+                    let acls = self.ctx.state_machine.acls().read().await;
+                    if !acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::TenantAdmin,
+                        "*",
+                    ) {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from("Unauthorized: admin permission required"),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                }
+                AdminRequest::ClusterStatus
+            }
+            _ => {
+                if !is_super_admin {
+                    let err = StandardFrame::new(
+                        StandardOpcode::Error,
+                        correlation_id,
+                        Bytes::from("Unauthorized: admin permission required"),
+                    );
+                    let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                    return;
+                }
+                admin_req
             }
         };
 
@@ -1194,26 +1630,32 @@ struct AuthJson {
     resume_token: Option<String>,
     #[serde(default)]
     subject: Option<String>,
+    #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default)]
+    tenant_id: Option<String>,
 }
 
 fn parse_auth_payload(
     payload: &[u8],
     default_grace_ms: u64,
-) -> (String, u64, Option<String>, Option<String>) {
+) -> (String, u64, Option<String>, Option<String>, Option<String>) {
     if payload.starts_with(b"{")
         && let Ok(j) = serde_json::from_slice::<AuthJson>(payload)
     {
+        let tenant = j.tenant.or(j.tenant_id);
         return (
             j.token,
             j.grace_ms.unwrap_or(default_grace_ms),
             j.resume_token,
             j.subject,
+            tenant,
         );
     }
 
     // Binary / plain string fallback
     let s = String::from_utf8_lossy(payload).trim().to_string();
-    (s, default_grace_ms, None, None)
+    (s, default_grace_ms, None, None, None)
 }
 
 #[derive(Deserialize)]
@@ -1221,6 +1663,7 @@ struct PublishJson {
     queue: String,
     #[serde(default)]
     topic: Option<String>,
+    #[serde(alias = "data")]
     payload: serde_json::Value,
     #[serde(default)]
     deliver_at_ms: Option<u64>,

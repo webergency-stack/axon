@@ -25,6 +25,7 @@ export type ConnectionOptions =
     host                ?: string
     port                ?: number
     token               ?: string
+    tenantId            ?: string
     subject             ?: string
     graceMs             ?: number
     resumeToken         ?: string
@@ -275,6 +276,11 @@ export class AxonConnection
             token    : this.#options.token,
             grace_ms : this.#options.graceMs
         };
+
+        if( this.#options.tenantId )
+        {
+            authPayload[ 'tenant_id' ] = this.#options.tenantId;
+        }
 
         if( this.#options.subject )
         {

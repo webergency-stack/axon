@@ -22,6 +22,8 @@ pub enum AdminRequest {
         name: String,
     },
     SetAcl {
+        #[serde(default = "default_all_tenants")]
+        tenant_id: String,
         role: String,
         permissions: Vec<String>,
         pattern: String,
@@ -29,7 +31,18 @@ pub enum AdminRequest {
     DeleteAcl {
         role: String,
     },
+    DeleteTenantAcl {
+        tenant_id: String,
+    },
+    SetTenantQuotas {
+        tenant_id: String,
+        quotas: axon_engine::quotas::TenantQuotas,
+    },
     ClusterStatus,
+}
+
+fn default_all_tenants() -> String {
+    "*".to_string()
 }
 
 fn default_admin_max_messages() -> usize {
@@ -115,11 +128,13 @@ pub async fn handle_admin_request(
             }
         }
         AdminRequest::SetAcl {
+            tenant_id,
             role,
             permissions,
             pattern,
         } => {
             let cmd = MeshCommand::UpsertAcl {
+                tenant_id,
                 role,
                 permissions,
                 pattern,
@@ -146,6 +161,40 @@ pub async fn handle_admin_request(
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some("ACL deleted successfully".to_string()),
+                    cluster_info: None,
+                }),
+                MeshResponse::Error(err) => Err(err.clone()),
+                _ => Ok(AdminResponse {
+                    status: "ok".to_string(),
+                    message: None,
+                    cluster_info: None,
+                }),
+            }
+        }
+        AdminRequest::DeleteTenantAcl { tenant_id } => {
+            let cmd = MeshCommand::DeleteTenantAcl { tenant_id };
+            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            match resp.response() {
+                MeshResponse::Ok => Ok(AdminResponse {
+                    status: "ok".to_string(),
+                    message: Some("Tenant ACL deleted successfully".to_string()),
+                    cluster_info: None,
+                }),
+                MeshResponse::Error(err) => Err(err.clone()),
+                _ => Ok(AdminResponse {
+                    status: "ok".to_string(),
+                    message: None,
+                    cluster_info: None,
+                }),
+            }
+        }
+        AdminRequest::SetTenantQuotas { tenant_id, quotas } => {
+            let cmd = MeshCommand::UpsertTenantQuotas { tenant_id, quotas };
+            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            match resp.response() {
+                MeshResponse::Ok => Ok(AdminResponse {
+                    status: "ok".to_string(),
+                    message: Some("Tenant quotas updated successfully".to_string()),
                     cluster_info: None,
                 }),
                 MeshResponse::Error(err) => Err(err.clone()),

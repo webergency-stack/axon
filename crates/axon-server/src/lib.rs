@@ -55,12 +55,11 @@ impl AxonServer {
             if p.provider_type == "api_token" {
                 if let Some(ref tokens) = p.tokens {
                     for t in tokens {
+                        let tenant = t.tenant_id.clone().unwrap_or_else(|| "default".to_string());
+                        let roles = t.roles.clone().unwrap_or_else(|| vec![t.role.clone()]);
                         auth_provider.add_static_token(
                             &t.token,
-                            AuthIdentity {
-                                subject: t.subject.clone(),
-                                role: t.role.clone(),
-                            },
+                            AuthIdentity::new_tenant(tenant, t.subject.clone(), roles),
                         );
                     }
                 }
@@ -77,14 +76,12 @@ impl AxonServer {
         for acl in &config.acls {
             let mut perms = Vec::new();
             for p_str in &acl.permissions {
-                match p_str.to_lowercase().as_str() {
-                    "publish" => perms.push(Permission::Publish),
-                    "consume" => perms.push(Permission::Consume),
-                    "admin" => perms.push(Permission::Admin),
-                    _ => {}
+                if let Some(perm) = Permission::from_str_name(p_str) {
+                    perms.push(perm);
                 }
             }
-            acl_engine.add_rule(AclRule::new(&acl.role, perms, &acl.pattern));
+            let tenant = acl.tenant_id.as_deref().unwrap_or("*");
+            acl_engine.add_rule(AclRule::new_tenant(tenant, &acl.role, perms, &acl.pattern));
         }
         let acl_engine = Arc::new(RwLock::new(acl_engine));
 
@@ -112,11 +109,33 @@ impl AxonServer {
         }
         let router = Arc::new(RwLock::new(router));
 
-        // 4. Session Registry setup
+        // 4. Session Registry & Quota Manager setup
         let sessions = Arc::new(RwLock::new(SessionRegistry::new()));
 
+        let mut quota_manager = axon_engine::quotas::QuotaManager::new();
+        for t in &config.tenants {
+            let mut q = axon_engine::quotas::TenantQuotas::default();
+            if let Some(mq) = t.max_queues {
+                q.max_queues = mq;
+            }
+            if let Some(ms) = t.max_storage_bytes {
+                q.max_storage_bytes = ms;
+            }
+            if let Some(mr) = t.max_publish_rate_bytes_per_sec {
+                q.max_publish_rate_bytes_per_sec = mr;
+            }
+            if let Some(mc) = t.max_connections {
+                q.max_connections = mc;
+            }
+            if let Some(mi) = t.max_inflight_leases {
+                q.max_inflight_leases = mi;
+            }
+            quota_manager.set_tenant_quotas(&t.name, q);
+        }
+        let quotas = Arc::new(RwLock::new(quota_manager));
+
         // 5. State Machine setup
-        let state_machine = AxonStateMachine::new(router, sessions, acl_engine);
+        let state_machine = AxonStateMachine::new(router, sessions, acl_engine, quotas);
 
         // 6. Mesh & Raft consensus setup
         let mesh_hub = hub.unwrap_or_default();

@@ -16,12 +16,59 @@ pub enum AuthError {
 pub struct AuthIdentity {
     pub subject: String,
     pub role: String,
+    #[serde(default = "default_tenant_id")]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+pub fn default_tenant_id() -> String {
+    "default".to_string()
+}
+
+impl AuthIdentity {
+    pub fn new(subject: impl Into<String>, role: impl Into<String>) -> Self {
+        let r = role.into();
+        Self {
+            subject: subject.into(),
+            role: r.clone(),
+            tenant_id: default_tenant_id(),
+            roles: vec![r],
+        }
+    }
+
+    pub fn new_tenant(
+        tenant_id: impl Into<String>,
+        subject: impl Into<String>,
+        roles: Vec<String>,
+    ) -> Self {
+        let primary_role = roles.first().cloned().unwrap_or_else(|| "anon".to_string());
+        Self {
+            subject: subject.into(),
+            role: primary_role,
+            tenant_id: tenant_id.into(),
+            roles,
+        }
+    }
+
+    pub fn get_roles(&self) -> Vec<String> {
+        if !self.roles.is_empty() {
+            self.roles.clone()
+        } else {
+            vec![self.role.clone()]
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
     pub sub: String,
-    pub role: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub roles: Option<Vec<String>>,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
     pub exp: Option<usize>,
     pub iss: Option<String>,
 }
@@ -69,9 +116,29 @@ impl AuthProvider {
         let token_data = jsonwebtoken::decode::<Claims>(token, &key, &validation)
             .map_err(|e| AuthError::Jwt(e.to_string()))?;
 
+        let tenant_id = token_data
+            .claims
+            .tenant_id
+            .unwrap_or_else(default_tenant_id);
+        let roles = token_data.claims.roles.unwrap_or_else(|| {
+            token_data
+                .claims
+                .role
+                .clone()
+                .map(|r| vec![r])
+                .unwrap_or_default()
+        });
+        let primary_role = roles
+            .first()
+            .cloned()
+            .or(token_data.claims.role)
+            .unwrap_or_else(|| "anon".to_string());
+
         Ok(AuthIdentity {
             subject: token_data.claims.sub,
-            role: token_data.claims.role,
+            role: primary_role,
+            tenant_id,
+            roles,
         })
     }
 }

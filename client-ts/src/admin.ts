@@ -12,6 +12,15 @@ export type CreateQueueOptions =
     storageTier     ?: 'memory' | 'disk'
 }
 
+export type TenantQuotas =
+{
+    maxQueues                 ?: number
+    maxStorageBytes           ?: number
+    maxPublishRateBytesPerSec ?: number
+    maxConnections            ?: number
+    maxInflightLeases         ?: number
+}
+
 export type ClusterStatusResult =
 {
     nodeId      : number
@@ -66,10 +75,11 @@ export class AxonAdmin
         }
     }
 
-    async setAcl( role: string, permissions: string[], pattern: string ): Promise<void>
+    async setAcl( role: string, permissions: string[], pattern: string, tenantId = '*' ): Promise<void>
     {
         const req = {
-            action : 'set_acl',
+            action    : 'set_acl',
+            tenant_id : tenantId,
             role,
             permissions,
             pattern
@@ -97,6 +107,45 @@ export class AxonAdmin
         if( resp.opcode === StandardOpcode.Error )
         {
             throw new Error( `DeleteAcl error: ${ resp.payload.toString( 'utf8' ) }` );
+        }
+    }
+
+    async deleteTenantAcl( tenantId: string ): Promise<void>
+    {
+        const req = {
+            action    : 'delete_tenant_acl',
+            tenant_id : tenantId
+        };
+
+        const body = Buffer.from( JSON.stringify( req ));
+        const resp = await this.#connection.request( StandardOpcode.Admin, body );
+
+        if( resp.opcode === StandardOpcode.Error )
+        {
+            throw new Error( `DeleteTenantAcl error: ${ resp.payload.toString( 'utf8' ) }` );
+        }
+    }
+
+    async setTenantQuotas( tenantId: string, quotas: TenantQuotas ): Promise<void>
+    {
+        const req = {
+            action    : 'set_tenant_quotas',
+            tenant_id : tenantId,
+            quotas    : {
+                max_queues                     : quotas.maxQueues ?? 1000,
+                max_storage_bytes              : quotas.maxStorageBytes ?? 1073741824,
+                max_publish_rate_bytes_per_sec : quotas.maxPublishRateBytesPerSec ?? 10485760,
+                max_connections                : quotas.maxConnections ?? 1000,
+                max_inflight_leases            : quotas.maxInflightLeases ?? 500
+            }
+        };
+
+        const body = Buffer.from( JSON.stringify( req ));
+        const resp = await this.#connection.request( StandardOpcode.Admin, body );
+
+        if( resp.opcode === StandardOpcode.Error )
+        {
+            throw new Error( `SetTenantQuotas error: ${ resp.payload.toString( 'utf8' ) }` );
         }
     }
 

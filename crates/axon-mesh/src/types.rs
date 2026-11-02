@@ -93,6 +93,8 @@ pub enum MeshCommand {
         name: String,
     },
     UpsertAcl {
+        #[serde(default = "default_all_tenants")]
+        tenant_id: String,
         role: String,
         permissions: Vec<String>,
         pattern: String,
@@ -100,6 +102,17 @@ pub enum MeshCommand {
     DeleteAcl {
         role: String,
     },
+    DeleteTenantAcl {
+        tenant_id: String,
+    },
+    UpsertTenantQuotas {
+        tenant_id: String,
+        quotas: axon_engine::quotas::TenantQuotas,
+    },
+}
+
+fn default_all_tenants() -> String {
+    "*".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
