@@ -93,6 +93,9 @@ impl AxonStateMachine {
                 topic,
                 payload,
                 retain,
+                deliver_at_ms,
+                job_id,
+                now_ms,
             } => {
                 let mut router = self.router.write().await;
                 let q = router.get_queue(&queue);
@@ -114,17 +117,32 @@ impl AxonStateMachine {
                                 sessions
                                     .buffer_missed_message(&sub_id, Bytes::from(payload.clone()));
                             }
-                            MeshResponse::Published { offset: 0 }
+                            MeshResponse::Published {
+                                offset: 0,
+                                deduplicated: false,
+                            }
                         }
                         QueueType::SingleConsumer => {
-                            match router.publish_work_queue(&queue, Bytes::from(payload)) {
-                                Ok(msg_id) => MeshResponse::Published { offset: msg_id },
+                            match router.publish_work_queue_with_options(
+                                &queue,
+                                Bytes::from(payload),
+                                deliver_at_ms,
+                                job_id,
+                                now_ms,
+                            ) {
+                                Ok((msg_id, deduplicated)) => MeshResponse::Published {
+                                    offset: msg_id,
+                                    deduplicated,
+                                },
                                 Err(e) => MeshResponse::Error(e.to_string()),
                             }
                         }
                         QueueType::MultiConsumer => {
                             match router.publish_stream(&queue, Bytes::from(payload)) {
-                                Ok(offset) => MeshResponse::Published { offset },
+                                Ok(offset) => MeshResponse::Published {
+                                    offset,
+                                    deduplicated: false,
+                                },
                                 Err(e) => MeshResponse::Error(e.to_string()),
                             }
                         }
@@ -189,9 +207,36 @@ impl AxonStateMachine {
                 message_id,
                 consumer_id,
                 max_retries,
+                backoff_delay_ms,
+                now_ms,
             } => {
                 let mut router = self.router.write().await;
-                let _ = router.nack(&queue, message_id, &consumer_id, max_retries);
+                let _ = router.nack_with_backoff(
+                    &queue,
+                    message_id,
+                    &consumer_id,
+                    max_retries,
+                    backoff_delay_ms,
+                    now_ms,
+                );
+                MeshResponse::Ok
+            }
+
+            MeshCommand::JobProgress {
+                queue,
+                message_id,
+                consumer_id,
+                progress,
+                data,
+            } => {
+                let mut router = self.router.write().await;
+                let _ = router.update_progress(
+                    &queue,
+                    message_id,
+                    &consumer_id,
+                    progress,
+                    data.map(Bytes::from),
+                );
                 MeshResponse::Ok
             }
 

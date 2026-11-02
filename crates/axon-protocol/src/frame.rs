@@ -9,6 +9,7 @@ pub struct FrameFlags {
     pub retain: bool,
     pub missed_overflow: bool,
     pub integrity_crc32: bool,
+    pub delayed: bool,
 }
 
 impl FrameFlags {
@@ -32,6 +33,9 @@ impl FrameFlags {
         if self.integrity_crc32 {
             bits |= flags::FLAG_INTEGRITY_CRC32;
         }
+        if self.delayed {
+            bits |= flags::FLAG_DELAYED;
+        }
         bits
     }
 
@@ -43,6 +47,7 @@ impl FrameFlags {
             retain: (bits & flags::FLAG_RETAIN) != 0,
             missed_overflow: (bits & flags::FLAG_MISSED_OVERFLOW) != 0,
             integrity_crc32: (bits & flags::FLAG_INTEGRITY_CRC32) != 0,
+            delayed: (bits & flags::FLAG_DELAYED) != 0,
         }
     }
 }

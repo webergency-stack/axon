@@ -8,7 +8,7 @@ use openraft::Raft;
 use serde::Deserialize;
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc};
-use tokio_util::codec::Framed;
+use tokio_util::codec::{Decoder, Encoder, Framed};
 
 use axon_engine::processor::pubsub::matches_topic;
 use axon_engine::{AuthProvider, Permission};
@@ -163,6 +163,96 @@ impl ConnectionHandler {
         Ok(())
     }
 
+    pub async fn run_websocket(
+        mut self,
+        stream: TcpStream,
+        max_frame_size: usize,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let ws_stream = tokio_tungstenite::accept_async(stream).await?;
+        let (mut ws_sink, mut ws_source) = ws_stream.split();
+
+        let (control_tx, mut control_rx) = mpsc::channel::<AxonFrame>(64);
+        let (data_tx, mut data_rx) = mpsc::channel::<AxonFrame>(1024);
+        let mut event_rx = self.ctx.event_tx.subscribe();
+
+        // Biased writer task
+        let writer_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(frame) = control_rx.recv() => {
+                        let mut buf = BytesMut::new();
+                        let mut codec = AxonFrameCodec::new(max_frame_size);
+                        if codec.encode(frame, &mut buf).is_ok() {
+                            let msg = tokio_tungstenite::tungstenite::Message::Binary(buf.freeze());
+                            if ws_sink.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(frame) = data_rx.recv() => {
+                        let mut buf = BytesMut::new();
+                        let mut codec = AxonFrameCodec::new(max_frame_size);
+                        if codec.encode(frame, &mut buf).is_ok() {
+                            let msg = tokio_tungstenite::tungstenite::Message::Binary(buf.freeze());
+                            if ws_sink.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    else => break,
+                }
+            }
+        });
+
+        let mut codec = AxonFrameCodec::new(max_frame_size);
+        let mut read_buf = BytesMut::new();
+
+        loop {
+            tokio::select! {
+                inbound = ws_source.next() => {
+                    match inbound {
+                        Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(bin))) => {
+                            read_buf.extend_from_slice(&bin);
+                            while let Ok(Some(frame)) = codec.decode(&mut read_buf) {
+                                let should_continue = self.handle_inbound_frame(frame, &control_tx, &data_tx).await;
+                                if !should_continue {
+                                    break;
+                                }
+                            }
+                        }
+                        Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_))) => {
+                            let _ = control_tx
+                                .send(AxonFrame::Compact(CompactFrame::new_pong(false)))
+                                .await;
+                        }
+                        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(event) = event_rx.recv() => {
+                    self.handle_broker_event(event, &data_tx).await;
+                }
+            }
+        }
+
+        if let Some(ref s_id) = self.session_id
+            && self.grace_ms > 0
+        {
+            let now_ms = current_time_ms();
+            let cmd = MeshCommand::DisconnectSession {
+                session_id: s_id.clone(),
+                now_ms,
+            };
+            let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+        }
+
+        writer_handle.abort();
+        Ok(())
+    }
+
     async fn handle_inbound_frame(
         &mut self,
         frame: AxonFrame,
@@ -236,6 +326,12 @@ impl ConnectionHandler {
 
             StandardOpcode::Nack => {
                 self.handle_nack(correlation_id, &frame.payload, control_tx)
+                    .await;
+                true
+            }
+
+            StandardOpcode::JobProgress => {
+                self.handle_job_progress(correlation_id, &frame.payload, control_tx)
                     .await;
                 true
             }
@@ -443,18 +539,20 @@ impl ConnectionHandler {
             return;
         }
 
-        let (queue, topic, data) = match parse_publish_payload(payload) {
-            Some(res) => res,
-            None => {
-                let err = StandardFrame::new(
-                    StandardOpcode::Error,
-                    correlation_id,
-                    Bytes::from("Invalid PUBLISH payload framing"),
-                );
-                let _ = control_tx.send(AxonFrame::Standard(err)).await;
-                return;
-            }
-        };
+        let now_ms = current_time_ms();
+        let (queue, topic, data, deliver_at_ms, job_id) =
+            match parse_publish_payload(payload, now_ms) {
+                Some(res) => res,
+                None => {
+                    let err = StandardFrame::new(
+                        StandardOpcode::Error,
+                        correlation_id,
+                        Bytes::from("Invalid PUBLISH payload framing"),
+                    );
+                    let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                    return;
+                }
+            };
 
         // ACL check
         if let Some(ref role) = self.authenticated_role {
@@ -483,26 +581,44 @@ impl ConnectionHandler {
             topic: topic.clone(),
             payload: data.clone(),
             retain: flags.retain,
+            deliver_at_ms,
+            job_id,
+            now_ms,
         };
 
         let write_res = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
 
         match write_res {
-            Ok(MeshResponse::Published { offset }) => {
-                // Broadcast to active local / cluster subscribers
-                let _ = self.ctx.event_tx.send(BrokerEvent::PubSubMessage {
-                    queue: queue.clone(),
-                    topic: topic.clone(),
-                    payload: data.clone(),
-                    retain: flags.retain,
-                });
-                let _ = self.ctx.event_tx.send(BrokerEvent::WorkQueueAvailable {
-                    queue: queue.clone(),
-                });
+            Ok(MeshResponse::Published {
+                offset,
+                deduplicated,
+            }) => {
+                let is_delayed = deliver_at_ms.is_some_and(|t| t > now_ms);
+                if is_delayed {
+                    let target_time = deliver_at_ms.unwrap();
+                    let delay_dur = Duration::from_millis(target_time.saturating_sub(now_ms));
+                    let event_tx = self.ctx.event_tx.clone();
+                    let q_name = queue.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay_dur).await;
+                        let _ = event_tx.send(BrokerEvent::WorkQueueAvailable { queue: q_name });
+                    });
+                } else {
+                    let _ = self.ctx.event_tx.send(BrokerEvent::PubSubMessage {
+                        queue: queue.clone(),
+                        topic: topic.clone(),
+                        payload: data.clone(),
+                        retain: flags.retain,
+                    });
+                    let _ = self.ctx.event_tx.send(BrokerEvent::WorkQueueAvailable {
+                        queue: queue.clone(),
+                    });
+                }
 
                 let ack_payload = serde_json::to_vec(&serde_json::json!({
                     "status": "ok",
                     "offset": offset,
+                    "deduplicated": deduplicated,
                 }))
                 .unwrap_or_default();
 
@@ -727,7 +843,7 @@ impl ConnectionHandler {
         payload: &[u8],
         control_tx: &mpsc::Sender<AxonFrame>,
     ) {
-        let (queue, message_id, max_retries) =
+        let (queue, message_id, max_retries, backoff_ms) =
             match parse_nack_payload(payload, self.ctx.default_max_retries) {
                 Some(res) => res,
                 None => {
@@ -745,20 +861,78 @@ impl ConnectionHandler {
             .session_id
             .clone()
             .unwrap_or_else(|| "anon".to_string());
+        let now_ms = current_time_ms();
         let cmd = MeshCommand::Nack {
             queue: queue.clone(),
             message_id,
             consumer_id,
             max_retries,
+            backoff_delay_ms: backoff_ms,
+            now_ms,
         };
 
         let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
 
-        // Wake up other waiting workers
-        let _ = self
-            .ctx
-            .event_tx
-            .send(BrokerEvent::WorkQueueAvailable { queue });
+        if let Some(delay) = backoff_ms
+            && delay > 0
+        {
+            let delay_dur = Duration::from_millis(delay);
+            let event_tx = self.ctx.event_tx.clone();
+            let q_name = queue.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay_dur).await;
+                let _ = event_tx.send(BrokerEvent::WorkQueueAvailable { queue: q_name });
+            });
+        } else {
+            let _ = self
+                .ctx
+                .event_tx
+                .send(BrokerEvent::WorkQueueAvailable { queue });
+        }
+
+        let cmd_ack = StandardFrame::new(
+            StandardOpcode::CmdAck,
+            correlation_id,
+            Bytes::from(
+                serde_json::to_vec(&serde_json::json!({ "status": "ok" })).unwrap_or_default(),
+            ),
+        );
+        let _ = control_tx.send(AxonFrame::Standard(cmd_ack)).await;
+    }
+
+    async fn handle_job_progress(
+        &mut self,
+        correlation_id: u32,
+        payload: &[u8],
+        control_tx: &mpsc::Sender<AxonFrame>,
+    ) {
+        let (queue, message_id, progress, data) = match parse_job_progress_payload(payload) {
+            Some(res) => res,
+            None => {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Invalid JOB_PROGRESS payload framing"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+        };
+
+        let consumer_id = self
+            .session_id
+            .clone()
+            .unwrap_or_else(|| "anon".to_string());
+
+        let cmd = MeshCommand::JobProgress {
+            queue,
+            message_id,
+            consumer_id,
+            progress,
+            data,
+        };
+
+        let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
 
         let cmd_ack = StandardFrame::new(
             StandardOpcode::CmdAck,
@@ -1029,9 +1203,17 @@ struct PublishJson {
     #[serde(default)]
     topic: Option<String>,
     payload: serde_json::Value,
+    #[serde(default)]
+    deliver_at_ms: Option<u64>,
+    #[serde(default)]
+    delay_ms: Option<u64>,
+    #[serde(default)]
+    job_id: Option<String>,
 }
 
-fn parse_publish_payload(payload: &[u8]) -> Option<(String, String, Vec<u8>)> {
+type ParsedPublish = (String, String, Vec<u8>, Option<u64>, Option<String>);
+
+fn parse_publish_payload(payload: &[u8], now_ms: u64) -> Option<ParsedPublish> {
     if payload.starts_with(b"{")
         && let Ok(j) = serde_json::from_slice::<PublishJson>(payload)
     {
@@ -1043,7 +1225,14 @@ fn parse_publish_payload(payload: &[u8]) -> Option<(String, String, Vec<u8>)> {
                 .collect(),
             other => other.to_string().into_bytes(),
         };
-        return Some((j.queue, j.topic.unwrap_or_default(), data));
+        let deliver_at_ms = j.deliver_at_ms.or_else(|| j.delay_ms.map(|d| now_ms + d));
+        return Some((
+            j.queue,
+            j.topic.unwrap_or_default(),
+            data,
+            deliver_at_ms,
+            j.job_id,
+        ));
     }
 
     // Binary format: [queue_len: u16 BE][queue][topic_len: u16 BE][topic][payload...]
@@ -1056,7 +1245,7 @@ fn parse_publish_payload(payload: &[u8]) -> Option<(String, String, Vec<u8>)> {
             if payload.len() >= t_start + 2 + t_len {
                 let topic = std::str::from_utf8(&payload[t_start + 2..t_start + 2 + t_len]).ok()?;
                 let data = payload[t_start + 2 + t_len..].to_vec();
-                return Some((queue.to_string(), topic.to_string(), data));
+                return Some((queue.to_string(), topic.to_string(), data, None, None));
             }
         }
     }
@@ -1114,6 +1303,8 @@ struct AckJson {
     message_id: u64,
     #[serde(default)]
     max_retries: Option<u32>,
+    #[serde(default)]
+    backoff_ms: Option<u64>,
 }
 
 fn parse_ack_payload(payload: &[u8]) -> Option<(String, u64)> {
@@ -1137,7 +1328,10 @@ fn parse_ack_payload(payload: &[u8]) -> Option<(String, u64)> {
     None
 }
 
-fn parse_nack_payload(payload: &[u8], default_max_retries: u32) -> Option<(String, u64, u32)> {
+fn parse_nack_payload(
+    payload: &[u8],
+    default_max_retries: u32,
+) -> Option<(String, u64, u32, Option<u64>)> {
     if payload.starts_with(b"{")
         && let Ok(j) = serde_json::from_slice::<AckJson>(payload)
     {
@@ -1145,6 +1339,7 @@ fn parse_nack_payload(payload: &[u8], default_max_retries: u32) -> Option<(Strin
             j.queue,
             j.message_id,
             j.max_retries.unwrap_or(default_max_retries),
+            j.backoff_ms,
         ));
     }
 
@@ -1159,8 +1354,31 @@ fn parse_nack_payload(payload: &[u8], default_max_retries: u32) -> Option<(Strin
             } else {
                 default_max_retries
             };
-            return Some((queue.to_string(), msg_id, retries));
+            return Some((queue.to_string(), msg_id, retries, None));
         }
+    }
+
+    None
+}
+
+#[derive(Deserialize)]
+struct JobProgressJson {
+    queue: String,
+    message_id: u64,
+    progress: u8,
+    #[serde(default)]
+    data: Option<serde_json::Value>,
+}
+
+fn parse_job_progress_payload(payload: &[u8]) -> Option<(String, u64, u8, Option<Vec<u8>>)> {
+    if payload.starts_with(b"{")
+        && let Ok(j) = serde_json::from_slice::<JobProgressJson>(payload)
+    {
+        let data_bytes = j.data.map(|v| match v {
+            serde_json::Value::String(s) => s.into_bytes(),
+            other => other.to_string().into_bytes(),
+        });
+        return Some((j.queue, j.message_id, j.progress, data_bytes));
     }
 
     None

@@ -38,6 +38,21 @@ pub struct PeerConfig {
 pub struct ConnectorsConfig {
     pub high_throughput: Option<HighThroughputConfig>,
     pub low_bandwidth: Option<LowBandwidthConfig>,
+    pub websocket: Option<WebSocketConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebSocketConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_ws_listen_addr")]
+    pub listen_addr: String,
+    #[serde(default = "default_lb_max_frame")]
+    pub max_frame_size: usize,
+}
+
+fn default_ws_listen_addr() -> String {
+    "127.0.0.1:8885".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

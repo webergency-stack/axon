@@ -12,30 +12,32 @@ from './protocol.js';
 
 export type ConnectionOptions =
 {
-    host                  ?: string
-    port                  ?: number
-    token                 ?: string
-    subject               ?: string
-    graceMs               ?: number
-    resumeToken           ?: string
-    heartbeatIntervalMs   ?: number
-    requestTimeoutMs      ?: number
-    tcpNoDelay            ?: boolean
+    host                ?: string
+    port                ?: number
+    token               ?: string
+    subject             ?: string
+    graceMs             ?: number
+    resumeToken         ?: string
+    heartbeatIntervalMs ?: number
+    requestTimeoutMs    ?: number
+    tcpNoDelay          ?: boolean
+    transport           ?: 'tcp' | 'ws'
+    wsUrl               ?: string
 }
 
 export type AuthResult =
 {
-    sessionId    : string
-    resumeToken  ?: string
-    epoch        : number
-    missedCount  ?: number
+    sessionId   : string
+    resumeToken ?: string
+    epoch       : number
+    missedCount ?: number
 }
 
 type PendingRequest =
 {
-    resolve  : ( frame: StandardFrame ) => void
-    reject   : ( error: Error ) => void
-    timer    : NodeJS.Timeout
+    resolve : ( frame: StandardFrame ) => void
+    reject  : ( error: Error ) => void
+    timer   : NodeJS.Timeout
 }
 
 export type DeliverListener = ( frame: StandardFrame ) => void;
@@ -44,6 +46,7 @@ export class AxonConnection
 {
     #options          : ConnectionOptions;
     #socket           : net.Socket | null = null;
+    #ws               : any = null;
     #decoder          : FrameDecoder = new FrameDecoder();
     #pending          : Map<number, PendingRequest> = new Map();
     #deliverListeners : Set<DeliverListener> = new Set();
@@ -60,6 +63,7 @@ export class AxonConnection
             heartbeatIntervalMs : 5000,
             requestTimeoutMs    : 10000,
             tcpNoDelay          : true,
+            transport           : 'tcp',
             ...options
         };
     }
@@ -71,19 +75,110 @@ export class AxonConnection
 
     get isConnected(): boolean
     {
+        if( this.#ws )
+        {
+            return this.#ws.readyState === 1; // WebSocket.OPEN
+        }
+
         return this.#socket !== null && !this.#socket.destroyed;
     }
 
     async connect(): Promise<AuthResult | null>
     {
-        if( this.#socket && !this.#socket.destroyed )
+        if( this.isConnected )
         {
             return this.#authResult;
         }
 
+        this.#decoder = new FrameDecoder();
+
+        if( this.#options.transport === 'ws' || this.#options.port === 8885 )
+        {
+            await this.#connectWebSocket();
+        }
+        else
+        {
+            await this.#connectTcp();
+        }
+
+        // Authenticate session if token is provided
+        if( this.#options.token )
+        {
+            await this.#authenticate();
+        }
+
+        this.#startHeartbeat();
+
+        return this.#authResult;
+    }
+
+    async #connectWebSocket(): Promise<void>
+    {
+        const wsUrl = this.#options.wsUrl ?? `ws://${ this.#options.host ?? '127.0.0.1' }:${ this.#options.port ?? 8885 }`;
+        const WSClass = ( globalThis as any ).WebSocket;
+        if( !WSClass )
+        {
+            throw new Error( 'WebSocket is not supported in this runtime environment.' );
+        }
+
+        const ws = new WSClass( wsUrl );
+        this.#ws = ws;
+
+        await new Promise<void>(( resolve, reject ) =>
+        {
+            const onOpen = () =>
+            {
+                ws.removeEventListener( 'error', onError );
+                resolve();
+            };
+
+            const onError = ( ev: any ) =>
+            {
+                ws.removeEventListener( 'open', onOpen );
+                reject( new Error( `WebSocket connection to ${ wsUrl } failed: ${ ev.message ?? 'error' }` ));
+            };
+
+            ws.addEventListener( 'open', onOpen, { once: true });
+            ws.addEventListener( 'error', onError, { once: true });
+        });
+
+        ws.addEventListener( 'message', async ( ev: any ) =>
+        {
+            let buf: Buffer;
+            if( ev.data instanceof ArrayBuffer )
+            {
+                buf = Buffer.from( ev.data );
+            }
+            else if( Buffer.isBuffer( ev.data ))
+            {
+                buf = ev.data;
+            }
+            else if( typeof ev.data === 'string' )
+            {
+                buf = Buffer.from( ev.data, 'utf8' );
+            }
+            else if( ev.data?.arrayBuffer )
+            {
+                const ab = await ev.data.arrayBuffer();
+                buf = Buffer.from( ab );
+            }
+            else
+            {
+                return;
+            }
+            this.#onData( buf );
+        });
+
+        ws.addEventListener( 'close', () =>
+        {
+            this.#cleanup();
+        });
+    }
+
+    async #connectTcp(): Promise<void>
+    {
         const socket = new net.Socket();
         this.#socket = socket;
-        this.#decoder = new FrameDecoder();
 
         if( this.#options.tcpNoDelay )
         {
@@ -124,62 +219,74 @@ export class AxonConnection
         {
             console.error( '[AxonConnection] Socket error:', err.message );
         });
-
-        if( this.#options.token )
-        {
-            const res = await this.authenticate( this.#options.token, {
-                graceMs     : this.#options.graceMs,
-                resumeToken : this.#options.resumeToken,
-                subject     : this.#options.subject
-            });
-
-            this.#authResult = res;
-        }
-
-        this.#startHeartbeat();
-
-        return this.#authResult;
     }
 
-    async authenticate
-    (
-        token    : string,
-        options  : { graceMs?: number, resumeToken?: string, subject?: string } = {}
-    ): Promise<AuthResult>
+    #write( buf: Buffer ): void
     {
-        const payloadObj: Record<string, any> = {
-            token,
-            grace_ms: options.graceMs ?? this.#options.graceMs ?? 60000
+        if( this.#ws )
+        {
+            this.#ws.send( buf );
+        }
+        else if( this.#socket && !this.#socket.destroyed )
+        {
+            this.#socket.write( buf );
+        }
+    }
+
+    async #authenticate(): Promise<void>
+    {
+        const authPayload: Record<string, any> = {
+            token    : this.#options.token,
+            grace_ms : this.#options.graceMs
         };
 
-        if( options.resumeToken ){ payloadObj['resume_token'] = options.resumeToken }
-        if( options.subject ){ payloadObj['subject'] = options.subject }
+        if( this.#options.subject )
+        {
+            authPayload[ 'subject' ] = this.#options.subject;
+        }
 
-        const payload = Buffer.from( JSON.stringify( payloadObj ));
-        const resp = await this.request( StandardOpcode.Auth, payload );
+        if( this.#options.resumeToken )
+        {
+            authPayload[ 'resume_token' ] = this.#options.resumeToken;
+        }
+
+        const body = Buffer.from( JSON.stringify( authPayload ));
+        const resp = await this.request( StandardOpcode.Auth, body );
 
         if( resp.opcode === StandardOpcode.Error )
         {
-            throw new Error( `Auth error: ${ resp.payload.toString( 'utf8' ) }` );
+            const errMsg = resp.payload.toString( 'utf8' );
+            throw new Error( `Axon authentication failed: ${ errMsg }` );
         }
 
-        const json = JSON.parse( resp.payload.toString( 'utf8' ));
-        const result: AuthResult = {
-            sessionId   : json.session_id,
-            resumeToken : json.resume_token,
-            epoch       : json.epoch,
-            missedCount : json.missed_count
-        };
-
-        this.#authResult = result;
-        if( result.resumeToken ){ this.#options.resumeToken = result.resumeToken }
-
-        return result;
+        try
+        {
+            const parsed = JSON.parse( resp.payload.toString( 'utf8' ));
+            this.#authResult = {
+                sessionId   : parsed.session_id,
+                resumeToken : parsed.resume_token,
+                epoch       : parsed.epoch ?? 1,
+                missedCount : parsed.missed_count ?? 0
+            };
+        }
+        catch( _ )
+        {
+            this.#authResult = {
+                sessionId : this.#options.subject ?? 'anon',
+                epoch     : 1
+            };
+        }
     }
 
-    async request( opcode: StandardOpcode, payload: Buffer, flags = 0 ): Promise<StandardFrame>
+    async request
+    (
+        opcode     : StandardOpcode,
+        payload    : Buffer = Buffer.alloc( 0 ),
+        flags      = 0,
+        timeoutMs  = this.#options.requestTimeoutMs ?? 10000
+    ): Promise<StandardFrame>
     {
-        if( !this.#socket || this.#socket.destroyed )
+        if( !this.isConnected )
         {
             throw new Error( 'Axon connection is not open' );
         }
@@ -192,20 +299,20 @@ export class AxonConnection
             const timer = setTimeout(() =>
             {
                 this.#pending.delete( corrId );
-                reject( new Error( `Request timeout (${ this.#options.requestTimeoutMs }ms) for opcode 0x${ opcode.toString( 16 ) }` ));
-            }, this.#options.requestTimeoutMs ?? 10000 );
+                reject( new Error( `Request timeout waiting for response to opcode 0x${ opcode.toString( 16 ) } (corrId: ${ corrId })` ));
+            }, timeoutMs );
 
             this.#pending.set( corrId, { resolve, reject, timer });
-            this.#socket!.write( frameBuf );
+            this.#write( frameBuf );
         });
     }
 
     sendPing( urgentFlush = false ): void
     {
-        if( !this.#socket || this.#socket.destroyed ){ return }
+        if( !this.isConnected ){ return }
 
         const buf = encodeCompactFrame( CompactOpcode.Ping, urgentFlush );
-        this.#socket.write( buf );
+        this.#write( buf );
     }
 
     onDeliver( listener: DeliverListener ): () => void
@@ -222,20 +329,27 @@ export class AxonConnection
     {
         this.#stopHeartbeat();
 
-        if( this.#socket && !this.#socket.destroyed )
+        if( this.isConnected )
         {
             try
             {
                 const frameBuf = encodeStandardFrame( StandardOpcode.Disconnect, this.#nextCorrId++, Buffer.alloc( 0 ));
-                this.#socket.write( frameBuf );
+                this.#write( frameBuf );
             }
             catch( _ )
             {
                 // Ignore write errors during disconnect
             }
 
-            this.#socket.end();
-            this.#socket.destroy();
+            if( this.#socket )
+            {
+                this.#socket.end();
+                this.#socket.destroy();
+            }
+            if( this.#ws )
+            {
+                try { this.#ws.close(); } catch( _ ) {}
+            }
         }
 
         this.#cleanup();
@@ -255,10 +369,10 @@ export class AxonConnection
                 if( decoded.frame.opcode === CompactOpcode.Ping )
                 {
                     // Immediate prioritized PONG reply
-                    if( this.#socket && !this.#socket.destroyed )
+                    if( this.isConnected )
                     {
                         const pong = encodeCompactFrame( CompactOpcode.Pong, decoded.frame.urgentFlush );
-                        this.#socket.write( pong );
+                        this.#write( pong );
                     }
                 }
                 // Compact PONG simply resets keepalive
@@ -281,25 +395,16 @@ export class AxonConnection
                         console.error( '[AxonConnection] Deliver listener error:', err );
                     }
                 }
-
                 continue;
             }
 
-            // Pipelined RPC reply
+            // Route standard RPC replies to waiting correlation promise
             const pending = this.#pending.get( frame.correlationId );
             if( pending )
             {
                 clearTimeout( pending.timer );
                 this.#pending.delete( frame.correlationId );
-
-                if( frame.opcode === StandardOpcode.Error )
-                {
-                    pending.reject( new Error( frame.payload.toString( 'utf8' )));
-                }
-                else
-                {
-                    pending.resolve( frame );
-                }
+                pending.resolve( frame );
             }
         }
     }
@@ -329,14 +434,15 @@ export class AxonConnection
     #cleanup(): void
     {
         this.#stopHeartbeat();
-
-        for( const [ _, pending ] of this.#pending )
-        {
-            clearTimeout( pending.timer );
-            pending.reject( new Error( 'Connection closed' ));
-        }
-
-        this.#pending.clear();
         this.#socket = null;
+        this.#ws = null;
+        this.#authResult = null;
+
+        for( const [ id, req ] of this.#pending )
+        {
+            clearTimeout( req.timer );
+            req.reject( new Error( `Connection closed while request ${ id } was in-flight` ));
+        }
+        this.#pending.clear();
     }
 }

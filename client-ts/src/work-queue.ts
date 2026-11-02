@@ -1,24 +1,43 @@
 import { AxonConnection } from './connection.js';
 import { FrameFlags, StandardFrame, StandardOpcode } from './protocol.js';
 
+export type WorkPublishOptions =
+{
+    delayMs  ?: number
+    jobId    ?: string
+}
+
+export type WorkPublishResult =
+{
+    messageId    : bigint
+    deduplicated : boolean
+}
+
+export type NackOptions =
+{
+    maxRetries ?: number
+    backoffMs  ?: number
+}
+
 export type WorkJob =
 {
-    queue      : string
-    messageId  : bigint
-    payload    : Buffer
-    text       : () => string
-    json       : <T>() => T
-    ack        : () => Promise<void>
-    nack       : ( maxRetries?: number ) => Promise<void>
+    queue     : string
+    messageId : bigint
+    payload   : Buffer
+    text      : () => string
+    json      : <T>() => T
+    ack       : () => Promise<void>
+    nack      : ( options?: NackOptions | number ) => Promise<void>
+    progress  : ( pct: number, data?: any ) => Promise<void>
 }
 
 export type JobHandler = ( job: WorkJob ) => Promise<void> | void;
 
 export class AxonWorkQueue
 {
-    #connection   : AxonConnection;
-    #handlers     : Map<string, JobHandler> = new Map();
-    #unsubscribe  : (() => void) | null = null;
+    #connection  : AxonConnection;
+    #handlers    : Map<string, JobHandler> = new Map();
+    #unsubscribe : (() => void) | null = null;
 
     constructor( connection: AxonConnection )
     {
@@ -29,38 +48,52 @@ export class AxonWorkQueue
     async publish
     (
         queue    : string,
-        payload  : Buffer | string | Record<string, any>
-    ): Promise<void>
+        payload  : Buffer | string | Record<string, any>,
+        options  ?: WorkPublishOptions
+    ): Promise<WorkPublishResult>
     {
-        let dataBuf: Buffer;
+        let payloadData: any;
         if( Buffer.isBuffer( payload ))
         {
-            dataBuf = payload;
+            payloadData = payload.toString( 'utf8' );
         }
         else if( typeof payload === 'string' )
         {
-            dataBuf = Buffer.from( payload, 'utf8' );
+            payloadData = payload;
         }
         else
         {
-            dataBuf = Buffer.from( JSON.stringify( payload ));
+            payloadData = payload;
         }
 
-        // Binary framing for work queue publish: empty topic
-        const qBuf = Buffer.from( queue, 'utf8' );
-        const header = Buffer.allocUnsafe( 4 + qBuf.length );
+        const bodyObj: Record<string, any> = {
+            queue,
+            payload : payloadData
+        };
 
-        header.writeUInt16BE( qBuf.length, 0 );
-        qBuf.copy( header, 2 );
-        header.writeUInt16BE( 0, 2 + qBuf.length ); // topic_len = 0
+        if( options?.delayMs !== undefined )
+        {
+            bodyObj[ 'delay_ms' ] = options.delayMs;
+        }
+        if( options?.jobId !== undefined )
+        {
+            bodyObj[ 'job_id' ] = options.jobId;
+        }
 
-        const body = Buffer.concat([ header, dataBuf ]);
+        const body = Buffer.from( JSON.stringify( bodyObj ));
         const resp = await this.#connection.request( StandardOpcode.Publish, body, FrameFlags.ACK_QUORUM );
 
         if( resp.opcode === StandardOpcode.Error )
         {
             throw new Error( `Work queue publish error: ${ resp.payload.toString( 'utf8' ) }` );
         }
+
+        const parsed = JSON.parse( resp.payload.toString( 'utf8' ));
+
+        return {
+            messageId    : BigInt( parsed.offset ?? 0 ),
+            deduplicated : Boolean( parsed.deduplicated )
+        };
     }
 
     async ack( queue: string, messageId: bigint | number ): Promise<void>
@@ -79,18 +112,63 @@ export class AxonWorkQueue
         }
     }
 
-    async nack( queue: string, messageId: bigint | number, maxRetries = 3 ): Promise<void>
+    async nack
+    (
+        queue     : string,
+        messageId : bigint | number,
+        options   ?: NackOptions | number
+    ): Promise<void>
     {
-        const payloadJson = Buffer.from( JSON.stringify({
+        let maxRetries = 3;
+        let backoffMs: number | undefined;
+
+        if( typeof options === 'number' )
+        {
+            maxRetries = options;
+        }
+        else if( options )
+        {
+            if( options.maxRetries !== undefined ){ maxRetries = options.maxRetries }
+            if( options.backoffMs !== undefined ){ backoffMs = options.backoffMs }
+        }
+
+        const payloadObj: Record<string, any> = {
             queue,
             message_id  : Number( messageId ),
             max_retries : maxRetries
-        }));
+        };
+        if( backoffMs !== undefined )
+        {
+            payloadObj[ 'backoff_ms' ] = backoffMs;
+        }
 
+        const payloadJson = Buffer.from( JSON.stringify( payloadObj ));
         const resp = await this.#connection.request( StandardOpcode.Nack, payloadJson );
         if( resp.opcode === StandardOpcode.Error )
         {
             throw new Error( `NACK error: ${ resp.payload.toString( 'utf8' ) }` );
+        }
+    }
+
+    async updateProgress
+    (
+        queue     : string,
+        messageId : bigint | number,
+        progress  : number,
+        data      ?: any
+    ): Promise<void>
+    {
+        const payloadJson = Buffer.from( JSON.stringify({
+            queue,
+            message_id : Number( messageId ),
+            progress,
+            data
+        }));
+
+        const resp = await this.#connection.request( StandardOpcode.JobProgress, payloadJson );
+        if( resp.opcode === StandardOpcode.Error )
+        {
+            throw new Error( `JobProgress error: ${ resp.payload.toString( 'utf8' ) }` );
         }
     }
 
@@ -147,7 +225,8 @@ export class AxonWorkQueue
                     text     : () => data.toString( 'utf8' ),
                     json     : <T>() => JSON.parse( data.toString( 'utf8' )),
                     ack      : async () => this.ack( queue, messageId ),
-                    nack     : async ( maxRetries?: number ) => this.nack( queue, messageId, maxRetries )
+                    nack     : async ( opts?: NackOptions | number ) => this.nack( queue, messageId, opts ),
+                    progress : async ( pct: number, pData?: any ) => this.updateProgress( queue, messageId, pct, pData )
                 };
 
                 try

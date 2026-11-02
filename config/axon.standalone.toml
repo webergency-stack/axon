@@ -26,6 +26,11 @@ heartbeat_timeout_ms = 15000
 default_grace_period_ms = 60000
 auth_timeout_ms = 5000
 
+[connectors.websocket]
+enabled = true
+listen_addr = "127.0.0.1:8885"
+max_frame_size = 65536
+
 [[auth.providers]]
 type = "api_token"
 tokens = [

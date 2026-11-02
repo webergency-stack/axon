@@ -35,8 +35,10 @@ pub struct AxonServer {
     pub cancel_token: CancellationToken,
     pub ht_addr: Option<SocketAddr>,
     pub lb_addr: Option<SocketAddr>,
+    pub ws_addr: Option<SocketAddr>,
     ht_handle: Option<tokio::task::JoinHandle<()>>,
     lb_handle: Option<tokio::task::JoinHandle<()>>,
+    ws_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl AxonServer {
@@ -249,6 +251,41 @@ impl AxonServer {
             lb_handle = Some(handle);
         }
 
+        // 11. Start WebSocket Listener (if enabled)
+        let mut ws_addr = None;
+        let mut ws_handle = None;
+        if let Some(ref ws_cfg) = config.connectors.websocket
+            && ws_cfg.enabled
+        {
+            let listener = TcpListener::bind(&ws_cfg.listen_addr).await?;
+            let bound_addr = listener.local_addr()?;
+            ws_addr = Some(bound_addr);
+
+            let ctx = context.clone();
+            let token = cancel_token.clone();
+            let max_frame = ws_cfg.max_frame_size;
+
+            let handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = token.cancelled() => break,
+                        accept_res = listener.accept() => {
+                            match accept_res {
+                                Ok((stream, _)) => {
+                                    let h = ConnectionHandler::new(ctx.clone());
+                                    tokio::spawn(async move {
+                                        let _ = h.run_websocket(stream, max_frame).await;
+                                    });
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            });
+            ws_handle = Some(handle);
+        }
+
         Ok(Self {
             node_id,
             config,
@@ -260,9 +297,23 @@ impl AxonServer {
             cancel_token,
             ht_addr,
             lb_addr,
+            ws_addr,
             ht_handle,
             lb_handle,
+            ws_handle,
         })
+    }
+
+    pub fn ht_addr(&self) -> Option<SocketAddr> {
+        self.ht_addr
+    }
+
+    pub fn lb_addr(&self) -> Option<SocketAddr> {
+        self.lb_addr
+    }
+
+    pub fn ws_addr(&self) -> Option<SocketAddr> {
+        self.ws_addr
     }
 
     pub async fn shutdown(&self) {
@@ -272,6 +323,9 @@ impl AxonServer {
             h.abort();
         }
         if let Some(ref h) = self.lb_handle {
+            h.abort();
+        }
+        if let Some(ref h) = self.ws_handle {
             h.abort();
         }
     }

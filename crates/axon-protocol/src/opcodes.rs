@@ -38,6 +38,7 @@ pub enum StandardOpcode {
     Ack = 0x40,
     Nack = 0x41,
     CmdAck = 0x42,
+    JobProgress = 0x43,
     FetchOffset = 0x50,
     CommitOffset = 0x51,
     FetchResp = 0x52,
@@ -60,6 +61,7 @@ impl StandardOpcode {
             0x40 => Some(Self::Ack),
             0x41 => Some(Self::Nack),
             0x42 => Some(Self::CmdAck),
+            0x43 => Some(Self::JobProgress),
             0x50 => Some(Self::FetchOffset),
             0x51 => Some(Self::CommitOffset),
             0x52 => Some(Self::FetchResp),
@@ -84,4 +86,5 @@ pub mod flags {
     pub const FLAG_RETAIN: u16 = 0x0008;
     pub const FLAG_MISSED_OVERFLOW: u16 = 0x0010;
     pub const FLAG_INTEGRITY_CRC32: u16 = 0x0020;
+    pub const FLAG_DELAYED: u16 = 0x0040;
 }

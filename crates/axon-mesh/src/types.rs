@@ -7,6 +7,12 @@ pub enum MeshCommand {
         topic: String,
         payload: Vec<u8>,
         retain: bool,
+        #[serde(default)]
+        deliver_at_ms: Option<u64>,
+        #[serde(default)]
+        job_id: Option<String>,
+        #[serde(default)]
+        now_ms: u64,
     },
     Subscribe {
         queue: String,
@@ -34,6 +40,17 @@ pub enum MeshCommand {
         message_id: u64,
         consumer_id: String,
         max_retries: u32,
+        #[serde(default)]
+        backoff_delay_ms: Option<u64>,
+        #[serde(default)]
+        now_ms: u64,
+    },
+    JobProgress {
+        queue: String,
+        message_id: u64,
+        consumer_id: String,
+        progress: u8,
+        data: Option<Vec<u8>>,
     },
     CommitOffset {
         queue: String,
@@ -88,6 +105,8 @@ pub enum MeshResponse {
     Ok,
     Published {
         offset: u64,
+        #[serde(default)]
+        deduplicated: bool,
     },
     LeaseAcquired {
         message_id: u64,

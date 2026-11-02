@@ -17,7 +17,7 @@ use axon_server::admin::AdminRequest;
 use axon_server::config::{
     AclConfig, AuthConfig, AuthProviderConfig, ClusterConfig, ConnectorsConfig,
     HighThroughputConfig, LowBandwidthConfig, PeerConfig, QueueConfigEntry, ServerConfig,
-    TokenEntryConfig,
+    TokenEntryConfig, WebSocketConfig,
 };
 
 async fn create_test_server(node_id: u64, peers: Vec<u64>, hub: MeshNetworkHub) -> AxonServer {
@@ -55,6 +55,11 @@ async fn create_test_server(node_id: u64, peers: Vec<u64>, hub: MeshNetworkHub) 
                 heartbeat_timeout_ms: 5000,
                 default_grace_period_ms: 60000,
                 auth_timeout_ms: 5000,
+            }),
+            websocket: Some(WebSocketConfig {
+                enabled: true,
+                listen_addr: "127.0.0.1:0".into(),
+                max_frame_size: 65536,
             }),
         },
         auth: AuthConfig {
@@ -768,6 +773,246 @@ async fn test_ae6_acl_blocks_unauthorized_queue_publish() {
         assert_eq!(f.opcode, StandardOpcode::FetchResp);
     } else {
         panic!("Expected FetchResp on authorized session");
+    }
+
+    s1.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_ae7_delayed_tasks_deduplication_and_websocket_gateway() {
+    let hub = MeshNetworkHub::new();
+    let s1 = create_test_server(1, vec![], hub).await;
+    sleep(Duration::from_millis(200)).await;
+
+    let ws_addr = s1.ws_addr.expect("WebSocket listener not initialized");
+    let ws_url = format!("ws://{}", ws_addr);
+
+    // 1. Connect WebSocket client
+    let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("WebSocket handshake failed");
+    let (mut ws_sink, mut ws_source) = ws_stream.split();
+
+    // 2. Authenticate over WebSocket
+    let mut codec = AxonFrameCodec::new(65536);
+    let auth_json = serde_json::json!({
+        "token": "admin-token-secret",
+        "subject": "ws-admin-client"
+    });
+    let auth_frame = StandardFrame::new(
+        StandardOpcode::Auth,
+        1,
+        Bytes::from(serde_json::to_vec(&auth_json).unwrap()),
+    );
+    let mut buf = bytes::BytesMut::new();
+    tokio_util::codec::Encoder::encode(&mut codec, AxonFrame::Standard(auth_frame), &mut buf)
+        .unwrap();
+    ws_sink
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            buf.freeze(),
+        ))
+        .await
+        .unwrap();
+
+    let resp_msg = ws_source.next().await.unwrap().unwrap();
+    if let tokio_tungstenite::tungstenite::Message::Binary(bin) = resp_msg {
+        let mut b = bytes::BytesMut::from(&bin[..]);
+        let frame = tokio_util::codec::Decoder::decode(&mut codec, &mut b)
+            .unwrap()
+            .unwrap();
+        if let AxonFrame::Standard(f) = frame {
+            assert_eq!(f.opcode, StandardOpcode::AuthOk);
+        } else {
+            panic!("Expected standard AuthOk frame");
+        }
+    }
+
+    // 3. Create single_consumer queue: tasks.delayed
+    let create_json = serde_json::json!({
+        "action": "create_queue",
+        "name": "tasks.delayed",
+        "queue_type": "single_consumer",
+        "max_messages": 1000
+    });
+    let create_frame = StandardFrame::new(
+        StandardOpcode::Admin,
+        2,
+        Bytes::from(serde_json::to_vec(&create_json).unwrap()),
+    );
+    let mut buf = bytes::BytesMut::new();
+    tokio_util::codec::Encoder::encode(&mut codec, AxonFrame::Standard(create_frame), &mut buf)
+        .unwrap();
+    ws_sink
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            buf.freeze(),
+        ))
+        .await
+        .unwrap();
+    let _ = ws_source.next().await.unwrap().unwrap();
+
+    // 4. Publish delayed task (delay 300ms) with job_id "unique-job-101"
+    let pub_json = serde_json::json!({
+        "queue": "tasks.delayed",
+        "payload": "invoice-job-101",
+        "delay_ms": 300,
+        "job_id": "unique-job-101"
+    });
+    let pub_frame = StandardFrame::new(
+        StandardOpcode::Publish,
+        3,
+        Bytes::from(serde_json::to_vec(&pub_json).unwrap()),
+    );
+    let mut buf = bytes::BytesMut::new();
+    tokio_util::codec::Encoder::encode(&mut codec, AxonFrame::Standard(pub_frame), &mut buf)
+        .unwrap();
+    ws_sink
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            buf.freeze(),
+        ))
+        .await
+        .unwrap();
+
+    let pub_ack_msg = ws_source.next().await.unwrap().unwrap();
+    let mut first_msg_id = 0;
+    if let tokio_tungstenite::tungstenite::Message::Binary(bin) = pub_ack_msg {
+        let mut b = bytes::BytesMut::from(&bin[..]);
+        let frame = tokio_util::codec::Decoder::decode(&mut codec, &mut b)
+            .unwrap()
+            .unwrap();
+        if let AxonFrame::Standard(f) = frame {
+            assert_eq!(f.opcode, StandardOpcode::PubAck);
+            let resp: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            assert_eq!(resp["deduplicated"], false);
+            first_msg_id = resp["offset"].as_u64().unwrap();
+        }
+    }
+
+    // 5. Test Deduplication: Publish duplicate task with identical job_id
+    let pub_dup_json = serde_json::json!({
+        "queue": "tasks.delayed",
+        "payload": "invoice-job-101-duplicate",
+        "delay_ms": 300,
+        "job_id": "unique-job-101"
+    });
+    let pub_dup_frame = StandardFrame::new(
+        StandardOpcode::Publish,
+        4,
+        Bytes::from(serde_json::to_vec(&pub_dup_json).unwrap()),
+    );
+    let mut buf = bytes::BytesMut::new();
+    tokio_util::codec::Encoder::encode(&mut codec, AxonFrame::Standard(pub_dup_frame), &mut buf)
+        .unwrap();
+    ws_sink
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            buf.freeze(),
+        ))
+        .await
+        .unwrap();
+
+    let pub_dup_ack_msg = ws_source.next().await.unwrap().unwrap();
+    if let tokio_tungstenite::tungstenite::Message::Binary(bin) = pub_dup_ack_msg {
+        let mut b = bytes::BytesMut::from(&bin[..]);
+        let frame = tokio_util::codec::Decoder::decode(&mut codec, &mut b)
+            .unwrap()
+            .unwrap();
+        if let AxonFrame::Standard(f) = frame {
+            assert_eq!(f.opcode, StandardOpcode::PubAck);
+            let resp: serde_json::Value = serde_json::from_slice(&f.payload).unwrap();
+            assert_eq!(resp["deduplicated"], true);
+            assert_eq!(resp["offset"].as_u64().unwrap(), first_msg_id);
+        }
+    }
+
+    // 6. Connect a TCP worker to subscribe
+    let mut worker = connect_client(s1.lb_addr.unwrap()).await;
+    let _ = send_auth(&mut worker, "admin-token-secret", 0, None, Some("worker-1")).await;
+
+    let sub_json = serde_json::json!({
+        "queue": "tasks.delayed",
+        "pattern": ""
+    });
+    let sub_frame = StandardFrame::new(
+        StandardOpcode::Subscribe,
+        10,
+        Bytes::from(serde_json::to_vec(&sub_json).unwrap()),
+    );
+    worker.send(AxonFrame::Standard(sub_frame)).await.unwrap();
+    let sub_ack = worker.next().await.unwrap().unwrap();
+    if let AxonFrame::Standard(f) = sub_ack {
+        assert_eq!(f.opcode, StandardOpcode::SubAck);
+    }
+
+    // Verify task is NOT delivered early at 50ms
+    sleep(Duration::from_millis(50)).await;
+    let early_check = tokio::time::timeout(Duration::from_millis(50), worker.next()).await;
+    assert!(
+        early_check.is_err(),
+        "Delayed task must not be delivered before delay expires!"
+    );
+
+    // Wait for the 300ms delay to elapse
+    let delivered = tokio::time::timeout(Duration::from_millis(600), worker.next())
+        .await
+        .expect("Task must be delivered after delay expires")
+        .unwrap()
+        .unwrap();
+
+    if let AxonFrame::Standard(f) = delivered {
+        assert_eq!(f.opcode, StandardOpcode::Deliver);
+        let q_len = u16::from_be_bytes([f.payload[0], f.payload[1]]) as usize;
+        let m_start = 2 + q_len;
+        let claimed_msg_id =
+            u64::from_be_bytes(f.payload[m_start..m_start + 8].try_into().unwrap());
+        assert_eq!(claimed_msg_id, first_msg_id);
+
+        // 7. Test NACK with Backoff: Send NACK with backoff 200ms
+        let nack_json = serde_json::json!({
+            "queue": "tasks.delayed",
+            "message_id": claimed_msg_id,
+            "max_retries": 3,
+            "backoff_ms": 200
+        });
+        let nack_frame = StandardFrame::new(
+            StandardOpcode::Nack,
+            11,
+            Bytes::from(serde_json::to_vec(&nack_json).unwrap()),
+        );
+        worker.send(AxonFrame::Standard(nack_frame)).await.unwrap();
+        let nack_ack = worker.next().await.unwrap().unwrap();
+        if let AxonFrame::Standard(f) = nack_ack {
+            assert_eq!(f.opcode, StandardOpcode::CmdAck);
+        }
+
+        // Verify task is NOT delivered during the 200ms backoff
+        sleep(Duration::from_millis(50)).await;
+        let early_nack_check = tokio::time::timeout(Duration::from_millis(50), worker.next()).await;
+        assert!(
+            early_nack_check.is_err(),
+            "NACKed task must respect backoff delay!"
+        );
+
+        // Wait for backoff to elapse and claim again
+        let redelivered = tokio::time::timeout(Duration::from_millis(500), worker.next())
+            .await
+            .expect("Task must be redelivered after backoff")
+            .unwrap()
+            .unwrap();
+
+        if let AxonFrame::Standard(f_redeliv) = redelivered {
+            assert_eq!(f_redeliv.opcode, StandardOpcode::Deliver);
+
+            // 8. ACK and finish
+            let ack_json = serde_json::json!({
+                "queue": "tasks.delayed",
+                "message_id": claimed_msg_id
+            });
+            let ack_frame = StandardFrame::new(
+                StandardOpcode::Ack,
+                12,
+                Bytes::from(serde_json::to_vec(&ack_json).unwrap()),
+            );
+            worker.send(AxonFrame::Standard(ack_frame)).await.unwrap();
+        }
     }
 
     s1.shutdown().await;

@@ -101,9 +101,18 @@ async fn test_three_node_mesh_consensus_and_replication() {
         topic: "".into(),
         payload: b"charge-credit-card-100".to_vec(),
         retain: false,
+        deliver_at_ms: None,
+        job_id: None,
+        now_ms: 0,
     };
     let pub_resp = write_or_forward(&raft3, &hub, publish_cmd).await.unwrap();
-    assert_eq!(pub_resp, MeshResponse::Published { offset: 0 });
+    assert_eq!(
+        pub_resp,
+        MeshResponse::Published {
+            offset: 0,
+            deduplicated: false
+        }
+    );
 
     // Wait for consensus commit
     sleep(Duration::from_millis(150)).await;
@@ -221,6 +230,9 @@ async fn test_ae1_cross_node_reconnect_grace_period_buffer_drain() {
             topic: "sensors/kitchen/alerts".into(),
             payload: format!("alert-{}", i).into_bytes(),
             retain: false,
+            deliver_at_ms: None,
+            job_id: None,
+            now_ms: 0,
         };
         write_or_forward(&raft2, &hub, pub_cmd).await.unwrap();
     }
@@ -297,9 +309,18 @@ async fn test_ae5_quorum_durability_survives_leader_shutdown() {
         topic: "".into(),
         payload: b"message-M99-audit-payload".to_vec(),
         retain: false,
+        deliver_at_ms: None,
+        job_id: None,
+        now_ms: 0,
     };
     let resp = write_or_forward(&raft1, &hub, pub_m99).await.unwrap();
-    assert_eq!(resp, MeshResponse::Published { offset: 0 });
+    assert_eq!(
+        resp,
+        MeshResponse::Published {
+            offset: 0,
+            deduplicated: false
+        }
+    );
 
     // Wait for quorum replication
     sleep(Duration::from_millis(150)).await;
@@ -317,9 +338,18 @@ async fn test_ae5_quorum_durability_survives_leader_shutdown() {
         topic: "".into(),
         payload: b"message-M100-audit-payload".to_vec(),
         retain: false,
+        deliver_at_ms: None,
+        job_id: None,
+        now_ms: 0,
     };
     let resp2 = write_or_forward(&raft2, &hub, pub_m100).await.unwrap();
-    assert_eq!(resp2, MeshResponse::Published { offset: 1 });
+    assert_eq!(
+        resp2,
+        MeshResponse::Published {
+            offset: 1,
+            deduplicated: false
+        }
+    );
 
     // Verify Node 2 and Node 3 state machines have BOTH M99 and M100 intact!
     for sm in [&sm2, &sm3] {

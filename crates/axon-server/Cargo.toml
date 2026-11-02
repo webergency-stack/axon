@@ -22,6 +22,7 @@ tracing-subscriber = { workspace = true }
 crc32fast = { workspace = true }
 openraft = { workspace = true }
 futures-util = { workspace = true }
+tokio-tungstenite = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

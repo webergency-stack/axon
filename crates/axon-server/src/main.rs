@@ -30,10 +30,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let server = AxonServer::start(config, None).await?;
 
     tracing::info!(
-        "Axon broker node {} started successfully. HighThroughput: {:?}, LowBandwidth: {:?}",
+        "Axon broker node {} started successfully. HighThroughput: {:?}, LowBandwidth: {:?}, WebSocket: {:?}",
         server.node_id,
         server.ht_addr,
-        server.lb_addr
+        server.lb_addr,
+        server.ws_addr
     );
 
     tokio::signal::ctrl_c().await?;

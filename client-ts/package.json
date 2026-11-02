@@ -10,6 +10,7 @@
         "example:pubsub": "tsx examples/01-pubsub.ts",
         "example:work-queue": "tsx examples/02-work-queue.ts",
         "example:stream": "tsx examples/03-stream.ts",
+        "example:delayed": "tsx examples/04-delayed-work-queue.ts",
         "example:all": "tsx examples/run-all.ts",
         "test": "tsx test/client.test.ts"
     },

@@ -52,6 +52,7 @@ export enum StandardOpcode
     Ack          = 0x40,
     Nack         = 0x41,
     CmdAck       = 0x42,
+    JobProgress  = 0x43,
     FetchOffset  = 0x50,
     CommitOffset = 0x51,
     FetchResp    = 0x52,
@@ -67,7 +68,8 @@ export const FrameFlags =
     ACK_LOCAL       : 0x0004,
     RETAIN          : 0x0008,
     MISSED_OVERFLOW : 0x0010,
-    INTEGRITY_CRC32 : 0x0020
+    INTEGRITY_CRC32 : 0x0020,
+    DELAYED         : 0x0040
 } as const;
 
 export type StandardFrame =

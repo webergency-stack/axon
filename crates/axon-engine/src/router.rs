@@ -209,6 +209,18 @@ impl QueueRouter {
         queue_name: &str,
         payload: Bytes,
     ) -> Result<u64, QueueRouterError> {
+        self.publish_work_queue_with_options(queue_name, payload, None, None, 0)
+            .map(|(id, _)| id)
+    }
+
+    pub fn publish_work_queue_with_options(
+        &mut self,
+        queue_name: &str,
+        payload: Bytes,
+        deliver_at_ms: Option<u64>,
+        job_id: Option<String>,
+        now_ms: u64,
+    ) -> Result<(u64, bool), QueueRouterError> {
         let queue = self
             .queues
             .get_mut(queue_name)
@@ -224,7 +236,7 @@ impl QueueRouter {
                             });
                         }
                         OverflowPolicy::DropNewest => {
-                            return Ok(u64::MAX); // dropped
+                            return Ok((u64::MAX, false)); // dropped
                         }
                         OverflowPolicy::DropOldest => {
                             if processor.evict_oldest_unleased().is_none() {
@@ -236,7 +248,7 @@ impl QueueRouter {
                         }
                     }
                 }
-                Ok(processor.publish(payload))
+                Ok(processor.publish_with_options(payload, deliver_at_ms, job_id, now_ms))
             }
             _ => Err(QueueRouterError::TypeMismatch {
                 expected: "SingleConsumer",
@@ -297,6 +309,18 @@ impl QueueRouter {
         consumer_id: &str,
         max_retries: u32,
     ) -> Result<Option<NackOutcome>, QueueRouterError> {
+        self.nack_with_backoff(queue_name, message_id, consumer_id, max_retries, None, 0)
+    }
+
+    pub fn nack_with_backoff(
+        &mut self,
+        queue_name: &str,
+        message_id: u64,
+        consumer_id: &str,
+        max_retries: u32,
+        backoff_delay_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<Option<NackOutcome>, QueueRouterError> {
         let (outcome, dlq_target) = {
             let queue = self
                 .queues
@@ -305,7 +329,13 @@ impl QueueRouter {
 
             match queue {
                 QueueInstance::SingleConsumer { config, processor } => {
-                    let outcome = processor.nack(message_id, consumer_id, max_retries);
+                    let outcome = processor.nack_with_backoff(
+                        message_id,
+                        consumer_id,
+                        max_retries,
+                        backoff_delay_ms,
+                        now_ms,
+                    );
                     (outcome, config.dlq.clone())
                 }
                 _ => {
@@ -324,6 +354,30 @@ impl QueueRouter {
         }
 
         Ok(outcome)
+    }
+
+    pub fn update_progress(
+        &mut self,
+        queue_name: &str,
+        message_id: u64,
+        consumer_id: &str,
+        progress: u8,
+        data: Option<Bytes>,
+    ) -> Result<bool, QueueRouterError> {
+        let queue = self
+            .queues
+            .get_mut(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::SingleConsumer { processor, .. } => {
+                Ok(processor.update_progress(message_id, consumer_id, progress, data))
+            }
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "SingleConsumer",
+                found: queue.type_name(),
+            }),
+        }
     }
 
     pub fn publish_stream(

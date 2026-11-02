@@ -216,6 +216,86 @@ async function runTestSuite(): Promise<void>
         await new Promise(( r ) => setTimeout( r, 50 ));
         console.log( '  -> Compact PING / PONG keepalive PASSED' );
 
+        // -------------------------------------------------------------
+        // TEST 5: BullMQ Delayed Execution, Deduplication & Backoff
+        // -------------------------------------------------------------
+        console.log( 'TEST 5: BullMQ Delayed Tasks, Idempotency & Backoff' );
+
+        // 5a. Deduplication
+        const pubTask1 = await client.workQueue.publish(
+            'jobs.billing',
+            { chargeId: 'CH-1' },
+            { delayMs: 250, jobId: 'dedup-job-key' }
+        );
+        const pubTask2 = await client.workQueue.publish(
+            'jobs.billing',
+            { chargeId: 'CH-1-dup' },
+            { delayMs: 250, jobId: 'dedup-job-key' }
+        );
+
+        if( !pubTask2.deduplicated || pubTask1.messageId !== pubTask2.messageId )
+        {
+            throw new Error( `Deduplication failed: first=${ pubTask1.messageId }, second=${ pubTask2.messageId }, isDup=${ pubTask2.deduplicated }` );
+        }
+        console.log( '  -> Task idempotency / deduplication PASSED' );
+
+        // 5b. Delayed execution & backoff NACK
+        let delayedClaimed = 0;
+        const stopDelayedWorker = await client.workQueue.process( 'jobs.billing', async ( job ) =>
+        {
+            delayedClaimed++;
+            if( delayedClaimed === 1 )
+            {
+                await job.progress( 50 );
+                await job.nack({ maxRetries: 3, backoffMs: 200 });
+            }
+            else
+            {
+                await job.ack();
+            }
+        });
+
+        // Wait for initial delay (250ms) + backoff (200ms)
+        await new Promise(( r ) => setTimeout( r, 800 ));
+        stopDelayedWorker();
+
+        if( delayedClaimed < 2 )
+        {
+            throw new Error( `Expected delayed task to be processed twice (after backoff), but got ${ delayedClaimed } claims` );
+        }
+        console.log( '  -> Delayed task execution and backoff retry PASSED' );
+
+        // -------------------------------------------------------------
+        // TEST 6: WebSocket Gateway on Port 8885
+        // -------------------------------------------------------------
+        console.log( 'TEST 6: WebSocket Binary Gateway (Port 8885)' );
+
+        const wsClient = new AxonClient({
+            transport : 'ws',
+            port      : 8885,
+            token     : 'dev-admin-token-12345'
+        });
+        await wsClient.connect();
+
+        let wsMsgReceived = false;
+        const unsubWs = await wsClient.pubsub.subscribe( 'telemetry.sensors', 'sensors/ws/test', ( msg ) =>
+        {
+            wsMsgReceived = true;
+        });
+
+        await new Promise(( r ) => setTimeout( r, 50 ));
+        await wsClient.pubsub.publish( 'telemetry.sensors', 'sensors/ws/test', { hello: 'from-websocket' });
+        await new Promise(( r ) => setTimeout( r, 150 ));
+
+        await unsubWs();
+        await wsClient.disconnect();
+
+        if( !wsMsgReceived )
+        {
+            throw new Error( 'WebSocket message delivery failed' );
+        }
+        console.log( '  -> WebSocket Gateway publish & subscribe PASSED' );
+
         await client.disconnect();
         console.log( '\nALL TESTS PASSED SUCCESSFULLY!' );
     }
