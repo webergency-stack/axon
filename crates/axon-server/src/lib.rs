@@ -37,9 +37,11 @@ pub struct AxonServer {
     pub ht_addr: Option<SocketAddr>,
     pub lb_addr: Option<SocketAddr>,
     pub ws_addr: Option<SocketAddr>,
+    pub http_addr: Option<SocketAddr>,
     ht_handle: Option<tokio::task::JoinHandle<()>>,
     lb_handle: Option<tokio::task::JoinHandle<()>>,
     ws_handle: Option<tokio::task::JoinHandle<()>>,
+    http_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl AxonServer {
@@ -357,6 +359,22 @@ impl AxonServer {
             ws_handle = Some(handle);
         }
 
+        // 12. Start HTTP Metrics & Health Server (if enabled)
+        let mut http_addr = None;
+        let mut http_handle = None;
+        if let Some(ref http_cfg) = config.connectors.http
+            && http_cfg.enabled
+        {
+            let server = crate::connector::HttpServer::new(
+                http_cfg.listen_addr.clone(),
+                raft.clone(),
+                state_machine.clone(),
+            );
+            let (addr, handle) = server.run().await?;
+            http_addr = Some(addr);
+            http_handle = Some(handle);
+        }
+
         Ok(Self {
             node_id,
             config,
@@ -369,9 +387,11 @@ impl AxonServer {
             ht_addr,
             lb_addr,
             ws_addr,
+            http_addr,
             ht_handle,
             lb_handle,
             ws_handle,
+            http_handle,
         })
     }
 
@@ -387,6 +407,10 @@ impl AxonServer {
         self.ws_addr
     }
 
+    pub fn http_addr(&self) -> Option<SocketAddr> {
+        self.http_addr
+    }
+
     pub async fn shutdown(&self) {
         self.cancel_token.cancel();
         self.leader_timers.stop();
@@ -397,6 +421,9 @@ impl AxonServer {
             h.abort();
         }
         if let Some(ref h) = self.ws_handle {
+            h.abort();
+        }
+        if let Some(ref h) = self.http_handle {
             h.abort();
         }
     }

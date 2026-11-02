@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -114,6 +115,59 @@ impl SegmentWalStore {
         }
 
         Ok(deleted_count)
+    }
+
+    /// Kafka-style Log Compaction by Key:
+    /// Scans live records, identifies the newest offset for each key using `key_extractor`,
+    /// removes superseded records and expired tombstones from the live index, and prunes empty segments.
+    pub fn compact_by_key<F>(
+        &mut self,
+        tombstone_grace_ms: u64,
+        now_ms: u64,
+        key_extractor: F,
+    ) -> Result<usize, AxonStorageError>
+    where
+        F: Fn(&Record) -> Option<(Bytes, bool)>,
+    {
+        use std::collections::HashMap;
+
+        if self.index.is_empty() {
+            return Ok(0);
+        }
+
+        let offsets: Vec<u64> = self.index.keys().copied().collect();
+        let mut newest_for_key: HashMap<Bytes, (u64, bool, u64)> = HashMap::new();
+
+        // 1. Scan records to determine the newest offset for each key
+        for &off in &offsets {
+            if let Ok(rec) = self.read_at(off)
+                && let Some((key, is_tombstone)) = key_extractor(&rec)
+            {
+                newest_for_key.insert(key, (off, is_tombstone, rec.timestamp));
+            }
+        }
+
+        // 2. Identify superseded or expired tombstone offsets
+        let mut to_remove = Vec::new();
+        for &off in &offsets {
+            if let Ok(rec) = self.read_at(off)
+                && let Some((key, is_tombstone)) = key_extractor(&rec)
+                && let Some(&(latest_off, _, ts)) = newest_for_key.get(&key)
+                && (off < latest_off || (is_tombstone && ts + tombstone_grace_ms <= now_ms))
+            {
+                to_remove.push(off);
+            }
+        }
+
+        let removed_count = to_remove.len();
+        for off in to_remove {
+            self.index.remove(&off);
+        }
+
+        // 3. Compact sealed segments if any have no more live records
+        self.compact()?;
+
+        Ok(removed_count)
     }
 }
 

@@ -41,8 +41,21 @@ pub struct ConnectorsConfig {
     pub high_throughput: Option<HighThroughputConfig>,
     pub low_bandwidth: Option<LowBandwidthConfig>,
     pub websocket: Option<WebSocketConfig>,
+    pub http: Option<HttpMetricsConfig>,
     #[serde(default)]
     pub tls: Option<TlsConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpMetricsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_http_listen_addr")]
+    pub listen_addr: String,
+}
+
+fn default_http_listen_addr() -> String {
+    "127.0.0.1:8886".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

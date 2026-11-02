@@ -73,6 +73,7 @@ async fn create_test_server_with_tls(
                 max_frame_size: 65536,
                 tls: None,
             }),
+            http: None,
             tls,
         },
         tenants: Vec::new(),
@@ -1224,6 +1225,7 @@ async fn create_multitenant_test_server(node_id: u64, hub: MeshNetworkHub) -> Ax
             }),
             low_bandwidth: None,
             websocket: None,
+            http: None,
             tls: None,
         },
         tenants: vec![
@@ -1556,6 +1558,94 @@ async fn test_ae9_multitenancy_rbac_and_quotas() {
         let r4 = f4.next().await.unwrap().unwrap();
         assert!(matches!(r4, AxonFrame::Standard(ref f) if f.opcode == StandardOpcode::AuthOk));
     }
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_ae10_http_health_and_prometheus_metrics() {
+    use axon_server::config::HttpMetricsConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let hub = MeshNetworkHub::new();
+    let config = ServerConfig {
+        node_id: 60,
+        data_dir: "./target/test-data/node-60".into(),
+        cluster: ClusterConfig {
+            secret: "test-cluster-secret-32-bytes-long".into(),
+            peers: vec![],
+            listen_addr: "127.0.0.1:93060".into(),
+        },
+        connectors: ConnectorsConfig {
+            high_throughput: None,
+            low_bandwidth: None,
+            websocket: None,
+            http: Some(HttpMetricsConfig {
+                enabled: true,
+                listen_addr: "127.0.0.1:0".into(),
+            }),
+            tls: None,
+        },
+        tenants: vec![],
+        auth: AuthConfig::default(),
+        acls: vec![],
+        queues: vec![QueueConfigEntry {
+            name: "metrics.test.queue".into(),
+            queue_type: "pubsub".into(),
+            storage_tier: "memory".into(),
+            max_messages: 1000,
+            max_bytes: 1048576,
+            overflow_policy: "drop-oldest".into(),
+            lease_timeout_ms: None,
+            max_retries: None,
+            dlq: None,
+            retention_hours: None,
+            ack_mode: None,
+        }],
+    };
+
+    let server = AxonServer::start(config, Some(hub)).await.unwrap();
+    let http_addr = server.http_addr().expect("HTTP server must be bound");
+
+    async fn send_http_get(addr: std::net::SocketAddr, path: &str) -> String {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            path
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    // 1. GET /healthz
+    let res_health = send_http_get(http_addr, "/healthz").await;
+    assert!(res_health.starts_with("HTTP/1.1 200 OK"));
+    assert!(res_health.contains("OK"));
+
+    // 2. GET /livez
+    let res_live = send_http_get(http_addr, "/livez").await;
+    assert!(res_live.starts_with("HTTP/1.1 200 OK"));
+    assert!(res_live.contains("OK"));
+
+    // 3. GET /readyz (node 60 is standalone single-node, auto-elected leader)
+    sleep(Duration::from_millis(100)).await;
+    let res_ready = send_http_get(http_addr, "/readyz").await;
+    assert!(res_ready.starts_with("HTTP/1.1 200 OK"));
+    assert!(res_ready.contains("READY"));
+
+    // 4. GET /metrics (Prometheus exposition format)
+    let res_metrics = send_http_get(http_addr, "/metrics").await;
+    assert!(res_metrics.starts_with("HTTP/1.1 200 OK"));
+    assert!(res_metrics.contains("axon_uptime_seconds"));
+    assert!(res_metrics.contains("axon_raft_node_id 60"));
+    assert!(res_metrics.contains("axon_raft_is_leader 1"));
+    assert!(res_metrics.contains("axon_queue_messages{queue=\"metrics.test.queue\"} 0"));
+
+    // 5. GET /invalid -> 404
+    let res_404 = send_http_get(http_addr, "/nonexistent").await;
+    assert!(res_404.starts_with("HTTP/1.1 404 Not Found"));
 
     server.shutdown().await;
 }

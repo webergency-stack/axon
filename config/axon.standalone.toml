@@ -31,6 +31,10 @@ enabled = true
 listen_addr = "127.0.0.1:8885"
 max_frame_size = 65536
 
+[connectors.http]
+enabled = true
+listen_addr = "127.0.0.1:8886"
+
 [[auth.providers]]
 type = "api_token"
 tokens = [

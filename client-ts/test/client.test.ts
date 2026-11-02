@@ -376,6 +376,33 @@ async function runTestSuite(): Promise<void>
 
         await tenantAClient1.disconnect();
 
+        // -------------------------------------------------------------
+        // TEST 8: HTTP Healthz, Readyz & Prometheus Metrics
+        // -------------------------------------------------------------
+        console.log( 'TEST 8: HTTP Health & Prometheus Metrics' );
+
+        const healthRes = await fetch( 'http://127.0.0.1:8886/healthz' );
+        const healthText = await healthRes.text();
+        if( healthRes.status !== 200 || !healthText.includes( 'OK' ))
+        {
+            throw new Error( `Expected /healthz to return 200 OK, got: ${ healthRes.status } ${ healthText }` );
+        }
+
+        const readyRes = await fetch( 'http://127.0.0.1:8886/readyz' );
+        const readyText = await readyRes.text();
+        if( readyRes.status !== 200 || !readyText.includes( 'READY' ))
+        {
+            throw new Error( `Expected /readyz to return 200 READY, got: ${ readyRes.status } ${ readyText }` );
+        }
+
+        const metricsRes = await fetch( 'http://127.0.0.1:8886/metrics' );
+        const metricsText = await metricsRes.text();
+        if( metricsRes.status !== 200 || !metricsText.includes( 'axon_uptime_seconds' ) || !metricsText.includes( 'axon_raft_is_leader 1' ))
+        {
+            throw new Error( `Expected /metrics to return Prometheus metrics, got: ${ metricsText }` );
+        }
+        console.log( '  -> /healthz, /readyz & Prometheus /metrics PASSED' );
+
         await client.disconnect();
         console.log( '\nALL TESTS PASSED SUCCESSFULLY!' );
     }

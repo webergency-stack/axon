@@ -606,3 +606,155 @@ fn test_quota_manager_enforcement() {
         })
     );
 }
+
+#[test]
+fn test_stream_key_compaction_and_materialized_view() {
+    use axon_engine::MultiConsumerProcessor;
+    use bytes::Bytes;
+
+    let mut stream = MultiConsumerProcessor::new();
+
+    // 1. Publish keyed changelog updates
+    stream.publish_keyed("account:1", Bytes::from("{\"balance\": 100}"), 1000);
+    stream.publish_keyed("account:2", Bytes::from("{\"balance\": 250}"), 1050);
+    stream.publish_keyed("account:1", Bytes::from("{\"balance\": 150}"), 1100); // Supersedes first
+    stream.publish_keyed("account:3", Bytes::from("{\"balance\": 500}"), 1150);
+    stream.publish_keyed("account:2", Bytes::new(), 1200); // Tombstone deleting account:2
+
+    assert_eq!(stream.len(), 5);
+
+    // 2. Materialized view before compaction
+    let view = stream.materialized_view();
+    assert_eq!(view.len(), 2);
+    assert_eq!(
+        view.get("account:1").unwrap(),
+        &Bytes::from("{\"balance\": 150}")
+    );
+    assert_eq!(
+        view.get("account:3").unwrap(),
+        &Bytes::from("{\"balance\": 500}")
+    );
+    assert!(!view.contains_key("account:2")); // Deleted by tombstone
+
+    // 3. Compact at now_ms = 1300 with tombstone_grace_ms = 500
+    // Both account:1 v1 and account:2 v1 are superseded -> 2 records removed.
+    // account:2 tombstone was created at 1200, so 1200 + 500 = 1700 > 1300 -> retained.
+    let pruned1 = stream.compact(500, 1300);
+    assert_eq!(pruned1, 2); // 2 superseded records removed
+    assert_eq!(stream.len(), 3);
+
+    // 4. Compact at now_ms = 1800 (tombstone grace has expired)
+    let pruned2 = stream.compact(500, 1800);
+    assert_eq!(pruned2, 1); // tombstone purged
+    assert_eq!(stream.len(), 2);
+
+    // Live point lookup by key
+    let acc1 = stream.get_latest_by_key("account:1").unwrap();
+    assert_eq!(acc1.payload, Bytes::from("{\"balance\": 150}"));
+    assert!(stream.get_latest_by_key("account:2").is_none());
+}
+
+#[test]
+fn test_work_queue_job_dag_flows_and_recurring_schedule() {
+    use axon_engine::SingleConsumerProcessor;
+    use bytes::Bytes;
+
+    let mut q = SingleConsumerProcessor::new();
+
+    // 1. Parent-child Job DAG / Flow (Celery Chord / BullMQ Flow)
+    // Job A and Job B run first
+    let (id_a, _) = q.publish_advanced(
+        Bytes::from("download-dataset"),
+        None,
+        Some("job-download".into()),
+        None,
+        None,
+        vec![],
+        1000,
+    );
+    let (id_b, _) = q.publish_advanced(
+        Bytes::from("preprocess-features"),
+        None,
+        Some("job-preprocess".into()),
+        None,
+        None,
+        vec![],
+        1000,
+    );
+
+    // Job C depends on both Job A and Job B
+    let (id_c, _) = q.publish_advanced(
+        Bytes::from("train-model-aggregator"),
+        None,
+        Some("job-aggregate".into()),
+        None,
+        None,
+        vec!["job-download".into(), "job-preprocess".into()],
+        1000,
+    );
+
+    assert_eq!(q.ready_len(), 2);
+    assert_eq!(q.waiting_deps_len(), 1);
+
+    // Lease 1st available job (either A or B)
+    let lease1 = q.acquire_lease("worker-1", 1000, 5000).unwrap();
+    assert!(lease1.message_id == id_a || lease1.message_id == id_b);
+    let first_id = lease1.message_id;
+
+    // Lease 2nd available job
+    let lease2 = q.acquire_lease("worker-2", 1000, 5000).unwrap();
+    assert!(lease2.message_id == id_a || lease2.message_id == id_b);
+    assert_ne!(lease2.message_id, first_id);
+
+    // No other ready jobs: Job C is still blocked on its dependencies!
+    assert!(q.acquire_lease("worker-3", 1000, 5000).is_none());
+
+    // ACK 1st job
+    assert!(q.ack_with_time(lease1.message_id, "worker-1", 1100));
+    // Job C is still waiting for 2nd job
+    assert!(q.acquire_lease("worker-3", 1100, 5000).is_none());
+    assert_eq!(q.waiting_deps_len(), 1);
+
+    // ACK 2nd job -> All prerequisites for Job C resolved!
+    assert!(q.ack_with_time(lease2.message_id, "worker-2", 1200));
+    assert_eq!(q.waiting_deps_len(), 0);
+    assert_eq!(q.ready_len(), 1);
+
+    // Worker can now lease Job C!
+    let lease_c = q.acquire_lease("worker-aggregator", 1200, 5000).unwrap();
+    assert_eq!(lease_c.message_id, id_c);
+
+    // 2. Dynamic Lease Renewal / Worker Heartbeat
+    // Progress update extends lease deadline by 10,000ms
+    assert!(q.update_progress_and_renew(id_c, "worker-aggregator", 50, None, Some(10_000), 1500));
+    // At original deadline (6200), it should NOT expire because it was renewed until 11500
+    let expired = q.expire_leases(6200, 3);
+    assert!(expired.is_empty());
+
+    // Complete Job C
+    assert!(q.ack_with_time(id_c, "worker-aggregator", 7000));
+
+    // 3. Repeatable recurring task (cron/interval)
+    let (id_r, _) = q.publish_advanced(
+        Bytes::from("recurring-backup"),
+        None,
+        Some("backup-job".into()),
+        None,
+        Some(60_000), // repeats every 60s
+        vec![],
+        10000,
+    );
+
+    let lease_r = q.acquire_lease("backup-worker", 10000, 5000).unwrap();
+    assert_eq!(lease_r.message_id, id_r);
+
+    // When ACKed at t=10100, next instance is automatically scheduled at 10100 + 60000 = 70100
+    assert!(q.ack_with_time(id_r, "backup-worker", 10100));
+    assert_eq!(q.delayed_len(), 1);
+
+    // At t=50000, not ready yet
+    assert_eq!(q.promote_delayed(50000), 0);
+    // At t=70100, promoted to ready!
+    assert_eq!(q.promote_delayed(70100), 1);
+    assert_eq!(q.ready_len(), 1);
+}

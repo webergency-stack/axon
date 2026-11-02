@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkItem {
@@ -8,6 +8,9 @@ pub struct WorkItem {
     pub attempts: u32,
     pub priority: u8,
     pub payload: Bytes,
+    pub job_id: Option<String>,
+    pub repeat_every_ms: Option<u64>,
+    pub depends_on: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +81,9 @@ pub struct SingleConsumerProcessor {
     delayed: BinaryHeap<Reverse<DelayedWorkItem>>,
     leases: HashMap<u64, LeaseState>,
     dedup_map: HashMap<String, (u64, u64)>, // job_id -> (message_id, expires_at_ms)
+    completed_jobs: HashMap<String, u64>,   // job_id -> completed_at_ms
+    waiting_deps: HashMap<u64, (WorkItem, HashSet<String>)>,
+    dependents: HashMap<String, Vec<u64>>, // prerequisite_job_id -> waiting message_ids
     next_message_id: u64,
 }
 
@@ -98,6 +104,30 @@ impl SingleConsumerProcessor {
         priority: Option<u8>,
         now_ms: u64,
     ) -> (u64, bool) {
+        self.publish_advanced(
+            payload,
+            deliver_at_ms,
+            job_id,
+            priority,
+            None,
+            Vec::new(),
+            now_ms,
+        )
+    }
+
+    /// Full-featured publish supporting delays, priorities, idempotency deduplication,
+    /// repeatable schedules (intervals/cron), and parent-child dependency flows (DAGs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_advanced(
+        &mut self,
+        payload: Bytes,
+        deliver_at_ms: Option<u64>,
+        job_id: Option<String>,
+        priority: Option<u8>,
+        repeat_every_ms: Option<u64>,
+        depends_on: Vec<String>,
+        now_ms: u64,
+    ) -> (u64, bool) {
         // 1. Check idempotency / deduplication
         if let Some(ref jid) = job_id
             && let Some(&(existing_id, expires_at)) = self.dedup_map.get(jid)
@@ -109,9 +139,10 @@ impl SingleConsumerProcessor {
         let message_id = self.next_message_id;
         self.next_message_id += 1;
 
-        if let Some(jid) = job_id {
+        if let Some(ref jid) = job_id {
             // Deduplication window: 5 minutes (300,000 ms)
-            self.dedup_map.insert(jid, (message_id, now_ms + 300_000));
+            self.dedup_map
+                .insert(jid.clone(), (message_id, now_ms + 300_000));
         }
 
         let item = WorkItem {
@@ -119,9 +150,29 @@ impl SingleConsumerProcessor {
             attempts: 0,
             priority: priority.unwrap_or(0),
             payload,
+            job_id: job_id.clone(),
+            repeat_every_ms,
+            depends_on: depends_on.clone(),
         };
 
-        // 2. Delayed execution check
+        // 2. Check for unresolved dependencies (Job DAG / Flow)
+        let unresolved: HashSet<String> = depends_on
+            .into_iter()
+            .filter(|dep| !self.completed_jobs.contains_key(dep))
+            .collect();
+
+        if !unresolved.is_empty() {
+            for dep in &unresolved {
+                self.dependents
+                    .entry(dep.clone())
+                    .or_default()
+                    .push(message_id);
+            }
+            self.waiting_deps.insert(message_id, (item, unresolved));
+            return (message_id, false);
+        }
+
+        // 3. Delayed execution check
         if let Some(target_time) = deliver_at_ms
             && target_time > now_ms
         {
@@ -175,10 +226,59 @@ impl SingleConsumerProcessor {
     }
 
     pub fn ack(&mut self, message_id: u64, consumer_id: &str) -> bool {
-        if let Some(lease) = self.leases.get(&message_id)
-            && lease.assigned_consumer == consumer_id
-        {
-            self.leases.remove(&message_id);
+        self.ack_with_time(message_id, consumer_id, 0)
+    }
+
+    pub fn ack_with_time(&mut self, message_id: u64, consumer_id: &str, now_ms: u64) -> bool {
+        if let Some(lease) = self.leases.remove(&message_id) {
+            if lease.assigned_consumer != consumer_id {
+                self.leases.insert(message_id, lease);
+                return false;
+            }
+
+            // 1. If job had a job_id, mark completed and resolve downstream dependents
+            if let Some(ref jid) = lease.item.job_id {
+                self.completed_jobs.insert(jid.clone(), now_ms);
+                if let Some(waiting_msg_ids) = self.dependents.remove(jid) {
+                    for w_id in waiting_msg_ids {
+                        if let Some((_, unres)) = self.waiting_deps.get_mut(&w_id) {
+                            unres.remove(jid);
+                        }
+                        let is_ready = self
+                            .waiting_deps
+                            .get(&w_id)
+                            .is_some_and(|(_, unres)| unres.is_empty());
+                        if is_ready {
+                            let (ready_item, _) = self.waiting_deps.remove(&w_id).unwrap();
+                            self.ready.push(PrioritizedWorkItem(ready_item));
+                        }
+                    }
+                }
+            }
+
+            // 2. Repeatable schedule: automatically spawn next recurrence
+            if let Some(every_ms) = lease.item.repeat_every_ms {
+                let next_id = self.next_message_id;
+                self.next_message_id += 1;
+                let next_item = WorkItem {
+                    message_id: next_id,
+                    attempts: 0,
+                    priority: lease.item.priority,
+                    payload: lease.item.payload.clone(),
+                    job_id: lease
+                        .item
+                        .job_id
+                        .as_ref()
+                        .map(|j| format!("{}:{}", j, next_id)),
+                    repeat_every_ms: Some(every_ms),
+                    depends_on: Vec::new(),
+                };
+                self.delayed.push(Reverse(DelayedWorkItem {
+                    deliver_at_ms: now_ms + every_ms,
+                    item: next_item,
+                }));
+            }
+
             return true;
         }
         false
@@ -201,12 +301,13 @@ impl SingleConsumerProcessor {
         backoff_delay_ms: Option<u64>,
         now_ms: u64,
     ) -> Option<NackOutcome> {
-        let lease = self.leases.get(&message_id)?;
+        let lease = self.leases.remove(&message_id)?;
+
         if lease.assigned_consumer != consumer_id {
+            self.leases.insert(message_id, lease);
             return None;
         }
 
-        let lease = self.leases.remove(&message_id).unwrap();
         if lease.attempts >= max_retries {
             Some(NackOutcome::DeadLetter(lease.item))
         } else if let Some(delay) = backoff_delay_ms
@@ -231,11 +332,27 @@ impl SingleConsumerProcessor {
         progress: u8,
         data: Option<Bytes>,
     ) -> bool {
+        self.update_progress_and_renew(message_id, consumer_id, progress, data, None, 0)
+    }
+
+    /// Updates task progress and optionally renews/extends the lease deadline (worker heartbeat)
+    pub fn update_progress_and_renew(
+        &mut self,
+        message_id: u64,
+        consumer_id: &str,
+        progress: u8,
+        data: Option<Bytes>,
+        extend_lease_ms: Option<u64>,
+        now_ms: u64,
+    ) -> bool {
         if let Some(lease) = self.leases.get_mut(&message_id)
             && lease.assigned_consumer == consumer_id
         {
             lease.progress = progress;
             lease.progress_data = data;
+            if let Some(extend_ms) = extend_lease_ms {
+                lease.lease_deadline_ms = now_ms + extend_ms;
+            }
             return true;
         }
         false
@@ -263,7 +380,6 @@ impl SingleConsumerProcessor {
                 outcomes.push((id, LeaseExpiryOutcome::Requeued));
             }
         }
-
         outcomes
     }
 
@@ -279,8 +395,12 @@ impl SingleConsumerProcessor {
         self.leases.len()
     }
 
+    pub fn waiting_deps_len(&self) -> usize {
+        self.waiting_deps.len()
+    }
+
     pub fn total_messages(&self) -> usize {
-        self.ready.len() + self.delayed.len() + self.leases.len()
+        self.ready.len() + self.delayed.len() + self.leases.len() + self.waiting_deps.len()
     }
 
     pub fn evict_oldest_unleased(&mut self) -> Option<WorkItem> {

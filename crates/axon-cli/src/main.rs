@@ -2,6 +2,7 @@ use bytes::Bytes;
 use clap::{Args, Parser, Subcommand};
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 
@@ -17,8 +18,14 @@ struct Cli {
     #[arg(short, long, default_value = "127.0.0.1:8884")]
     server: String,
 
+    #[arg(long, default_value = "127.0.0.1:8886")]
+    http_server: String,
+
     #[arg(short, long, default_value = "dev-admin-token-12345")]
     token: String,
+
+    #[arg(long)]
+    tenant: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
@@ -29,10 +36,22 @@ enum Commands {
     /// Show cluster status and Raft leadership
     Status,
 
+    /// Query HTTP /healthz and /readyz probes
+    Health,
+
+    /// Query Prometheus /metrics endpoint
+    Metrics,
+
     /// Manage queues (create, list, delete)
     Queue {
         #[command(subcommand)]
         action: QueueCommands,
+    },
+
+    /// Multi-tenant quotas and ACL administration
+    Tenant {
+        #[command(subcommand)]
+        action: TenantCommands,
     },
 
     /// IoT Pub/Sub operations
@@ -41,10 +60,16 @@ enum Commands {
         action: PubsubCommands,
     },
 
-    /// Work queue operations (delayed tasks, leases, ACK/NACK)
+    /// Work queue operations (delayed tasks, leases, ACK/NACK, DAG flows, recurring)
     WorkQueue {
         #[command(subcommand)]
         action: WorkQueueCommands,
+    },
+
+    /// Kafka-style Multi-Consumer Stream operations (append, fetch, commit)
+    Stream {
+        #[command(subcommand)]
+        action: StreamCommands,
     },
 
     /// Dead-Letter Queue (DLQ) operations
@@ -78,6 +103,30 @@ struct CreateQueueArgs {
 }
 
 #[derive(Subcommand)]
+enum TenantCommands {
+    /// Set quotas for a tenant
+    SetQuota {
+        tenant: String,
+        #[arg(long)]
+        max_queues: Option<usize>,
+        #[arg(long)]
+        max_connections: Option<usize>,
+        #[arg(long)]
+        max_rate: Option<u64>,
+    },
+    /// Set an ACL rule for a tenant
+    SetAcl {
+        tenant: String,
+        role: String,
+        permissions: Vec<String>,
+        #[arg(long, default_value = "*")]
+        pattern: String,
+    },
+    /// Delete all ACL rules for a tenant
+    DeleteAcl { tenant: String },
+}
+
+#[derive(Subcommand)]
 enum PubsubCommands {
     /// Publish a message to a topic
     Pub {
@@ -108,6 +157,10 @@ enum WorkQueueCommands {
         job_id: Option<String>,
         #[arg(long)]
         priority: Option<u8>,
+        #[arg(long)]
+        repeat_every_ms: Option<u64>,
+        #[arg(long, value_delimiter = ',')]
+        depends_on: Vec<String>,
     },
     /// Claim a task from a work queue
     Claim {
@@ -116,6 +169,32 @@ enum WorkQueueCommands {
         auto_ack: bool,
         #[arg(long)]
         nack_backoff_ms: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum StreamCommands {
+    /// Append a record to a stream
+    Append {
+        queue: String,
+        payload: String,
+        #[arg(long)]
+        key: Option<String>,
+    },
+    /// Fetch records from a stream consumer group
+    Fetch {
+        queue: String,
+        group: String,
+        #[arg(long, default_value = "10")]
+        limit: usize,
+        #[arg(long, default_value = "0")]
+        start_offset: u64,
+    },
+    /// Commit an offset for a stream consumer group
+    Commit {
+        queue: String,
+        group: String,
+        offset: u64,
     },
 }
 
@@ -136,16 +215,28 @@ struct SimpleClient {
 }
 
 impl SimpleClient {
-    async fn connect(addr: &str, token: &str) -> Result<Self, Box<dyn std::error::Error>> {
+    async fn connect(
+        addr: &str,
+        token: &str,
+        tenant: Option<&str>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let stream = TcpStream::connect(addr).await?;
         let mut framed = Framed::new(stream, AxonFrameCodec::new(1048576));
 
         // Send AUTH frame
-        let auth_json = serde_json::to_vec(&serde_json::json!({
+        let mut auth_json = serde_json::json!({
             "token": token,
             "subject": "axon-cli"
-        }))?;
-        let auth_frame = StandardFrame::new(StandardOpcode::Auth, 1, Bytes::from(auth_json));
+        });
+        if let Some(t) = tenant {
+            auth_json["tenant_id"] = serde_json::Value::String(t.to_string());
+        }
+
+        let auth_frame = StandardFrame::new(
+            StandardOpcode::Auth,
+            1,
+            Bytes::from(serde_json::to_vec(&auth_json)?),
+        );
         framed.send(AxonFrame::Standard(auth_frame)).await?;
 
         // Await AUTH_OK
@@ -193,12 +284,58 @@ impl SimpleClient {
     }
 }
 
+async fn query_http(addr: &str, path: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let mut stream = TcpStream::connect(addr).await?;
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        path
+    );
+    stream.write_all(req.as_bytes()).await?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).await?;
+    if let Some((_, body)) = resp.split_once("\r\n\r\n") {
+        Ok(body.to_string())
+    } else {
+        Ok(resp)
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let mut client = SimpleClient::connect(&cli.server, &cli.token).await?;
 
     match cli.command {
+        Commands::Health => {
+            println!("Probing Axon broker at http://{}...", cli.http_server);
+            match query_http(&cli.http_server, "/healthz").await {
+                Ok(b) => println!("  /healthz : {}", b.trim()),
+                Err(e) => println!("  /healthz : FAILED ({})", e),
+            }
+            match query_http(&cli.http_server, "/readyz").await {
+                Ok(b) => println!("  /readyz  : {}", b.trim()),
+                Err(e) => println!("  /readyz  : FAILED ({})", e),
+            }
+            return Ok(());
+        }
+
+        Commands::Metrics => {
+            println!(
+                "Fetching Prometheus metrics from http://{}/metrics...",
+                cli.http_server
+            );
+            let metrics = query_http(&cli.http_server, "/metrics").await?;
+            println!("{}", metrics);
+            return Ok(());
+        }
+
+        _ => {}
+    }
+
+    let mut client = SimpleClient::connect(&cli.server, &cli.token, cli.tenant.as_deref()).await?;
+
+    match cli.command {
+        Commands::Health | Commands::Metrics => unreachable!(),
+
         Commands::Status => {
             let req = serde_json::to_vec(&serde_json::json!({ "action": "cluster_status" }))?;
             let resp = client.request(StandardOpcode::Admin, req).await?;
@@ -238,6 +375,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }))?;
                 let resp = client.request(StandardOpcode::Admin, req).await?;
                 println!("Queue deleted: {}", String::from_utf8_lossy(&resp.payload));
+            }
+        },
+
+        Commands::Tenant { action } => match action {
+            TenantCommands::SetQuota {
+                tenant,
+                max_queues,
+                max_connections,
+                max_rate,
+            } => {
+                let req = serde_json::to_vec(&serde_json::json!({
+                    "action": "set_tenant_quotas",
+                    "tenant_id": tenant,
+                    "quotas": {
+                        "max_queues": max_queues.unwrap_or(1000),
+                        "max_storage_bytes": 1073741824,
+                        "max_publish_rate_bytes_per_sec": max_rate.unwrap_or(10485760),
+                        "max_connections": max_connections.unwrap_or(100),
+                        "max_inflight_leases": 500
+                    }
+                }))?;
+                let resp = client.request(StandardOpcode::Admin, req).await?;
+                println!(
+                    "Tenant quotas updated: {}",
+                    String::from_utf8_lossy(&resp.payload)
+                );
+            }
+            TenantCommands::SetAcl {
+                tenant,
+                role,
+                permissions,
+                pattern,
+            } => {
+                let req = serde_json::to_vec(&serde_json::json!({
+                    "action": "set_acl",
+                    "tenant_id": tenant,
+                    "role": role,
+                    "permissions": permissions,
+                    "pattern": pattern
+                }))?;
+                let resp = client.request(StandardOpcode::Admin, req).await?;
+                println!(
+                    "Tenant ACL updated: {}",
+                    String::from_utf8_lossy(&resp.payload)
+                );
+            }
+            TenantCommands::DeleteAcl { tenant } => {
+                let req = serde_json::to_vec(&serde_json::json!({
+                    "action": "delete_tenant_acl",
+                    "tenant_id": tenant
+                }))?;
+                let resp = client.request(StandardOpcode::Admin, req).await?;
+                println!(
+                    "Tenant ACL deleted: {}",
+                    String::from_utf8_lossy(&resp.payload)
+                );
             }
         },
 
@@ -296,14 +489,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 delay_ms,
                 job_id,
                 priority,
+                repeat_every_ms,
+                depends_on,
             } => {
-                let req = serde_json::to_vec(&serde_json::json!({
+                let mut map = serde_json::json!({
                     "queue": queue,
                     "payload": payload,
                     "delay_ms": delay_ms,
                     "job_id": job_id,
-                    "priority": priority
-                }))?;
+                    "priority": priority,
+                });
+                if let Some(every) = repeat_every_ms {
+                    map["repeat_every_ms"] = serde_json::Value::from(every);
+                }
+                if !depends_on.is_empty() {
+                    map["depends_on"] = serde_json::Value::from(depends_on);
+                }
+
+                let req = serde_json::to_vec(&map)?;
                 let resp = client.request(StandardOpcode::Publish, req).await?;
                 println!("Task enqueued: {}", String::from_utf8_lossy(&resp.payload));
             }
@@ -358,6 +561,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
 
+        Commands::Stream { action } => match action {
+            StreamCommands::Append {
+                queue,
+                payload,
+                key,
+            } => {
+                let req = serde_json::to_vec(&serde_json::json!({
+                    "queue": queue,
+                    "payload": payload,
+                    "key": key
+                }))?;
+                let resp = client.request(StandardOpcode::Publish, req).await?;
+                println!(
+                    "Appended to stream: {}",
+                    String::from_utf8_lossy(&resp.payload)
+                );
+            }
+            StreamCommands::Fetch {
+                queue,
+                group,
+                limit,
+                start_offset,
+            } => {
+                let req = serde_json::to_vec(&serde_json::json!({
+                    "queue": queue,
+                    "group_id": group,
+                    "offset": start_offset,
+                    "max_count": limit
+                }))?;
+                let resp = client.request(StandardOpcode::FetchOffset, req).await?;
+                println!("Stream Records: {}", String::from_utf8_lossy(&resp.payload));
+            }
+            StreamCommands::Commit {
+                queue,
+                group,
+                offset,
+            } => {
+                let req = serde_json::to_vec(&serde_json::json!({
+                    "queue": queue,
+                    "group_id": group,
+                    "offset": offset
+                }))?;
+                let resp = client.request(StandardOpcode::CommitOffset, req).await?;
+                println!(
+                    "Committed offset: {}",
+                    String::from_utf8_lossy(&resp.payload)
+                );
+            }
+        },
+
         Commands::Dlq { action } => match action {
             DlqCommands::Inspect { queue } => {
                 let req = serde_json::to_vec(&serde_json::json!({
@@ -387,7 +640,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "Replaying messages from {} to {}...",
                     dlq_queue, target_queue
                 );
-                // Subscribe to DLQ, claim and re-publish to target
                 let sub_req = serde_json::to_vec(&serde_json::json!({
                     "queue": dlq_queue,
                     "pattern": ""
@@ -407,14 +659,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                             let body = &f.payload[m_start + 8..];
 
-                            // Publish to target
                             let pub_req = serde_json::to_vec(&serde_json::json!({
                                 "queue": target_queue,
                                 "payload": String::from_utf8_lossy(body)
                             }))?;
                             let _ = client.request(StandardOpcode::Publish, pub_req).await?;
 
-                            // ACK the DLQ entry
                             let ack_req = serde_json::to_vec(&serde_json::json!({
                                 "queue": dlq_queue,
                                 "message_id": msg_id

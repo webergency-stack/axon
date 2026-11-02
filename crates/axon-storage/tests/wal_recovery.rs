@@ -224,3 +224,75 @@ fn test_wal_inner_record_bit_flip_corrupt_detection() {
         Err(other) => panic!("Expected CorruptRecord error, got {:?}", other),
     }
 }
+
+#[test]
+fn test_wal_compact_by_key_with_tombstones() {
+    let dir = tempdir().unwrap();
+    let mut store = SegmentWalStore::open(dir.path(), 4096).unwrap();
+
+    fn encode_kv(key: &str, val: Option<&str>) -> Bytes {
+        let k_bytes = key.as_bytes();
+        let k_len = k_bytes.len() as u16;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&k_len.to_be_bytes());
+        buf.extend_from_slice(k_bytes);
+        if let Some(v) = val {
+            buf.extend_from_slice(v.as_bytes());
+        }
+        Bytes::from(buf)
+    }
+
+    fn extract_kv(record: &Record) -> Option<(Bytes, bool)> {
+        if record.payload.len() < 2 {
+            return None;
+        }
+        let k_len = u16::from_be_bytes([record.payload[0], record.payload[1]]) as usize;
+        if record.payload.len() < 2 + k_len {
+            return None;
+        }
+        let key = record.payload.slice(2..2 + k_len);
+        let val_len = record.payload.len() - (2 + k_len);
+        let is_tombstone = val_len == 0;
+        Some((key, is_tombstone))
+    }
+
+    // Append user-1 -> v1 at offset 0
+    let off0 = store
+        .append(Record::new(0, 1000, encode_kv("user-1", Some("v1"))))
+        .unwrap();
+    assert_eq!(off0, 0);
+
+    // Append user-2 -> v1 at offset 1
+    let off1 = store
+        .append(Record::new(0, 1000, encode_kv("user-2", Some("v1"))))
+        .unwrap();
+    assert_eq!(off1, 1);
+
+    // Append user-1 -> v2 at offset 2 (supersedes off0)
+    let off2 = store
+        .append(Record::new(0, 1050, encode_kv("user-1", Some("v2"))))
+        .unwrap();
+    assert_eq!(off2, 2);
+
+    // Append user-2 -> tombstone at offset 3 (timestamp 1100)
+    let off3 = store
+        .append(Record::new(0, 1100, encode_kv("user-2", None)))
+        .unwrap();
+    assert_eq!(off3, 3);
+
+    // Step 1: Compaction at now_ms = 1200 with 500ms tombstone grace.
+    // off0 (user-1 v1) and off1 (user-2 v1) should be removed as superseded.
+    // off3 (tombstone) was created at 1100, so 1100 + 500 = 1600 > 1200 -> retained.
+    let pruned = store.compact_by_key(500, 1200, extract_kv).unwrap();
+    assert_eq!(pruned, 2); // off0 and off1 removed
+    assert!(store.read_at(off0).is_err());
+    assert!(store.read_at(off1).is_err());
+    assert!(store.read_at(off2).is_ok());
+    assert!(store.read_at(off3).is_ok());
+
+    // Step 2: Compaction at now_ms = 1700 (tombstone grace has expired)
+    let pruned2 = store.compact_by_key(500, 1700, extract_kv).unwrap();
+    assert_eq!(pruned2, 1); // off3 tombstone purged
+    assert!(store.read_at(off3).is_err());
+    assert!(store.read_at(off2).is_ok());
+}
