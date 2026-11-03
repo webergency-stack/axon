@@ -6,6 +6,7 @@ INSTALLER_FILE=""
 SERVER_FILTER=""
 USE_DEB=false
 USE_PKG=false
+USE_RPM=false
 
 for arg in "$@"; do
     if [ "$arg" = "-h" ] || [ "$arg" = "--help" ]; then
@@ -14,6 +15,7 @@ for arg in "$@"; do
         echo ""
         echo "Options:"
         echo "  --deb [file.deb]          Deploy native Debian/Ubuntu .deb package (auto-detects in dist/ if omitted)"
+        echo "  --rpm [file.rpm]          Deploy native RHEL/Fedora .rpm package (auto-detects in dist/ if omitted)"
         echo "  --pkg [file.pkg.tar.zst]  Deploy native Arch Linux package via pacman (auto-detects in dist/ if omitted)"
         echo "  --installer <file.sh>     Specify shell installer script (default: axon-installer.sh)"
         echo "  --server <1|2>            Deploy only to server 1 or server 2 (default: all defined in .env)"
@@ -21,6 +23,7 @@ for arg in "$@"; do
         echo ""
         echo "Examples:"
         echo "  ./dev/upload-and-install.sh --deb                       # Deploys native .deb on Ubuntu"
+        echo "  ./dev/upload-and-install.sh --rpm                       # Deploys native .rpm on RHEL/Fedora"
         echo "  ./dev/upload-and-install.sh --pkg                       # Deploys native .pkg.tar.zst on Arch"
         echo "  ./dev/upload-and-install.sh --installer axon-installer.sh # Deploys self-extracting .sh script"
         echo "  ./dev/upload-and-install.sh --server 1 --deb"
@@ -57,6 +60,13 @@ while [[ "$#" -gt 0 ]]; do
                 shift
             fi
             ;;
+        --rpm)
+            USE_RPM=true
+            if [[ -n "${2:-}" ]] && [[ "$2" != --* ]]; then
+                INSTALLER_FILE="$2"
+                shift
+            fi
+            ;;
         --pkg|--pacman)
             USE_PKG=true
             if [[ -n "${2:-}" ]] && [[ "$2" != --* ]]; then
@@ -75,6 +85,14 @@ if [ "$USE_PKG" = true ] || [[ "$INSTALLER_FILE" == *.pkg.tar.* ]]; then
         INSTALLER_FILE=$(ls -t dist/*.pkg.tar.* 2>/dev/null | head -1 || echo "")
         if [ -z "$INSTALLER_FILE" ]; then
             echo "Error: No Arch Linux .pkg.tar.zst package found in dist/. Please run ./dev/package-installer.sh first."
+            exit 1
+        fi
+    fi
+elif [ "$USE_RPM" = true ] || [[ "$INSTALLER_FILE" == *.rpm ]]; then
+    if [ -z "$INSTALLER_FILE" ]; then
+        INSTALLER_FILE=$(ls -t dist/*.rpm 2>/dev/null | head -1 || echo "")
+        if [ -z "$INSTALLER_FILE" ]; then
+            echo "Error: No RPM package found in dist/. Please run ./dev/package-installer.sh first."
             exit 1
         fi
     fi
@@ -119,6 +137,8 @@ deploy_to_server() {
     local REMOTE_CMD=""
     if [[ "$FILE_NAME" == *.pkg.tar.* ]]; then
         REMOTE_CMD="pacman -U --noconfirm /root/$FILE_NAME && rm -f /root/$FILE_NAME"
+    elif [[ "$FILE_NAME" == *.rpm ]]; then
+        REMOTE_CMD="(command -v dnf &>/dev/null && dnf install -y /root/$FILE_NAME || yum install -y /root/$FILE_NAME); rm -f /root/$FILE_NAME"
     elif [[ "$FILE_NAME" == *.deb ]]; then
         REMOTE_CMD="apt-get update -y && apt-get install -y --reinstall /root/$FILE_NAME && rm -f /root/$FILE_NAME"
     else

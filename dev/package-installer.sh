@@ -374,9 +374,16 @@ case "$DISTRO_TARGET" in
         ;;
 esac
 
-# Also build native .deb package (Debian/Ubuntu) and .pkg.tar.zst (Arch Linux)
+# Also build native .deb (Debian/Ubuntu), .pkg.tar.zst (Arch), and .rpm (RHEL/Fedora)
 python3 scripts/package-deb.py "$DEB_ARCH" "release" "dist" 2>/dev/null || true
 python3 scripts/package-arch.py "$RPM_ARCH" "release" "dist" 2>/dev/null || true
+
+if command -v cargo-generate-rpm &>/dev/null; then
+    (
+        cd crates/axon-server
+        cargo-generate-rpm --arch "$RPM_ARCH" --auto-req disabled -o "../../dist/axon-${VERSION}-1.${RPM_ARCH}.rpm" 2>/dev/null || true
+    )
+fi
 
 rm "$TEMP_TAR"
 
@@ -384,5 +391,5 @@ echo ""
 echo "=================================================================="
 echo "🎉 Packaging Complete!"
 echo "=================================================================="
-ls -lh axon-installer*.sh dist/*.deb dist/*.pkg.tar.* 2>/dev/null || ls -lh axon-installer*.sh
+ls -lh axon-installer*.sh dist/*.deb dist/*.pkg.tar.* dist/*.rpm 2>/dev/null || ls -lh axon-installer*.sh
 echo "=================================================================="

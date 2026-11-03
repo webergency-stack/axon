@@ -61,6 +61,7 @@ Generate native distribution packages and self-extracting installer bundles:
 
 Generated installer bundles:
 - `dist/axon_0.1.0_<arch>.deb`: **Native Debian / Ubuntu package** (installs with `apt install`).
+- `dist/axon-0.1.0-1.<arch>.rpm`: **Native RHEL / Fedora / CentOS package** (installs with `dnf install`).
 - `dist/axon-0.1.0-1-<arch>.pkg.tar.zst`: **Native Arch Linux package** (installs with `pacman -U`).
 - `axon-installer.sh`: Universal intelligent shell installer that detects `/etc/os-release` and auto-configures the host.
 - `axon-installer-ubuntu.sh`: Dedicated for Ubuntu & Debian (`apt-get` + `ufw` firewall rules).
@@ -74,11 +75,14 @@ Deploy directly to your remote servers with 1 command:
 # Deploy native .deb to Ubuntu / Debian:
 ./dev/upload-and-install.sh --deb
 
+# Deploy native .rpm to Fedora / RHEL / Rocky / CentOS:
+./dev/upload-and-install.sh --rpm
+
 # Deploy native .pkg.tar.zst to Arch Linux:
 ./dev/upload-and-install.sh --pkg
 
 # Deploy using self-extracting script:
-./dev/upload-and-install.sh --installer axon-installer-fedora.sh
+./dev/upload-and-install.sh --installer axon-installer-universal.sh
 ```
 
 ---

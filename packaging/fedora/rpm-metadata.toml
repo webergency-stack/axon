@@ -1,0 +1,46 @@
+[package]
+name = "axon"
+version = "0.1.0"
+authors = ["Webergency Team <team@webergency.com>"]
+license = "MIT OR Apache-2.0"
+description = "Axon Universal High-Performance Message Queue Broker"
+
+[package.metadata.generate-rpm]
+name = "axon"
+summary = "Axon Universal High-Performance Message Queue Broker"
+license = "MIT OR Apache-2.0"
+assets = [
+    { source = "release/axon-server", dest = "/usr/bin/axon-server", mode = "755" },
+    { source = "release/axon-cli", dest = "/usr/bin/axon-cli", mode = "755" },
+    { source = "packaging/axon.service", dest = "/usr/lib/systemd/system/axon.service", mode = "644" },
+    { source = "config/axon.production.toml", dest = "/etc/axon/axon.toml", mode = "640", config = true },
+]
+pre_install_script = """
+getent group axon >/dev/null || groupadd -r axon
+getent passwd axon >/dev/null || \\
+    useradd -r -g axon -d /var/lib/axon -s /sbin/nologin \\
+    -c "Axon Message Queue Service Account" axon
+mkdir -p /var/lib/axon /var/log/axon
+chown -R axon:axon /var/lib/axon /var/log/axon
+chmod 750 /var/lib/axon /var/log/axon
+exit 0
+"""
+post_install_script = """
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    systemctl enable axon
+    systemctl restart axon || true
+fi
+"""
+pre_uninstall_script = """
+if [ -d /run/systemd/system ]; then
+    curl -s -X POST http://127.0.0.1:8886/admin/drain 2>/dev/null || true
+    systemctl stop axon || true
+    systemctl disable axon || true
+fi
+"""
+post_uninstall_script = """
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+fi
+"""
