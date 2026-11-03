@@ -1,28 +1,26 @@
 post_install() {
-    # Create system user and group if not exists
-    if ! getent group axon >/dev/null; then
-        groupadd -r axon
-    fi
-
-    if ! id -u axon >/dev/null 2>&1; then
-        useradd -r -g axon -d /var/lib/axon -s /usr/bin/nologin -c "Axon Message Queue" axon
-    fi
-
-    chown -R axon:axon /var/lib/axon /var/log/axon
-    chmod 750 /var/lib/axon /var/log/axon
-
+    # Systemd daemon reload and notification
     systemctl daemon-reload
-    echo ":: Axon Message Queue installed. Start with: systemctl enable --now axon"
+    echo ":: Axon broker installed successfully."
+    echo ":: Start and enable service with: systemctl enable --now axon"
+    echo ":: Access web dashboard at: http://127.0.0.1:8886/dashboard"
 }
 
 post_upgrade() {
     systemctl daemon-reload
-    systemctl try-restart axon
+    if systemctl is-active --quiet axon 2>/dev/null; then
+        echo ":: Performing rolling reload on active Axon service..."
+        systemctl try-restart axon
+    fi
 }
 
 pre_remove() {
-    systemctl stop axon || true
-    systemctl disable axon || true
+    if systemctl is-active --quiet axon 2>/dev/null; then
+        echo ":: Draining Axon broker before removal..."
+        curl -s -X POST http://127.0.0.1:8886/admin/drain 2>/dev/null || true
+        systemctl stop axon || true
+        systemctl disable axon || true
+    fi
 }
 
 post_remove() {

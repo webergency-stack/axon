@@ -2,28 +2,38 @@
 pkgname=axon
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Axon Universal High-Performance Message Queue"
+pkgdesc="Axon Universal High-Performance Message Queue Broker"
 arch=('x86_64' 'aarch64')
 url="https://github.com/webergency-stack/axon"
 license=('MIT' 'Apache-2.0')
 depends=('systemd')
 backup=('etc/axon/axon.toml')
 install=axon.install
+source=(
+    "axon-server"
+    "axon-cli"
+    "axon.toml"
+    "axon.service"
+    "axon.sysusers"
+    "axon.tmpfiles"
+)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
 
 package() {
-    # Install binaries
-    install -Dm755 "${srcdir}/axon-server" "${pkgdir}/usr/local/bin/axon-server"
+    # 1. Install binaries to /usr/bin (Arch standard)
+    install -Dm755 "${srcdir}/axon-server" "${pkgdir}/usr/bin/axon-server"
     if [ -f "${srcdir}/axon-cli" ]; then
-        install -Dm755 "${srcdir}/axon-cli" "${pkgdir}/usr/local/bin/axon-cli"
+        install -Dm755 "${srcdir}/axon-cli" "${pkgdir}/usr/bin/axon-cli"
+        ln -sf axon-cli "${pkgdir}/usr/bin/axon"
     fi
 
-    # Install configuration
+    # 2. Install protected production configuration
     install -Dm640 "${srcdir}/axon.toml" "${pkgdir}/etc/axon/axon.toml"
 
-    # Install systemd service
+    # 3. Install systemd service unit
     install -Dm644 "${srcdir}/axon.service" "${pkgdir}/usr/lib/systemd/system/axon.service"
 
-    # Create data and log directories
-    install -dm750 "${pkgdir}/var/lib/axon/data"
-    install -dm750 "${pkgdir}/var/log/axon"
+    # 4. Declarative system user and tmpfiles (Modern Arch standards)
+    install -Dm644 "${srcdir}/axon.sysusers" "${pkgdir}/usr/lib/sysusers.d/axon.conf"
+    install -Dm644 "${srcdir}/axon.tmpfiles" "${pkgdir}/usr/lib/tmpfiles.d/axon.conf"
 }

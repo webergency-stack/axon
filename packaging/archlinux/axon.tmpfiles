@@ -1,0 +1,3 @@
+d /var/lib/axon 0750 axon axon -
+d /var/lib/axon/data 0750 axon axon -
+d /var/log/axon 0750 axon axon -

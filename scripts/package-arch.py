@@ -133,6 +133,17 @@ backup = etc/axon/axon.toml
         if os.path.exists(service_file):
             add_entry("usr/lib/systemd/system/axon.service", data=service_file, mode=0o644)
 
+        # Declarative sysusers and tmpfiles
+        sysusers_file = "packaging/archlinux/axon.sysusers"
+        if os.path.exists(sysusers_file):
+            add_entry("usr/lib/sysusers.d", is_dir=True, mode=0o755)
+            add_entry("usr/lib/sysusers.d/axon.conf", data=sysusers_file, mode=0o644)
+
+        tmpfiles_file = "packaging/archlinux/axon.tmpfiles"
+        if os.path.exists(tmpfiles_file):
+            add_entry("usr/lib/tmpfiles.d", is_dir=True, mode=0o755)
+            add_entry("usr/lib/tmpfiles.d/axon.conf", data=tmpfiles_file, mode=0o644)
+
         add_entry("var", is_dir=True, mode=0o755)
         add_entry("var/lib", is_dir=True, mode=0o755)
         add_entry("var/lib/axon", is_dir=True, mode=0o750)
