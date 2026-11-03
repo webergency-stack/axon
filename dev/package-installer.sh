@@ -374,8 +374,9 @@ case "$DISTRO_TARGET" in
         ;;
 esac
 
-# Also build native .deb package using pure Python builder
+# Also build native .deb package (Debian/Ubuntu) and .pkg.tar.zst (Arch Linux)
 python3 scripts/package-deb.py "$DEB_ARCH" "release" "dist" 2>/dev/null || true
+python3 scripts/package-arch.py "$RPM_ARCH" "release" "dist" 2>/dev/null || true
 
 rm "$TEMP_TAR"
 
@@ -383,5 +384,5 @@ echo ""
 echo "=================================================================="
 echo "🎉 Packaging Complete!"
 echo "=================================================================="
-ls -lh axon-installer*.sh dist/*.deb 2>/dev/null || ls -lh axon-installer*.sh
+ls -lh axon-installer*.sh dist/*.deb dist/*.pkg.tar.* 2>/dev/null || ls -lh axon-installer*.sh
 echo "=================================================================="

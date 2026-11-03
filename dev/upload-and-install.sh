@@ -5,6 +5,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 INSTALLER_FILE=""
 SERVER_FILTER=""
 USE_DEB=false
+USE_PKG=false
 
 for arg in "$@"; do
     if [ "$arg" = "-h" ] || [ "$arg" = "--help" ]; then
@@ -13,12 +14,14 @@ for arg in "$@"; do
         echo ""
         echo "Options:"
         echo "  --deb [file.deb]          Deploy native Debian/Ubuntu .deb package (auto-detects in dist/ if omitted)"
+        echo "  --pkg [file.pkg.tar.zst]  Deploy native Arch Linux package via pacman (auto-detects in dist/ if omitted)"
         echo "  --installer <file.sh>     Specify shell installer script (default: axon-installer.sh)"
         echo "  --server <1|2>            Deploy only to server 1 or server 2 (default: all defined in .env)"
         echo "  -h, --help                Show this help message"
         echo ""
         echo "Examples:"
-        echo "  ./dev/upload-and-install.sh --deb                       # Deploys native .deb package"
+        echo "  ./dev/upload-and-install.sh --deb                       # Deploys native .deb on Ubuntu"
+        echo "  ./dev/upload-and-install.sh --pkg                       # Deploys native .pkg.tar.zst on Arch"
         echo "  ./dev/upload-and-install.sh --installer axon-installer.sh # Deploys self-extracting .sh script"
         echo "  ./dev/upload-and-install.sh --server 1 --deb"
         exit 0
@@ -54,13 +57,28 @@ while [[ "$#" -gt 0 ]]; do
                 shift
             fi
             ;;
+        --pkg|--pacman)
+            USE_PKG=true
+            if [[ -n "${2:-}" ]] && [[ "$2" != --* ]]; then
+                INSTALLER_FILE="$2"
+                shift
+            fi
+            ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
     shift
 done
 
 # Resolve package file
-if [ "$USE_DEB" = true ] || [[ "$INSTALLER_FILE" == *.deb ]]; then
+if [ "$USE_PKG" = true ] || [[ "$INSTALLER_FILE" == *.pkg.tar.* ]]; then
+    if [ -z "$INSTALLER_FILE" ]; then
+        INSTALLER_FILE=$(ls -t dist/*.pkg.tar.* 2>/dev/null | head -1 || echo "")
+        if [ -z "$INSTALLER_FILE" ]; then
+            echo "Error: No Arch Linux .pkg.tar.zst package found in dist/. Please run ./dev/package-installer.sh first."
+            exit 1
+        fi
+    fi
+elif [ "$USE_DEB" = true ] || [[ "$INSTALLER_FILE" == *.deb ]]; then
     if [ -z "$INSTALLER_FILE" ]; then
         # Pick the latest .deb from dist/
         INSTALLER_FILE=$(ls -t dist/*.deb 2>/dev/null | head -1 || echo "")
@@ -99,7 +117,9 @@ deploy_to_server() {
     echo "========================================================"
 
     local REMOTE_CMD=""
-    if [[ "$FILE_NAME" == *.deb ]]; then
+    if [[ "$FILE_NAME" == *.pkg.tar.* ]]; then
+        REMOTE_CMD="pacman -U --noconfirm /root/$FILE_NAME && rm -f /root/$FILE_NAME"
+    elif [[ "$FILE_NAME" == *.deb ]]; then
         REMOTE_CMD="apt-get update -y && apt-get install -y --reinstall /root/$FILE_NAME && rm -f /root/$FILE_NAME"
     else
         REMOTE_CMD="bash /root/$FILE_NAME && rm -f /root/$FILE_NAME"

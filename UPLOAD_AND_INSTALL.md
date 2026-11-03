@@ -52,39 +52,33 @@ Build release binaries for your target server architecture (`amd64` for Intel/AM
 *Binaries (`axon-server` and `axon-cli`) are statically linked via musl, stripped of debug symbols, and placed into `./release/`.*
 
 ### Step 2: Package Distro-Specific or Universal Installers
-Generate self-extracting installer bundles:
+Generate native distribution packages and self-extracting installer bundles:
 
 ```bash
-# Generates all installers (Universal, Ubuntu, Fedora, Arch + native .deb package):
+# Generates all installers (Ubuntu .deb, Arch .pkg.tar.zst, Fedora spec, and .sh installers):
 ./dev/package-installer.sh
-
-# Or generate for a specific distribution:
-./dev/package-installer.sh --distro ubuntu
-./dev/package-installer.sh --distro fedora
-./dev/package-installer.sh --distro arch
 ```
 
 Generated installer bundles:
-- `axon-installer.sh`: **Universal intelligent installer** that detects `/etc/os-release` and configures the host automatically.
-- `axon-installer-ubuntu.sh`: Dedicated for **Ubuntu & Debian**, configures `apt-get` and `ufw` firewall rules.
-- `axon-installer-fedora.sh`: Dedicated for **Fedora, RHEL, Rocky, CentOS**, configures `dnf`, `firewalld` ports, and **SELinux** security labels.
-- `axon-installer-arch.sh`: Dedicated for **Arch Linux & Manjaro**, configures `pacman` and systemd integration.
-- `dist/axon_0.1.0_<arch>.deb`: Native Debian/Ubuntu package.
+- `dist/axon_0.1.0_<arch>.deb`: **Native Debian / Ubuntu package** (installs with `apt install`).
+- `dist/axon-0.1.0-1-<arch>.pkg.tar.zst`: **Native Arch Linux package** (installs with `pacman -U`).
+- `axon-installer.sh`: Universal intelligent shell installer that detects `/etc/os-release` and auto-configures the host.
+- `axon-installer-ubuntu.sh`: Dedicated for Ubuntu & Debian (`apt-get` + `ufw` firewall rules).
+- `axon-installer-fedora.sh`: Dedicated for Fedora, RHEL, Rocky, CentOS (`dnf` + `firewalld` + **SELinux** contexts).
+- `axon-installer-arch.sh`: Dedicated for Arch Linux & Manjaro (`pacman` + systemd).
 
 ### Step 3: Upload and Install
-Upload the installer bundle to your remote server and execute it automatically:
+Deploy directly to your remote servers with 1 command:
 
 ```bash
-# Upload and run the universal installer:
-./dev/upload-and-install.sh
+# Deploy native .deb to Ubuntu / Debian:
+./dev/upload-and-install.sh --deb
 
-# Or upload a distro-specific installer:
-./dev/upload-and-install.sh --installer axon-installer-ubuntu.sh
+# Deploy native .pkg.tar.zst to Arch Linux:
+./dev/upload-and-install.sh --pkg
+
+# Deploy using self-extracting script:
 ./dev/upload-and-install.sh --installer axon-installer-fedora.sh
-
-# If deploying to a specific server in .env:
-./dev/upload-and-install.sh --server 1
-./dev/upload-and-install.sh --server 2
 ```
 
 ---
