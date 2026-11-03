@@ -2,6 +2,27 @@
 set -e
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+INSTALLER_FILE="axon-installer.sh"
+SERVER_FILTER=""
+
+for arg in "$@"; do
+    if [ "$arg" = "-h" ] || [ "$arg" = "--help" ]; then
+        echo "Axon Remote Deployment Tool"
+        echo "Usage: ./dev/upload-and-install.sh [options]"
+        echo ""
+        echo "Options:"
+        echo "  --server <1|2>            Deploy only to server 1 or server 2 (default: all defined in .env)"
+        echo "  --installer <file.sh>     Specify installer script (default: axon-installer.sh)"
+        echo "  -h, --help                Show this help message"
+        echo ""
+        echo "Examples:"
+        echo "  ./dev/upload-and-install.sh"
+        echo "  ./dev/upload-and-install.sh --installer axon-installer-ubuntu.sh"
+        echo "  ./dev/upload-and-install.sh --installer axon-installer-fedora.sh --server 2"
+        exit 0
+    fi
+done
+
 # Load .env file if present
 if [ ! -f .env ]; then
     echo "Error: .env file not found."
@@ -20,11 +41,18 @@ if [ -z "${ssh:-}" ]; then
     exit 1
 fi
 
-INSTALLER_FILE="axon-installer.sh"
+while [[ "$#" -gt 0 ]]; do
+    case $1 in
+        --server) SERVER_FILTER="$2"; shift ;;
+        --installer) INSTALLER_FILE="$2"; shift ;;
+        *) echo "Unknown option: $1"; exit 1 ;;
+    esac
+    shift
+done
 
-# Ensure axon-installer.sh exists
+# Ensure installer file exists
 if [ ! -f "$INSTALLER_FILE" ]; then
-    echo "Error: $INSTALLER_FILE not found."
+    echo "Error: Installer '$INSTALLER_FILE' not found."
     echo "Please build and package the installer first:"
     echo "  ./dev/build-binaries.sh --arch amd64"
     echo "  ./dev/package-installer.sh"
@@ -108,10 +136,6 @@ deploy_to_server() {
     echo "✓ Node $SSH_HOST deployed and updated successfully!"
 }
 
-SERVER_FILTER=""
-if [ "${1:-}" = "--server" ] && [ -n "${2:-}" ]; then
-    SERVER_FILTER="$2"
-fi
 
 if [ -z "$SERVER_FILTER" ] || [ "$SERVER_FILTER" = "1" ]; then
     deploy_to_server "$ssh" "${pass:-}"

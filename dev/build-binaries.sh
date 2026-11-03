@@ -68,7 +68,11 @@ else
     echo "Building for target architecture: $TARGET_ARCH ($TARGET_TRIPLE)..."
     
     # Configure path to include Homebrew rustup and cargo bin
-    export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:/usr/local/bin:$PATH"
+    RUSTUP_BIN=""
+    if command -v rustup &>/dev/null; then
+        RUSTUP_BIN="$(dirname "$(rustup which rustc 2>/dev/null || echo '')" 2>/dev/null || echo '')"
+    fi
+    export PATH="$HOME/.cargo/bin:$RUSTUP_BIN:/opt/homebrew/bin:/usr/local/bin:$PATH"
     
     # If running directly on a Linux machine with matching arch, use native cargo
     if [[ "$(uname -s)" == "Linux" ]] && [[ ( "$TARGET_ARCH" == "amd64" && "$(uname -m)" == "x86_64" ) || ( "$TARGET_ARCH" == "arm64" && "$(uname -m)" == "aarch64" ) ]]; then
@@ -89,7 +93,7 @@ else
         rustup target add "$TARGET_TRIPLE" 2>/dev/null || true
         
         echo "--> Building via cargo-zigbuild ($TARGET_TRIPLE)..."
-        cargo zigbuild --target "$TARGET_TRIPLE" --release -p axon-server -p axon-cli
+        cargo zigbuild --target "$TARGET_TRIPLE" --no-default-features --release -p axon-server -p axon-cli
         
         cp "target/$TARGET_TRIPLE/release/axon-server" release/
         cp "target/$TARGET_TRIPLE/release/axon-cli" release/
