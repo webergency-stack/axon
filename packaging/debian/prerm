@@ -2,6 +2,7 @@
 set -e
 
 if [ -d /run/systemd/system ]; then
+    curl -s -X POST http://127.0.0.1:8886/admin/drain 2>/dev/null || true
     systemctl stop axon || true
     systemctl disable axon || true
 fi
