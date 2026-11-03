@@ -1,0 +1,112 @@
+# Axon Universal Message Queue - Production Server Configuration
+# Documentation: https://github.com/webergency-stack/axon
+
+node_id = 1
+data_dir = "/var/lib/axon/data"
+
+[cluster]
+# Shared secret for Raft consensus communication between broker nodes (min 32 bytes)
+secret = "axon-cluster-secret-change-me-in-production-min-32-chars"
+# List of peer nodes in cluster. Empty for standalone, or array of peer objects:
+# peers = [
+#     { id = 2, addr = "10.0.0.2:9101" },
+#     { id = 3, addr = "10.0.0.3:9101" }
+# ]
+peers = []
+listen_addr = "0.0.0.0:9101"
+shards = 360
+
+[connectors.high_throughput]
+enabled = true
+listen_addr = "0.0.0.0:8883"
+max_frame_size = 16777216 # 16 MB frame ceiling
+batch_enabled = true
+pipelining_enabled = true
+auth_timeout_ms = 5000
+
+[connectors.low_bandwidth]
+enabled = true
+listen_addr = "0.0.0.0:8884"
+max_frame_size = 65536 # 64 KB
+tcp_nodelay = true
+heartbeat_interval_ms = 5000
+heartbeat_timeout_ms = 15000
+default_grace_period_ms = 60000
+auth_timeout_ms = 5000
+
+[connectors.websocket]
+enabled = true
+listen_addr = "0.0.0.0:8885"
+max_frame_size = 1048576 # 1 MB
+
+[connectors.http]
+# Serves Health Checks (/healthz, /readyz), Prometheus (/metrics), and Web Dashboard (/dashboard)
+enabled = true
+listen_addr = "0.0.0.0:8886"
+
+[[auth.providers]]
+type = "api_token"
+tokens = [
+    { token = "axon-prod-admin-token-replace-me", role = "admin", subject = "cluster-admin" },
+    { token = "axon-worker-token-replace-me", role = "worker", subject = "worker-pool" },
+    { token = "axon-producer-token-replace-me", role = "producer", subject = "api-gateways" },
+]
+
+# Optional JWT Auth Provider
+# [[auth.providers]]
+# type = "jwt"
+# algorithm = "HS256"
+# secret = "axon-jwt-super-secret-key-at-least-32-bytes-long"
+# issuer = "axon-identity"
+
+[[acls]]
+role = "admin"
+permissions = ["admin", "publish", "consume"]
+pattern = "*"
+
+[[acls]]
+role = "worker"
+permissions = ["publish", "consume"]
+pattern = "tasks.#"
+
+[[acls]]
+role = "producer"
+permissions = ["publish"]
+pattern = "events.#"
+
+# -------------------------------------------------------------
+# Default Production Queues & Streams
+# -------------------------------------------------------------
+
+# Example: 12-Partition High-Throughput Stream
+[[queues]]
+name = "events.stream"
+queue_type = "multi_consumer"
+storage_tier = "disk"
+max_messages = 500000
+max_bytes = 1073741824 # 1 GB
+overflow_policy = "reject-publish"
+ack_mode = "quorum"
+
+# Example: Work Queue with Companion Dead Letter Queue (DLQ)
+[[queues]]
+name = "tasks.jobs"
+queue_type = "single_consumer"
+storage_tier = "disk"
+max_messages = 100000
+max_bytes = 536870912 # 512 MB
+overflow_policy = "reject-publish"
+lease_timeout_ms = 30000
+max_retries = 5
+dlq = "tasks.jobs.dlq"
+ack_mode = "quorum"
+
+# Example: In-Memory Low-Latency Telemetry PubSub
+[[queues]]
+name = "telemetry.live"
+queue_type = "pubsub"
+storage_tier = "memory"
+max_messages = 50000
+max_bytes = 67108864 # 64 MB
+overflow_policy = "drop-oldest"
+ack_mode = "local"

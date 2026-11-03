@@ -1,0 +1,31 @@
+services:
+  axon:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: webergency/axon:latest
+    container_name: axon-broker
+    restart: unless-stopped
+    ports:
+      - "8883:8883" # High-Throughput (TCP)
+      - "8884:8884" # Low-Bandwidth (TCP)
+      - "8885:8885" # WebSocket Gateway
+      - "8886:8886" # Web Dashboard, Health & Prometheus Metrics
+      - "9101:9101" # Internal Multi-Raft Peer Port
+    volumes:
+      - axon-data:/var/lib/axon/data
+      - ./config/axon.production.toml:/etc/axon/axon.toml:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8886/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+
+volumes:
+  axon-data:
+    driver: local

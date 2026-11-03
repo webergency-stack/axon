@@ -1,0 +1,83 @@
+name: Build & Release Linux Binaries (Intel & ARM)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch: x86_64
+          - target: aarch64-unknown-linux-musl
+            arch: aarch64
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Cross-rs
+        run: cargo install cross --git https://github.com/cross-rs/cross
+
+      - name: Build Axon Binaries
+        run: |
+          mkdir -p dist/bin/${{ matrix.arch }}
+          cross build --target ${{ matrix.target }} --release -p axon-server -p axon-cli
+          cp target/${{ matrix.target }}/release/axon-server dist/bin/${{ matrix.arch }}/axon-server
+          cp target/${{ matrix.target }}/release/axon-cli dist/bin/${{ matrix.arch }}/axon-cli
+
+      - name: Package Release Archive
+        run: |
+          chmod +x scripts/*.sh
+          ./scripts/package-release.sh
+
+      - name: Upload Binary Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: axon-linux-${{ matrix.arch }}
+          path: dist/axon-*-linux-${{ matrix.arch }}.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+
+      - name: Prepare Release Assets
+        run: |
+          mkdir -p release-assets
+          find dist-release -type f -name "*.tar.gz" -exec cp {} release-assets/ \;
+          cd release-assets
+          sha256sum *.tar.gz > SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-assets/*.tar.gz
+            release-assets/SHA256SUMS
+          draft: false
+          prerelease: false

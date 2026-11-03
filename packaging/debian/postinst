@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+
+if ! getent group axon >/dev/null; then
+    groupadd -r axon
+fi
+
+if ! id -u axon >/dev/null 2>&1; then
+    useradd -r -g axon -d /var/lib/axon -s /bin/false -c "Axon Message Queue" axon
+fi
+
+mkdir -p /var/lib/axon/data /var/log/axon
+chown -R axon:axon /var/lib/axon /var/log/axon
+chmod 750 /var/lib/axon /var/log/axon
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    systemctl enable axon
+    systemctl restart axon || true
+fi
+
+exit 0

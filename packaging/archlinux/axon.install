@@ -1,0 +1,30 @@
+post_install() {
+    # Create system user and group if not exists
+    if ! getent group axon >/dev/null; then
+        groupadd -r axon
+    fi
+
+    if ! id -u axon >/dev/null 2>&1; then
+        useradd -r -g axon -d /var/lib/axon -s /usr/bin/nologin -c "Axon Message Queue" axon
+    fi
+
+    chown -R axon:axon /var/lib/axon /var/log/axon
+    chmod 750 /var/lib/axon /var/log/axon
+
+    systemctl daemon-reload
+    echo ":: Axon Message Queue installed. Start with: systemctl enable --now axon"
+}
+
+post_upgrade() {
+    systemctl daemon-reload
+    systemctl try-restart axon
+}
+
+pre_remove() {
+    systemctl stop axon || true
+    systemctl disable axon || true
+}
+
+post_remove() {
+    systemctl daemon-reload
+}

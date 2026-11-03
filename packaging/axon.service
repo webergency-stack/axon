@@ -1,0 +1,38 @@
+[Unit]
+Description=Axon Universal High-Performance Message Queue
+Documentation=https://github.com/webergency-stack/axon
+After=network.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=axon
+Group=axon
+WorkingDirectory=/var/lib/axon
+ExecStart=/usr/local/bin/axon-server /etc/axon/axon.toml
+Restart=always
+RestartSec=3s
+
+# Graceful termination (allows node drain & state machine flush)
+KillMode=mixed
+TimeoutStopSec=30s
+
+# High-concurrency descriptors and threads
+LimitNOFILE=1048576
+LimitNPROC=512000
+LimitMEMLOCK=infinity
+TasksMax=infinity
+
+# System and filesystem protection
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/axon /var/log/axon
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=axon
+
+[Install]
+WantedBy=multi-user.target

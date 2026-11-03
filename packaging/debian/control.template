@@ -1,0 +1,11 @@
+Package: axon
+Version: {{VERSION}}
+Architecture: {{ARCH}}
+Maintainer: Webergency Team <team@webergency.com>
+Section: net
+Priority: optional
+Homepage: https://github.com/webergency-stack/axon
+Description: Axon Universal High-Performance Message Queue
+ Axon is a high-performance, multi-tenant distributed message broker
+ featuring 360-shard Multi-Raft consensus, 12-partition streams,
+ durable work queues with DLQ auto-routing, and an embedded web dashboard.

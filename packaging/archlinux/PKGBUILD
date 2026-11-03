@@ -1,0 +1,29 @@
+# Maintainer: Webergency Team <team@webergency.com>
+pkgname=axon
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Axon Universal High-Performance Message Queue"
+arch=('x86_64' 'aarch64')
+url="https://github.com/webergency-stack/axon"
+license=('MIT' 'Apache-2.0')
+depends=('systemd')
+backup=('etc/axon/axon.toml')
+install=axon.install
+
+package() {
+    # Install binaries
+    install -Dm755 "${srcdir}/axon-server" "${pkgdir}/usr/local/bin/axon-server"
+    if [ -f "${srcdir}/axon-cli" ]; then
+        install -Dm755 "${srcdir}/axon-cli" "${pkgdir}/usr/local/bin/axon-cli"
+    fi
+
+    # Install configuration
+    install -Dm640 "${srcdir}/axon.toml" "${pkgdir}/etc/axon/axon.toml"
+
+    # Install systemd service
+    install -Dm644 "${srcdir}/axon.service" "${pkgdir}/usr/lib/systemd/system/axon.service"
+
+    # Create data and log directories
+    install -dm750 "${pkgdir}/var/lib/axon/data"
+    install -dm750 "${pkgdir}/var/log/axon"
+}
