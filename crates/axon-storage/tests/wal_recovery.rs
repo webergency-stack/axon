@@ -296,3 +296,127 @@ fn test_wal_compact_by_key_with_tombstones() {
     assert!(store.read_at(off3).is_err());
     assert!(store.read_at(off2).is_ok());
 }
+
+#[test]
+fn test_wal_append_batch_single_syscall_and_recovery() {
+    let dir = tempdir().unwrap();
+    let max_segment_size = 8192;
+
+    let batch1 = (0..50)
+        .map(|i| Record::new(0, 2000000000 + i, Bytes::from(format!("batch-1-msg-{}", i))))
+        .collect::<Vec<_>>();
+
+    let batch2 = (50..100)
+        .map(|i| Record::new(0, 2000000000 + i, Bytes::from(format!("batch-2-msg-{}", i))))
+        .collect::<Vec<_>>();
+
+    {
+        let mut store = SegmentWalStore::open(dir.path(), max_segment_size).unwrap();
+        let offsets1 = store.append_batch(batch1).unwrap();
+        assert_eq!(offsets1.len(), 50);
+        for (idx, &off) in offsets1.iter().enumerate() {
+            assert_eq!(off, idx as u64);
+        }
+
+        let offsets2 = store.append_batch(batch2).unwrap();
+        assert_eq!(offsets2.len(), 50);
+        for (idx, &off) in offsets2.iter().enumerate() {
+            assert_eq!(off, (idx + 50) as u64);
+        }
+
+        store.flush().unwrap();
+    }
+
+    // Reopen and verify persistence and index recovery
+    {
+        let store = SegmentWalStore::open(dir.path(), max_segment_size).unwrap();
+        assert_eq!(store.next_offset(), 100);
+        assert_eq!(store.first_offset(), Some(0));
+
+        let range = store.read_range(0, 100).unwrap();
+        assert_eq!(range.len(), 100);
+        for (i, r) in range.iter().enumerate() {
+            assert_eq!(r.offset, i as u64);
+            if i < 50 {
+                assert_eq!(r.payload, Bytes::from(format!("batch-1-msg-{}", i)));
+            } else {
+                assert_eq!(r.payload, Bytes::from(format!("batch-2-msg-{}", i)));
+            }
+        }
+    }
+}
+
+#[test]
+fn test_wal_superblock_and_legacy_backward_compatibility() {
+    let dir = tempdir().unwrap();
+    let max_segment_size = 16384;
+
+    // 1. Create a store and write records: this writes a 64-byte SEG1 superblock
+    {
+        let mut store = SegmentWalStore::open(dir.path(), max_segment_size).unwrap();
+        store
+            .append(Record::new(0, 1000, Bytes::from("sb-rec-0")))
+            .unwrap();
+        store.flush().unwrap();
+    }
+
+    // Verify the segment starts with "SEG1" (0x53454731)
+    let seg_path = dir.path().join("00000000000000000000.seg");
+    let data = std::fs::read(&seg_path).unwrap();
+    assert_eq!(&data[0..4], b"SEG1");
+    assert_eq!(&data[4..6], &[0x00, 0x01]); // format_version = 1
+
+    // Reopen and verify reading works
+    {
+        let store = SegmentWalStore::open(dir.path(), max_segment_size).unwrap();
+        let rec = store.read_at(0).unwrap();
+        assert_eq!(rec.payload, Bytes::from("sb-rec-0"));
+    }
+
+    // 2. Test future format version rejection
+    {
+        let mut corrupted_future = data.clone();
+        // Overwrite format_version to 999
+        corrupted_future[4..6].copy_from_slice(&999u16.to_be_bytes());
+        let future_dir = tempdir().unwrap();
+        std::fs::write(
+            future_dir.path().join("00000000000000000000.seg"),
+            &corrupted_future,
+        )
+        .unwrap();
+
+        let err = SegmentWalStore::open(future_dir.path(), max_segment_size).unwrap_err();
+        assert!(matches!(
+            err,
+            AxonStorageError::IncompatibleStorageVersion {
+                expected: 1,
+                found: 999
+            }
+        ));
+    }
+
+    // 3. Test legacy backward compatibility: strip superblock so it starts directly with WAL1
+    {
+        let legacy_dir = tempdir().unwrap();
+        let legacy_seg_path = legacy_dir.path().join("00000000000000000000.seg");
+        // Superblock is 64 bytes; slice from 64 onwards contains raw records with WAL1
+        let legacy_data = &data[64..];
+        assert_eq!(&legacy_data[0..4], b"WAL1");
+        std::fs::write(&legacy_seg_path, legacy_data).unwrap();
+
+        let mut legacy_store = SegmentWalStore::open(legacy_dir.path(), max_segment_size).unwrap();
+        assert_eq!(legacy_store.next_offset(), 1);
+        let rec = legacy_store.read_at(0).unwrap();
+        assert_eq!(rec.payload, Bytes::from("sb-rec-0"));
+
+        // Appending a new record to the legacy store should work seamlessly
+        let off1 = legacy_store
+            .append(Record::new(0, 1001, Bytes::from("legacy-next-1")))
+            .unwrap();
+        assert_eq!(off1, 1);
+        assert_eq!(
+            legacy_store.read_at(1).unwrap().payload,
+            Bytes::from("legacy-next-1")
+        );
+    }
+}

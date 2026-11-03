@@ -118,6 +118,18 @@ impl AclEngine {
         removed
     }
 
+    pub fn export_snapshot(&self) -> AclSnapshot {
+        AclSnapshot {
+            rules: self.rules.clone(),
+            acl_epoch: self.acl_epoch,
+        }
+    }
+
+    pub fn import_snapshot(&mut self, snap: AclSnapshot) {
+        self.rules = snap.rules;
+        self.acl_epoch = snap.acl_epoch;
+    }
+
     /// Legacy single-role check (assumes global/wildcard tenant)
     pub fn is_authorized(&self, role: &str, perm: Permission, target: &str) -> bool {
         self.is_authorized_tenant("*", &[role.to_string()], perm, target)
@@ -148,6 +160,11 @@ impl AclEngine {
         }
 
         // 2. Evaluate ACL rules
+        let stripped_target = target
+            .strip_prefix(tenant_id)
+            .and_then(|s| s.strip_prefix('/'))
+            .unwrap_or(target);
+
         for rule in &self.rules {
             let tenant_matches = rule.tenant_id == "*" || rule.tenant_id == tenant_id;
             if !tenant_matches {
@@ -168,17 +185,9 @@ impl AclEngine {
                 continue;
             }
 
-            // Target pattern matching:
-            // If target starts with "{tenant_id}/", strip it for matching against relative patterns
-            let stripped_target =
-                if let Some(stripped) = target.strip_prefix(&format!("{}/", tenant_id)) {
-                    stripped
-                } else {
-                    target
-                };
-
             if matches_acl_pattern(&rule.pattern, target)
-                || matches_acl_pattern(&rule.pattern, stripped_target)
+                || (stripped_target != target
+                    && matches_acl_pattern(&rule.pattern, stripped_target))
             {
                 return true;
             }
@@ -193,28 +202,24 @@ pub fn matches_acl_pattern(pattern: &str, target: &str) -> bool {
         return true;
     }
 
-    // Normalize separators (support both '/' and '.')
-    let normalized_pattern = pattern.replace('.', "/");
-    let normalized_target = target.replace('.', "/");
+    let mut p_iter = pattern.split(['/', '.']).peekable();
+    let mut t_iter = target.split(['/', '.']);
 
-    let p_segs: Vec<&str> = normalized_pattern.split('/').collect();
-    let t_segs: Vec<&str> = normalized_target.split('/').collect();
-
-    fn match_segs(p: &[&str], t: &[&str]) -> bool {
-        if p.is_empty() {
-            return t.is_empty();
+    loop {
+        match p_iter.next() {
+            None => return t_iter.next().is_none(),
+            Some("#" | "**") => return true,
+            Some("*") if p_iter.peek().is_none() => return true,
+            Some(p) => match t_iter.next() {
+                Some(t) if p == "+" || p == "*" || p == t => continue,
+                _ => return false,
+            },
         }
-        if p[0] == "#" || p[0] == "**" || (p.len() == 1 && p[0] == "*") {
-            return true;
-        }
-        if t.is_empty() {
-            return false;
-        }
-        if p[0] == "+" || p[0] == "*" || p[0] == t[0] {
-            return match_segs(&p[1..], &t[1..]);
-        }
-        false
     }
+}
 
-    match_segs(&p_segs, &t_segs)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AclSnapshot {
+    pub rules: Vec<AclRule>,
+    pub acl_epoch: u64,
 }

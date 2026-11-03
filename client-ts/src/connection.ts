@@ -2,8 +2,11 @@ import net from 'node:net';
 import tls from 'node:tls';
 import 
 { 
+    Capabilities,
     CompactOpcode, 
     FrameDecoder, 
+    HandshakeRequest,
+    HandshakeResponse,
     StandardFrame, 
     StandardOpcode, 
     encodeCompactFrame, 
@@ -39,9 +42,9 @@ export type ConnectionOptions =
 
 export type AuthResult =
 {
-    sessionId   : string
+    sessionId    : string
     resumeToken ?: string
-    epoch       : number
+    epoch        : number
     missedCount ?: number
 }
 
@@ -65,10 +68,12 @@ export class AxonConnection
     #nextCorrId       = 1;
     #heartbeatTimer   : NodeJS.Timeout | null = null;
     #authResult       : AuthResult | null = null;
+    #handshakeResult  : HandshakeResponse | null = null;
 
     constructor( options: ConnectionOptions = {} )
     {
-        this.#options = {
+        this.#options =
+        {
             host                : '127.0.0.1',
             port                : 8884,
             graceMs             : 60000,
@@ -85,22 +90,21 @@ export class AxonConnection
         return this.#authResult;
     }
 
+    get handshakeResult(): HandshakeResponse | null
+    {
+        return this.#handshakeResult;
+    }
+
     get isConnected(): boolean
     {
-        if( this.#ws )
-        {
-            return this.#ws.readyState === 1; // WebSocket.OPEN
-        }
+        if( this.#ws ){ return this.#ws.readyState === 1 }
 
         return this.#socket !== null && !this.#socket.destroyed;
     }
 
     async connect(): Promise<AuthResult | null>
     {
-        if( this.isConnected )
-        {
-            return this.#authResult;
-        }
+        if( this.isConnected ){ return this.#authResult }
 
         this.#decoder = new FrameDecoder();
 
@@ -113,7 +117,8 @@ export class AxonConnection
             await this.#connectTcp();
         }
 
-        // Authenticate session if token is provided
+        await this.#handshake();
+
         if( this.#options.token )
         {
             await this.#authenticate();
@@ -124,10 +129,47 @@ export class AxonConnection
         return this.#authResult;
     }
 
+    async #handshake(): Promise<void>
+    {
+        const req: HandshakeRequest =
+        {
+            client_name          : '@webergency/axon-client',
+            client_version       : '0.1.0',
+            min_protocol_version : 1,
+            max_protocol_version : 1,
+            capabilities         : Capabilities.MICRO_BATCH | Capabilities.BINARY_STREAM | Capabilities.COMPACT_PING
+        };
+
+        try
+        {
+            const body = Buffer.from( JSON.stringify( req ));
+            const resp = await this.request( StandardOpcode.Handshake, body );
+
+            if( resp.opcode === StandardOpcode.HandshakeOk )
+            {
+                const parsed: HandshakeResponse = JSON.parse( resp.payload.toString('utf8') );
+                this.#handshakeResult = parsed;
+
+                if( parsed.deprecation_warnings && parsed.deprecation_warnings.length > 0 )
+                {
+                    for( const w of parsed.deprecation_warnings )
+                    {
+                        console.warn( `[AxonClient Warning] ${ w }` );
+                    }
+                }
+            }
+        }
+        catch( _err )
+        {
+            // Gracefully ignore on legacy v1 brokers without Handshake support
+        }
+    }
+
     async #connectWebSocket(): Promise<void>
     {
         const wsUrl = this.#options.wsUrl ?? `ws://${ this.#options.host ?? '127.0.0.1' }:${ this.#options.port ?? 8885 }`;
         const WSClass = ( globalThis as any ).WebSocket;
+
         if( !WSClass )
         {
             throw new Error( 'WebSocket is not supported in this runtime environment.' );
@@ -157,6 +199,7 @@ export class AxonConnection
         ws.addEventListener( 'message', async ( ev: any ) =>
         {
             let buf: Buffer;
+
             if( ev.data instanceof ArrayBuffer )
             {
                 buf = Buffer.from( ev.data );
@@ -178,6 +221,7 @@ export class AxonConnection
             {
                 return;
             }
+
             this.#onData( buf );
         });
 
@@ -199,6 +243,7 @@ export class AxonConnection
 
             tlsOptions.host = this.#options.host ?? '127.0.0.1';
             tlsOptions.port = this.#options.port ?? 8884;
+
             if( !tlsOptions.servername && tlsOptions.host !== '127.0.0.1' )
             {
                 tlsOptions.servername = tlsOptions.host;
@@ -212,14 +257,12 @@ export class AxonConnection
         }
 
         this.#socket = socket;
-
-        if( this.#options.tcpNoDelay )
-        {
-            socket.setNoDelay( true );
-        }
+        this.#options.tcpNoDelay && socket.setNoDelay( true );
 
         await new Promise<void>(( resolve, reject ) =>
         {
+            const connectEvent = this.#options.tls ? 'secureConnect' : 'connect';
+
             const onConnect = () =>
             {
                 socket.off( 'error', onError );
@@ -232,7 +275,6 @@ export class AxonConnection
                 reject( err );
             };
 
-            const connectEvent = this.#options.tls ? 'secureConnect' : 'connect';
             socket.once( connectEvent, onConnect );
             socket.once( 'error', onError );
 
@@ -272,39 +314,30 @@ export class AxonConnection
 
     async #authenticate(): Promise<void>
     {
-        const authPayload: Record<string, any> = {
+        const authPayload: Record<string, any> =
+        {
             token    : this.#options.token,
             grace_ms : this.#options.graceMs
         };
 
-        if( this.#options.tenantId )
-        {
-            authPayload[ 'tenant_id' ] = this.#options.tenantId;
-        }
-
-        if( this.#options.subject )
-        {
-            authPayload[ 'subject' ] = this.#options.subject;
-        }
-
-        if( this.#options.resumeToken )
-        {
-            authPayload[ 'resume_token' ] = this.#options.resumeToken;
-        }
+        this.#options.tenantId && ( authPayload[ 'tenant_id' ] = this.#options.tenantId );
+        this.#options.subject && ( authPayload[ 'subject' ] = this.#options.subject );
+        this.#options.resumeToken && ( authPayload[ 'resume_token' ] = this.#options.resumeToken );
 
         const body = Buffer.from( JSON.stringify( authPayload ));
         const resp = await this.request( StandardOpcode.Auth, body );
 
         if( resp.opcode === StandardOpcode.Error )
         {
-            const errMsg = resp.payload.toString( 'utf8' );
+            const errMsg = resp.payload.toString('utf8');
             throw new Error( `Axon authentication failed: ${ errMsg }` );
         }
 
         try
         {
-            const parsed = JSON.parse( resp.payload.toString( 'utf8' ));
-            this.#authResult = {
+            const parsed = JSON.parse( resp.payload.toString('utf8') );
+            this.#authResult =
+            {
                 sessionId   : parsed.session_id,
                 resumeToken : parsed.resume_token,
                 epoch       : parsed.epoch ?? 1,
@@ -313,7 +346,8 @@ export class AxonConnection
         }
         catch( _ )
         {
-            this.#authResult = {
+            this.#authResult =
+            {
                 sessionId : this.#options.subject ?? 'anon',
                 epoch     : 1
             };
@@ -322,10 +356,10 @@ export class AxonConnection
 
     async request
     (
-        opcode     : StandardOpcode,
-        payload    : Buffer = Buffer.alloc( 0 ),
-        flags      = 0,
-        timeoutMs  = this.#options.requestTimeoutMs ?? 10000
+        opcode    : StandardOpcode,
+        payload   : Buffer = Buffer.alloc( 0 ),
+        flags     = 0,
+        timeoutMs = this.#options.requestTimeoutMs ?? 10000
     ): Promise<StandardFrame>
     {
         if( !this.isConnected )
@@ -341,7 +375,7 @@ export class AxonConnection
             const timer = setTimeout(() =>
             {
                 this.#pending.delete( corrId );
-                reject( new Error( `Request timeout waiting for response to opcode 0x${ opcode.toString( 16 ) } (corrId: ${ corrId })` ));
+                reject( new Error( `Request timeout waiting for response to opcode 0x${ opcode.toString(16) } (corrId: ${ corrId })` ));
             }, timeoutMs );
 
             this.#pending.set( corrId, { resolve, reject, timer });
@@ -388,9 +422,17 @@ export class AxonConnection
                 this.#socket.end();
                 this.#socket.destroy();
             }
+
             if( this.#ws )
             {
-                try { this.#ws.close(); } catch( _ ) {}
+                try
+                {
+                    this.#ws.close();
+                }
+                catch( _ )
+                {
+                    // Ignore close errors
+                }
             }
         }
 
@@ -404,26 +446,22 @@ export class AxonConnection
         while( true )
         {
             const decoded = this.#decoder.decode();
+
             if( !decoded ){ break }
 
             if( decoded.type === 'compact' )
             {
-                if( decoded.frame.opcode === CompactOpcode.Ping )
+                if( decoded.frame.opcode === CompactOpcode.Ping && this.isConnected )
                 {
-                    // Immediate prioritized PONG reply
-                    if( this.isConnected )
-                    {
-                        const pong = encodeCompactFrame( CompactOpcode.Pong, decoded.frame.urgentFlush );
-                        this.#write( pong );
-                    }
+                    const pong = encodeCompactFrame( CompactOpcode.Pong, decoded.frame.urgentFlush );
+                    this.#write( pong );
                 }
-                // Compact PONG simply resets keepalive
+
                 continue;
             }
 
             const frame = decoded.frame;
 
-            // Handle Deliver push notifications (correlationId === 0)
             if( frame.opcode === StandardOpcode.Deliver || frame.correlationId === 0 )
             {
                 for( const listener of this.#deliverListeners )
@@ -437,11 +475,12 @@ export class AxonConnection
                         console.error( '[AxonConnection] Deliver listener error:', err );
                     }
                 }
+
                 continue;
             }
 
-            // Route standard RPC replies to waiting correlation promise
             const pending = this.#pending.get( frame.correlationId );
+
             if( pending )
             {
                 clearTimeout( pending.timer );
@@ -456,6 +495,7 @@ export class AxonConnection
         this.#stopHeartbeat();
 
         const interval = this.#options.heartbeatIntervalMs ?? 5000;
+
         if( interval <= 0 ){ return }
 
         this.#heartbeatTimer = setInterval(() =>
@@ -485,6 +525,7 @@ export class AxonConnection
             clearTimeout( req.timer );
             req.reject( new Error( `Connection closed while request ${ id } was in-flight` ));
         }
+
         this.#pending.clear();
     }
 }

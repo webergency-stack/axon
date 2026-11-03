@@ -17,6 +17,9 @@ pub enum AxonStorageError {
     #[error("Offset {offset} already exists")]
     DuplicateOffset { offset: u64 },
 
+    #[error("Incompatible storage format version: expected <= {expected}, found {found}")]
+    IncompatibleStorageVersion { expected: u16, found: u16 },
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -43,6 +46,13 @@ impl Record {
 
 pub trait StorageEngine: Send + Sync {
     fn append(&mut self, record: Record) -> Result<u64, AxonStorageError>;
+    fn append_batch(&mut self, records: Vec<Record>) -> Result<Vec<u64>, AxonStorageError> {
+        let mut offsets = Vec::with_capacity(records.len());
+        for r in records {
+            offsets.push(self.append(r)?);
+        }
+        Ok(offsets)
+    }
     fn read_at(&self, offset: u64) -> Result<Record, AxonStorageError>;
     fn read_range(&self, start_offset: u64, limit: usize) -> Result<Vec<Record>, AxonStorageError>;
     fn trim_prefix(&mut self, up_to_offset: u64) -> Result<usize, AxonStorageError>;

@@ -5,12 +5,14 @@ pub mod quotas;
 pub mod router;
 pub mod session;
 
-pub use acl::{AclEngine, AclRule, Permission};
+pub use acl::{AclEngine, AclRule, AclSnapshot, Permission};
 pub use auth::{AuthError, AuthIdentity, AuthProvider};
 pub use processor::{
     LeaseExpiryOutcome, MultiConsumerProcessor, NackOutcome, PubSubProcessor,
-    SingleConsumerProcessor,
+    SingleConsumerProcessor, StreamRecord,
 };
-pub use quotas::{QuotaError, QuotaManager, TenantQuotas};
-pub use router::{QueueConfig, QueueInstance, QueueRouter, QueueRouterError, QueueType};
-pub use session::{Session, SessionError, SessionRegistry, SessionState};
+pub use quotas::{QuotaError, QuotaManager, QuotaSnapshot, TenantQuotas};
+pub use router::{
+    QueueConfig, QueueInstance, QueueRouter, QueueRouterError, QueueRouterSnapshot, QueueType,
+};
+pub use session::{Session, SessionError, SessionRegistry, SessionRegistrySnapshot, SessionState};

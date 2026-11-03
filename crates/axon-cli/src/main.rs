@@ -100,6 +100,8 @@ struct CreateQueueArgs {
     dlq: Option<String>,
     #[arg(long, default_value = "drop-oldest")]
     overflow_policy: String,
+    #[arg(long)]
+    partitions: Option<usize>,
 }
 
 #[derive(Subcommand)]
@@ -363,7 +365,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "queue_type": args.queue_type,
                     "max_messages": args.max_messages,
                     "overflow_policy": args.overflow_policy,
-                    "dlq": args.dlq
+                    "dlq": args.dlq,
+                    "partitions": args.partitions
                 }))?;
                 let resp = client.request(StandardOpcode::Admin, req).await?;
                 println!("Queue created: {}", String::from_utf8_lossy(&resp.payload));

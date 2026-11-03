@@ -40,3 +40,9 @@ tokio-rustls = "0.26"
 rustls-pki-types = "1.10"
 rustls-pemfile = "2.2"
 rcgen = "0.13"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
+

@@ -5,6 +5,10 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+default = ["jemalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+
 [dependencies]
 axon-protocol = { workspace = true }
 axon-storage = { workspace = true }
@@ -26,6 +30,7 @@ tokio-tungstenite = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 rustls-pemfile = { workspace = true }
+tikv-jemallocator = { version = "0.6", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

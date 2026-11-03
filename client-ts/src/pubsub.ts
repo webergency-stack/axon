@@ -1,22 +1,36 @@
 import { AxonConnection } from './connection.js';
-import { FrameFlags, StandardFrame, StandardOpcode } from './protocol.js';
+import 
+{ 
+    FrameFlags, 
+    StandardFrame, 
+    StandardOpcode, 
+    toBuffer 
+} 
+from './protocol.js';
 
 export type PubSubMessage =
 {
-    queue     : string
-    topic     : string
-    payload   : Buffer
-    retained  : boolean
-    text      : () => string
-    json      : <T>() => T
+    queue    : string
+    topic    : string
+    payload  : Buffer
+    retained : boolean
+    text     : () => string
+    json     : <T>() => T
 }
 
 export type PubSubHandler = ( message: PubSubMessage ) => void;
 
 export type PublishOptions =
 {
-    retain  ?: boolean
-    quorum  ?: boolean
+    retain ?: boolean
+    quorum ?: boolean
+}
+
+type SubscriptionBucket =
+{
+    queue    : string
+    pattern  : string
+    handlers : Set<PubSubHandler>
 }
 
 export function matchesTopic( pattern: string, topic: string ): boolean
@@ -25,28 +39,29 @@ export function matchesTopic( pattern: string, topic: string ): boolean
 
     const pSegs = pattern.split( '/' );
     const tSegs = topic.split( '/' );
+    let i = 0;
 
-    function match( p: string[], t: string[] ): boolean
+    while( i < pSegs.length )
     {
-        if( p.length === 0 ){ return t.length === 0 }
-        if( p[ 0 ] === '#' ){ return true }
-        if( t.length === 0 ){ return false }
-        if( p[ 0 ] === '+' || p[ 0 ] === t[ 0 ] )
-        {
-            return match( p.slice( 1 ), t.slice( 1 ));
-        }
+        const p = pSegs[ i ];
 
-        return false;
+        if( p === '#' ){ return true }
+
+        if( i >= tSegs.length ){ return false }
+
+        if( p !== '+' && p !== tSegs[ i ] ){ return false }
+
+        i++;
     }
 
-    return match( pSegs, tSegs );
+    return i === tSegs.length;
 }
 
 export class AxonPubSub
 {
-    #connection   : AxonConnection;
-    #handlers     : Map<string, Set<PubSubHandler>> = new Map();
-    #unsubscribe  : (() => void) | null = null;
+    #connection  : AxonConnection;
+    #handlers    : Map<string, SubscriptionBucket> = new Map();
+    #unsubscribe : (() => void) | null = null;
 
     constructor( connection: AxonConnection )
     {
@@ -56,53 +71,42 @@ export class AxonPubSub
 
     async publish
     (
-        queue    : string,
-        topic    : string,
-        payload  : Buffer | string | Record<string, any>,
-        options  : PublishOptions = {}
+        queue   : string,
+        topic   : string,
+        payload : Buffer | string | Record<string, any>,
+        options : PublishOptions = {}
     ): Promise<{ offset?: number }>
     {
-        let dataBuf: Buffer;
-        if( Buffer.isBuffer( payload ))
-        {
-            dataBuf = payload;
-        }
-        else if( typeof payload === 'string' )
-        {
-            dataBuf = Buffer.from( payload, 'utf8' );
-        }
-        else
-        {
-            dataBuf = Buffer.from( JSON.stringify( payload ));
-        }
+        const dataBuf = toBuffer( payload );
 
         // Binary framing: [queue_len: u16 BE][queue][topic_len: u16 BE][topic][data]
         const qBuf = Buffer.from( queue, 'utf8' );
         const tBuf = Buffer.from( topic, 'utf8' );
-        const header = Buffer.allocUnsafe( 4 + qBuf.length + tBuf.length );
+        const body = Buffer.allocUnsafe( 4 + qBuf.length + tBuf.length + dataBuf.length );
 
-        header.writeUInt16BE( qBuf.length, 0 );
-        qBuf.copy( header, 2 );
+        body.writeUInt16BE( qBuf.length, 0 );
+        qBuf.copy( body, 2 );
 
         const tOffset = 2 + qBuf.length;
-        header.writeUInt16BE( tBuf.length, tOffset );
-        tBuf.copy( header, tOffset + 2 );
-
-        const body = Buffer.concat([ header, dataBuf ]);
+        body.writeUInt16BE( tBuf.length, tOffset );
+        tBuf.copy( body, tOffset + 2 );
+        dataBuf.copy( body, tOffset + 2 + tBuf.length );
 
         let flags = 0;
-        if( options.retain ){ flags |= FrameFlags.RETAIN }
-        if( options.quorum !== false ){ flags |= FrameFlags.ACK_QUORUM }
+
+        options.retain && ( flags |= FrameFlags.RETAIN );
+        options.quorum !== false && ( flags |= FrameFlags.ACK_QUORUM );
 
         const resp = await this.#connection.request( StandardOpcode.Publish, body, flags );
+
         if( resp.opcode === StandardOpcode.Error )
         {
-            throw new Error( `Publish error: ${ resp.payload.toString( 'utf8' ) }` );
+            throw new Error( `Publish error: ${ resp.payload.toString('utf8') }` );
         }
 
         try
         {
-            const json = JSON.parse( resp.payload.toString( 'utf8' ));
+            const json = JSON.parse( resp.payload.toString('utf8') );
 
             return { offset: json.offset };
         }
@@ -112,24 +116,86 @@ export class AxonPubSub
         }
     }
 
+    async publishBatch
+    (
+        queue    : string,
+        topic    : string,
+        payloads : Array<Buffer | string | Record<string, any>>,
+        options  : { retain?: boolean; quorum?: boolean } = {}
+    ): Promise<{ count: number }>
+    {
+        if( payloads.length === 0 )
+        {
+            return { count: 0 };
+        }
+
+        const qBuf = Buffer.from( queue, 'utf8' );
+        const tBuf = Buffer.from( topic, 'utf8' );
+        const bufs = payloads.map(( p ) => toBuffer( p ) );
+        const totalItemsBytes = bufs.reduce(( acc, b ) => acc + 4 + b.length, 0 );
+
+        const body = Buffer.allocUnsafe( 4 + qBuf.length + tBuf.length + 4 + totalItemsBytes );
+        let pos = 0;
+
+        body.writeUInt16BE( qBuf.length, pos );
+        pos += 2;
+        qBuf.copy( body, pos );
+        pos += qBuf.length;
+
+        body.writeUInt16BE( tBuf.length, pos );
+        pos += 2;
+        tBuf.copy( body, pos );
+        pos += tBuf.length;
+
+        body.writeUInt32BE( bufs.length, pos );
+        pos += 4;
+
+        for( const b of bufs )
+        {
+            body.writeUInt32BE( b.length, pos );
+            pos += 4;
+            b.copy( body, pos );
+            pos += b.length;
+        }
+
+        let flags = FrameFlags.BATCH;
+
+        options.retain && ( flags |= FrameFlags.RETAIN );
+        options.quorum !== false ? ( flags |= FrameFlags.ACK_QUORUM ) : ( flags |= FrameFlags.ACK_LOCAL );
+
+        const resp = await this.#connection.request( StandardOpcode.Publish, body, flags );
+
+        if( resp.opcode === StandardOpcode.Error )
+        {
+            throw new Error( `PubSub batch publish error: ${ resp.payload.toString( 'utf8' ) }` );
+        }
+
+        const json = JSON.parse( resp.payload.toString( 'utf8' ) );
+
+        return { count: json.count ?? payloads.length };
+    }
+
     async subscribe( queue: string, pattern: string, handler: PubSubHandler ): Promise<() => Promise<void>>
     {
         const key = `${ queue }:${ pattern }`;
+        let bucket = this.#handlers.get( key );
+        const isNew = !bucket;
 
-        let set = this.#handlers.get( key );
-        const isNew = !set;
-
-        if( !set )
+        if( !bucket )
         {
-            set = new Set();
-            this.#handlers.set( key, set );
+            bucket =
+            {
+                queue,
+                pattern,
+                handlers : new Set()
+            };
+            this.#handlers.set( key, bucket );
         }
 
-        set.add( handler );
+        bucket.handlers.add( handler );
 
         if( isNew )
         {
-            // Send SUBSCRIBE frame to broker
             const qBuf = Buffer.from( queue, 'utf8' );
             const pBuf = Buffer.from( pattern, 'utf8' );
             const body = Buffer.allocUnsafe( 4 + qBuf.length + pBuf.length );
@@ -144,10 +210,11 @@ export class AxonPubSub
             try
             {
                 const resp = await this.#connection.request( StandardOpcode.Subscribe, body );
+
                 if( resp.opcode === StandardOpcode.Error )
                 {
                     this.#handlers.delete( key );
-                    throw new Error( `Subscribe error: ${ resp.payload.toString( 'utf8' ) }` );
+                    throw new Error( `Subscribe error: ${ resp.payload.toString('utf8') }` );
                 }
             }
             catch( err )
@@ -159,8 +226,9 @@ export class AxonPubSub
 
         return async () =>
         {
-            set.delete( handler );
-            if( set.size === 0 )
+            bucket.handlers.delete( handler );
+
+            if( bucket.handlers.size === 0 )
             {
                 this.#handlers.delete( key );
             }
@@ -178,32 +246,34 @@ export class AxonPubSub
             try
             {
                 const qLen = frame.payload.readUInt16BE( 0 );
+
                 if( frame.payload.length < 2 + qLen + 2 ){ return }
 
-                const queue = frame.payload.subarray( 2, 2 + qLen ).toString( 'utf8' );
+                const queue = frame.payload.subarray( 2, 2 + qLen ).toString('utf8');
                 const tOffset = 2 + qLen;
                 const tLen = frame.payload.readUInt16BE( tOffset );
+
                 if( frame.payload.length < tOffset + 2 + tLen ){ return }
 
-                const topic = frame.payload.subarray( tOffset + 2, tOffset + 2 + tLen ).toString( 'utf8' );
+                const topic = frame.payload.subarray( tOffset + 2, tOffset + 2 + tLen ).toString('utf8');
                 const data = frame.payload.subarray( tOffset + 2 + tLen );
                 const retained = ( frame.flags & FrameFlags.RETAIN ) !== 0;
 
-                const message: PubSubMessage = {
+                const message: PubSubMessage =
+                {
                     queue,
                     topic,
                     payload  : Buffer.from( data ),
                     retained,
-                    text     : () => data.toString( 'utf8' ),
-                    json     : <T>() => JSON.parse( data.toString( 'utf8' ))
+                    text     : () => data.toString('utf8'),
+                    json     : <T>() => JSON.parse( data.toString('utf8') )
                 };
 
-                for( const [ key, set ] of this.#handlers )
+                for( const bucket of this.#handlers.values() )
                 {
-                    const [ q, pattern ] = key.split( ':' );
-                    if( q === queue && pattern && matchesTopic( pattern, topic ))
+                    if( bucket.queue === queue && matchesTopic( bucket.pattern, topic ))
                     {
-                        for( const handler of set )
+                        for( const handler of bucket.handlers )
                         {
                             handler( message );
                         }

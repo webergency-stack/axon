@@ -14,8 +14,8 @@ pub struct SegmentWalStore {
     max_segment_size: u64,
     segments: BTreeMap<u64, Segment>,
     active_base_offset: u64,
-    /// Maps record offset -> (segment_base_offset, file_position)
-    index: BTreeMap<u64, (u64, u64)>,
+    /// Maps record offset -> (segment_base_offset, file_position, payload_len)
+    index: BTreeMap<u64, (u64, u64, u32)>,
     next_offset: u64,
 }
 
@@ -61,7 +61,10 @@ impl SegmentWalStore {
             let mut seg = Segment::open(path, base_offset)?;
             let entries = seg.recover()?;
             for entry in entries {
-                index.insert(entry.offset, (base_offset, entry.file_pos));
+                index.insert(
+                    entry.offset,
+                    (base_offset, entry.file_pos, entry.payload_len),
+                );
                 if entry.offset >= next_offset {
                     next_offset = entry.offset + 1;
                 }
@@ -118,7 +121,7 @@ impl SegmentWalStore {
     }
 
     /// Kafka-style Log Compaction by Key:
-    /// Scans live records, identifies the newest offset for each key using `key_extractor`,
+    /// Scans live records in a single pass, identifies the newest offset for each key using `key_extractor`,
     /// removes superseded records and expired tombstones from the live index, and prunes empty segments.
     pub fn compact_by_key<F>(
         &mut self,
@@ -137,25 +140,23 @@ impl SegmentWalStore {
 
         let offsets: Vec<u64> = self.index.keys().copied().collect();
         let mut newest_for_key: HashMap<Bytes, (u64, bool, u64)> = HashMap::new();
+        let mut to_remove = Vec::new();
 
-        // 1. Scan records to determine the newest offset for each key
+        // Single-pass scan: track newest offset per key and immediately mark superseded predecessors
         for &off in &offsets {
             if let Ok(rec) = self.read_at(off)
                 && let Some((key, is_tombstone)) = key_extractor(&rec)
+                && let Some((prev_off, _, _)) =
+                    newest_for_key.insert(key, (off, is_tombstone, rec.timestamp))
             {
-                newest_for_key.insert(key, (off, is_tombstone, rec.timestamp));
+                to_remove.push(prev_off);
             }
         }
 
-        // 2. Identify superseded or expired tombstone offsets
-        let mut to_remove = Vec::new();
-        for &off in &offsets {
-            if let Ok(rec) = self.read_at(off)
-                && let Some((key, is_tombstone)) = key_extractor(&rec)
-                && let Some(&(latest_off, _, ts)) = newest_for_key.get(&key)
-                && (off < latest_off || (is_tombstone && ts + tombstone_grace_ms <= now_ms))
-            {
-                to_remove.push(off);
+        // Purge expired tombstones from the latest version of each key
+        for &(latest_off, is_tombstone, ts) in newest_for_key.values() {
+            if is_tombstone && ts + tombstone_grace_ms <= now_ms {
+                to_remove.push(latest_off);
             }
         }
 
@@ -164,7 +165,7 @@ impl SegmentWalStore {
             self.index.remove(&off);
         }
 
-        // 3. Compact sealed segments if any have no more live records
+        // Compact sealed segments if any have no more live records
         self.compact()?;
 
         Ok(removed_count)
@@ -188,17 +189,63 @@ impl StorageEngine for SegmentWalStore {
         }
 
         let seg = self.segments.get_mut(&self.active_base_offset).unwrap();
+        let payload_len = record.payload.len() as u32;
         let file_pos = seg.append(&record)?;
 
         self.index
-            .insert(offset, (self.active_base_offset, file_pos));
+            .insert(offset, (self.active_base_offset, file_pos, payload_len));
         self.next_offset += 1;
 
         Ok(offset)
     }
 
+    fn append_batch(&mut self, mut records: Vec<Record>) -> Result<Vec<u64>, AxonStorageError> {
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let batch_bytes: usize = records
+            .iter()
+            .map(|r| crate::segment::RECORD_HEADER_LEN + r.payload.len())
+            .sum();
+
+        let active_seg_size = self
+            .segments
+            .get(&self.active_base_offset)
+            .map_or(0, |s| s.size());
+        if active_seg_size > 0 && active_seg_size + (batch_bytes as u64) > self.max_segment_size {
+            let new_seg = Segment::create(&self.dir, self.next_offset)?;
+            self.active_base_offset = self.next_offset;
+            self.segments.insert(self.next_offset, new_seg);
+        }
+
+        let mut offsets = Vec::with_capacity(records.len());
+        for r in &mut records {
+            let offset = self.next_offset;
+            r.offset = offset;
+            offsets.push(offset);
+            self.next_offset += 1;
+        }
+
+        let seg = self.segments.get_mut(&self.active_base_offset).unwrap();
+        let file_positions = seg.append_batch(&records)?;
+
+        for (record, file_pos) in records.iter().zip(file_positions) {
+            self.index.insert(
+                record.offset,
+                (
+                    self.active_base_offset,
+                    file_pos,
+                    record.payload.len() as u32,
+                ),
+            );
+        }
+
+        Ok(offsets)
+    }
+
     fn read_at(&self, offset: u64) -> Result<Record, AxonStorageError> {
-        let (base_offset, file_pos) = self
+        let (base_offset, file_pos, payload_len) = self
             .index
             .get(&offset)
             .copied()
@@ -209,11 +256,11 @@ impl StorageEngine for SegmentWalStore {
             .get(&base_offset)
             .ok_or(AxonStorageError::NotFound(offset))?;
 
-        seg.read_record(file_pos)
+        seg.read_record_with_len(file_pos, Some(payload_len))
     }
 
     fn read_range(&self, start_offset: u64, limit: usize) -> Result<Vec<Record>, AxonStorageError> {
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(limit.min(self.index.len()));
         for &offset in self.index.range(start_offset..).map(|(k, _)| k).take(limit) {
             results.push(self.read_at(offset)?);
         }
@@ -221,11 +268,9 @@ impl StorageEngine for SegmentWalStore {
     }
 
     fn trim_prefix(&mut self, up_to_offset: u64) -> Result<usize, AxonStorageError> {
-        let keys_to_remove: Vec<u64> = self.index.range(..up_to_offset).map(|(&k, _)| k).collect();
-        let count = keys_to_remove.len();
-        for k in keys_to_remove {
-            self.index.remove(&k);
-        }
+        let prev_len = self.index.len();
+        self.index = self.index.split_off(&up_to_offset);
+        let count = prev_len - self.index.len();
         self.compact()?;
         Ok(count)
     }

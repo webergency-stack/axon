@@ -758,3 +758,54 @@ fn test_work_queue_job_dag_flows_and_recurring_schedule() {
     assert_eq!(q.promote_delayed(70100), 1);
     assert_eq!(q.ready_len(), 1);
 }
+
+#[test]
+fn test_stream_12_partitions_keyed_routing_and_independent_partition_cursors() {
+    let mut router = QueueRouter::new();
+    let config = QueueConfig::new("events.orders", QueueType::MultiConsumer);
+    assert_eq!(config.partitions, 12);
+    router.create_queue(config).unwrap();
+
+    // 1. Keyed publishes route deterministically to one of the 12 partitions
+    let (p1, off1) = router
+        .publish_stream_keyed("events.orders", "order:101", Bytes::from("item-1"), 1000)
+        .unwrap();
+    assert!(p1 < 12);
+    assert_eq!(off1, 0);
+
+    let (p2, _off2) = router
+        .publish_stream_keyed("events.orders", "order:205", Bytes::from("item-2"), 1001)
+        .unwrap();
+    assert!(p2 < 12);
+
+    // Second event for order:101 MUST land on the exact same partition p1!
+    let (p1_again, off1_2) = router
+        .publish_stream_keyed(
+            "events.orders",
+            "order:101",
+            Bytes::from("item-1-update"),
+            1002,
+        )
+        .unwrap();
+    assert_eq!(p1_again, p1);
+    assert_eq!(off1_2, 1);
+
+    // 2. Fetch specifically from partition p1
+    let records = router
+        .fetch_stream_partition("events.orders", p1, "processor-alpha", 10)
+        .unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].payload, Bytes::from("item-1"));
+    assert_eq!(records[1].payload, Bytes::from("item-1-update"));
+
+    // 3. Commit offset on partition p1
+    router
+        .commit_stream_partition_offset("events.orders", p1, "processor-alpha", 2)
+        .unwrap();
+
+    // Subsequent fetch on partition p1 returns empty
+    let empty_records = router
+        .fetch_stream_partition("events.orders", p1, "processor-alpha", 10)
+        .unwrap();
+    assert!(empty_records.is_empty());
+}

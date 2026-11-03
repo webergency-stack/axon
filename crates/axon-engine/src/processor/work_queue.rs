@@ -1,8 +1,9 @@
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkItem {
     pub message_id: u64,
     pub attempts: u32,
@@ -31,7 +32,7 @@ impl PartialOrd for PrioritizedWorkItem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelayedWorkItem {
     pub deliver_at_ms: u64,
     pub item: WorkItem,
@@ -52,7 +53,7 @@ impl PartialOrd for DelayedWorkItem {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaseState {
     pub assigned_consumer: String,
     pub lease_deadline_ms: u64,
@@ -406,4 +407,88 @@ impl SingleConsumerProcessor {
     pub fn evict_oldest_unleased(&mut self) -> Option<WorkItem> {
         self.ready.pop().map(|p| p.0)
     }
+
+    pub fn drain_ready(&mut self, limit: usize) -> Vec<WorkItem> {
+        let mut drained = Vec::new();
+        while drained.len() < limit {
+            if let Some(PrioritizedWorkItem(item)) = self.ready.pop() {
+                drained.push(item);
+            } else {
+                break;
+            }
+        }
+        drained
+    }
+
+    pub fn clear(&mut self) -> usize {
+        let count = self.total_messages();
+        self.ready.clear();
+        self.delayed.clear();
+        self.leases.clear();
+        self.waiting_deps.clear();
+        self.dependents.clear();
+        count
+    }
+
+    pub fn export_snapshot(&self) -> SingleConsumerSnapshot {
+        SingleConsumerSnapshot {
+            ready: self.ready.iter().map(|p| p.0.clone()).collect(),
+            delayed: self.delayed.iter().map(|d| d.0.clone()).collect(),
+            leases: self.leases.iter().map(|(&k, v)| (k, v.clone())).collect(),
+            dedup_map: self
+                .dedup_map
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect(),
+            completed_jobs: self
+                .completed_jobs
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect(),
+            waiting_deps: self
+                .waiting_deps
+                .iter()
+                .map(|(&k, (w, deps))| (k, (w.clone(), deps.iter().cloned().collect())))
+                .collect(),
+            dependents: self
+                .dependents
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            next_message_id: self.next_message_id,
+        }
+    }
+
+    pub fn import_snapshot(&mut self, snap: SingleConsumerSnapshot) {
+        self.ready.clear();
+        for item in snap.ready {
+            self.ready.push(PrioritizedWorkItem(item));
+        }
+        self.delayed.clear();
+        for d in snap.delayed {
+            self.delayed.push(Reverse(d));
+        }
+        self.leases = snap.leases.into_iter().collect();
+        self.dedup_map = snap.dedup_map.into_iter().collect();
+        self.completed_jobs = snap.completed_jobs.into_iter().collect();
+        self.waiting_deps = snap
+            .waiting_deps
+            .into_iter()
+            .map(|(k, (w, deps))| (k, (w, deps.into_iter().collect())))
+            .collect();
+        self.dependents = snap.dependents.into_iter().collect();
+        self.next_message_id = snap.next_message_id;
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SingleConsumerSnapshot {
+    pub ready: Vec<WorkItem>,
+    pub delayed: Vec<DelayedWorkItem>,
+    pub leases: Vec<(u64, LeaseState)>,
+    pub dedup_map: Vec<(String, (u64, u64))>,
+    pub completed_jobs: Vec<(String, u64)>,
+    pub waiting_deps: Vec<(u64, (WorkItem, Vec<String>))>,
+    pub dependents: Vec<(String, Vec<u64>)>,
+    pub next_message_id: u64,
 }

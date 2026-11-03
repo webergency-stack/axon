@@ -46,6 +46,11 @@ export class AxonClient
         return this.#admin;
     }
 
+    get serverInfo(): import('./protocol.js').HandshakeResponse | null
+    {
+        return this.#connection.handshakeResult;
+    }
+
     async connect(): Promise<this>
     {
         await this.#connection.connect();

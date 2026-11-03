@@ -8,11 +8,30 @@ use openraft::{EntryPayload, LogId, RaftLogId, StorageError, StoredMembership};
 
 use axon_engine::processor::pubsub::OverflowPolicy;
 use axon_engine::{
-    AclEngine, AclRule, Permission, QueueConfig, QueueRouter, QueueType, QuotaManager,
-    SessionRegistry,
+    AclEngine, AclRule, AclSnapshot, Permission, QueueConfig, QueueRouter, QueueRouterSnapshot,
+    QueueType, QuotaManager, QuotaSnapshot, SessionRegistry, SessionRegistrySnapshot,
 };
 
 use crate::types::{MeshCommand, MeshResponse, MeshTypeConfig};
+
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SnapshotEnvelope {
+    pub schema_version: u32,
+    pub app_version: String,
+    pub created_at_ms: u64,
+    pub snapshot: AxonFullSnapshot,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AxonFullSnapshot {
+    pub version: u32,
+    pub router: QueueRouterSnapshot,
+    pub sessions: SessionRegistrySnapshot,
+    pub acls: AclSnapshot,
+    pub quotas: QuotaSnapshot,
+}
 
 #[derive(Debug, Clone)]
 pub struct AxonSnapshotBuilder {
@@ -105,58 +124,158 @@ impl AxonStateMachine {
                 deliver_at_ms,
                 job_id,
                 priority,
+                partition,
+                repeat_every_ms,
                 now_ms,
             } => {
+                let payload = Bytes::from(payload);
                 let mut router = self.router.write().await;
                 let q = router.get_queue(&queue);
                 if let Some(q) = q {
                     match q.config().queue_type {
                         QueueType::PubSub => {
                             let matched = router
-                                .publish_pubsub(
-                                    &queue,
-                                    &topic,
-                                    Bytes::from(payload.clone()),
-                                    retain,
-                                )
+                                .publish_pubsub(&queue, &topic, payload.clone(), retain)
                                 .unwrap_or_default();
 
                             // Buffer missed messages for any matching disconnected sessions
-                            let mut sessions = self.sessions.write().await;
-                            for sub_id in matched {
-                                sessions
-                                    .buffer_missed_message(&sub_id, Bytes::from(payload.clone()));
+                            if !matched.is_empty() {
+                                let mut sessions = self.sessions.write().await;
+                                for sub_id in matched {
+                                    sessions.buffer_missed_message(&sub_id, payload.clone());
+                                }
                             }
                             MeshResponse::Published {
                                 offset: 0,
                                 deduplicated: false,
+                                partition: 0,
                             }
                         }
                         QueueType::SingleConsumer => {
-                            match router.publish_work_queue_with_options(
+                            match router.publish_work_queue_advanced(
                                 &queue,
-                                Bytes::from(payload),
+                                payload,
                                 deliver_at_ms,
                                 job_id,
                                 priority,
+                                repeat_every_ms,
+                                vec![],
                                 now_ms,
                             ) {
                                 Ok((msg_id, deduplicated)) => MeshResponse::Published {
                                     offset: msg_id,
                                     deduplicated,
+                                    partition: 0,
                                 },
                                 Err(e) => MeshResponse::Error(e.to_string()),
                             }
                         }
                         QueueType::MultiConsumer => {
-                            match router.publish_stream(&queue, Bytes::from(payload)) {
-                                Ok(offset) => MeshResponse::Published {
-                                    offset,
-                                    deduplicated: false,
-                                },
-                                Err(e) => MeshResponse::Error(e.to_string()),
+                            if let Some(pid) = partition {
+                                match router.publish_stream_partition(
+                                    &queue,
+                                    pid,
+                                    payload,
+                                    if topic.is_empty() { None } else { Some(topic) },
+                                    now_ms,
+                                ) {
+                                    Ok(offset) => MeshResponse::Published {
+                                        offset,
+                                        deduplicated: false,
+                                        partition: pid,
+                                    },
+                                    Err(e) => MeshResponse::Error(e.to_string()),
+                                }
+                            } else if !topic.is_empty() {
+                                match router.publish_stream_keyed(&queue, &topic, payload, now_ms) {
+                                    Ok((pid, offset)) => MeshResponse::Published {
+                                        offset,
+                                        deduplicated: false,
+                                        partition: pid,
+                                    },
+                                    Err(e) => MeshResponse::Error(e.to_string()),
+                                }
+                            } else {
+                                match router.publish_stream(&queue, payload) {
+                                    Ok(offset) => MeshResponse::Published {
+                                        offset,
+                                        deduplicated: false,
+                                        partition: 0,
+                                    },
+                                    Err(e) => MeshResponse::Error(e.to_string()),
+                                }
                             }
                         }
+                    }
+                } else {
+                    MeshResponse::Error(format!("Queue not found: {}", queue))
+                }
+            }
+
+            MeshCommand::PublishBatch {
+                queue,
+                topic,
+                payloads,
+                retain,
+                deliver_at_ms,
+                now_ms,
+            } => {
+                let mut router = self.router.write().await;
+                let q_type = router.get_queue(&queue).map(|q| q.queue_type());
+                if let Some(q_type) = q_type {
+                    let mut published_count = 0u32;
+                    match q_type {
+                        QueueType::PubSub => {
+                            let mut session_buffers = Vec::new();
+                            for payload in payloads {
+                                let payload_bytes = Bytes::from(payload);
+                                match router.publish_pubsub(
+                                    &queue,
+                                    &topic,
+                                    payload_bytes.clone(),
+                                    retain,
+                                ) {
+                                    Ok(matched) => {
+                                        for sub_id in matched {
+                                            session_buffers.push((sub_id, payload_bytes.clone()));
+                                        }
+                                        published_count += 1;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if !session_buffers.is_empty() {
+                                let mut sessions = self.sessions.write().await;
+                                for (sub_id, payload_bytes) in session_buffers {
+                                    sessions.buffer_missed_message(&sub_id, payload_bytes);
+                                }
+                            }
+                        }
+                        QueueType::SingleConsumer => {
+                            for payload in payloads {
+                                match router.publish_work_queue_with_options(
+                                    &queue,
+                                    Bytes::from(payload),
+                                    deliver_at_ms,
+                                    None,
+                                    None,
+                                    now_ms,
+                                ) {
+                                    Ok(_) => published_count += 1,
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        QueueType::MultiConsumer => {
+                            let byte_payloads = payloads.into_iter().map(Bytes::from).collect();
+                            if let Ok(offsets) = router.publish_stream_batch(&queue, byte_payloads)
+                            {
+                                published_count = offsets.len() as u32;
+                            }
+                        }
+                    }
+                    MeshResponse::BatchPublished {
+                        count: published_count,
                     }
                 } else {
                     MeshResponse::Error(format!("Queue not found: {}", queue))
@@ -256,12 +375,13 @@ impl AxonStateMachine {
                 queue,
                 group_id,
                 offset,
+                partition,
             } => {
                 let mut router = self.router.write().await;
                 if let Some(axon_engine::QueueInstance::MultiConsumer { processor, .. }) =
                     router.get_queue_mut(&queue)
                 {
-                    processor.commit_offset(&group_id, offset);
+                    let _ = processor.commit_partition_offset(partition, &group_id, offset);
                 }
                 MeshResponse::Ok
             }
@@ -338,6 +458,7 @@ impl AxonStateMachine {
                 max_bytes,
                 overflow_policy,
                 dlq,
+                partitions,
             } => {
                 let q_type = match queue_type.to_lowercase().as_str() {
                     "pubsub" => QueueType::PubSub,
@@ -357,6 +478,9 @@ impl AxonStateMachine {
                 config.max_bytes = max_bytes;
                 if let Some(dlq_name) = dlq {
                     config = config.with_dlq(dlq_name);
+                }
+                if let Some(p) = partitions {
+                    config = config.with_partitions(p);
                 }
 
                 let mut router = self.router.write().await;
@@ -404,6 +528,26 @@ impl AxonStateMachine {
                 qm.set_tenant_quotas(&tenant_id, quotas);
                 MeshResponse::Ok
             }
+
+            MeshCommand::ReplayDlq {
+                dlq_name,
+                target_queue,
+                limit,
+            } => {
+                let mut router = self.router.write().await;
+                match router.replay_dlq(&dlq_name, &target_queue, limit) {
+                    Ok(count) => MeshResponse::Replayed { count },
+                    Err(e) => MeshResponse::Error(e.to_string()),
+                }
+            }
+
+            MeshCommand::PurgeQueue { queue_name } => {
+                let mut router = self.router.write().await;
+                match router.purge_queue(&queue_name) {
+                    Ok(count) => MeshResponse::Purged { count },
+                    Err(e) => MeshResponse::Error(e.to_string()),
+                }
+            }
         }
     }
 }
@@ -431,12 +575,11 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
         I::IntoIter: Send,
     {
         let mut responses = Vec::new();
+        let mut latest_log_id = None;
+
         for entry in entries {
             let log_id = *entry.get_log_id();
-            {
-                let mut last = self.last_applied_log.write().await;
-                *last = Some(log_id);
-            }
+            latest_log_id = Some(log_id);
 
             match entry.payload {
                 EntryPayload::Blank => {
@@ -453,15 +596,45 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
                 }
             }
         }
+
+        if let Some(log_id) = latest_log_id {
+            *self.last_applied_log.write().await = Some(log_id);
+        }
+
         Ok(responses)
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         let last_applied_log = *self.last_applied_log.read().await;
         let last_membership = self.last_membership.read().await.clone();
-        // Snapshots encode basic state placeholder
+
+        let router_snap = self.router.read().await.export_snapshot();
+        let sessions_snap = self.sessions.read().await.export_snapshot();
+        let acls_snap = self.acls.read().await.export_snapshot();
+        let quotas_snap = self.quotas.read().await.export_snapshot();
+
+        let full_snapshot = AxonFullSnapshot {
+            version: 1,
+            router: router_snap,
+            sessions: sessions_snap,
+            acls: acls_snap,
+            quotas: quotas_snap,
+        };
+
+        let envelope = SnapshotEnvelope {
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            created_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            snapshot: full_snapshot,
+        };
+
+        let data = serde_json::to_vec(&envelope).unwrap_or_default();
+
         AxonSnapshotBuilder {
-            data: b"axon-snapshot-v1".to_vec(),
+            data,
             last_applied_log,
             last_membership,
         }
@@ -476,8 +649,34 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMeta<u64, openraft::BasicNode>,
-        _snapshot: Box<Cursor<Vec<u8>>>,
+        snapshot: Box<Cursor<Vec<u8>>>,
     ) -> Result<(), StorageError<u64>> {
+        let snap_bytes = snapshot.into_inner();
+        if !snap_bytes.is_empty() {
+            let full_snapshot_opt =
+                if let Ok(envelope) = serde_json::from_slice::<SnapshotEnvelope>(&snap_bytes) {
+                    Some(envelope.snapshot)
+                } else {
+                    serde_json::from_slice::<AxonFullSnapshot>(&snap_bytes).ok()
+                };
+
+            if let Some(full_snapshot) = full_snapshot_opt {
+                self.router
+                    .write()
+                    .await
+                    .import_snapshot(full_snapshot.router);
+                self.sessions
+                    .write()
+                    .await
+                    .import_snapshot(full_snapshot.sessions);
+                self.acls.write().await.import_snapshot(full_snapshot.acls);
+                self.quotas
+                    .write()
+                    .await
+                    .import_snapshot(full_snapshot.quotas);
+            }
+        }
+
         let mut last_applied = self.last_applied_log.write().await;
         *last_applied = meta.last_log_id;
         let mut last_membership = self.last_membership.write().await;

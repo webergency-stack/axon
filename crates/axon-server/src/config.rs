@@ -22,12 +22,31 @@ fn default_data_dir() -> String {
     "./data".to_string()
 }
 
+pub const DEFAULT_CLUSTER_SHARDS: usize = 360;
+
+fn default_cluster_shards() -> usize {
+    DEFAULT_CLUSTER_SHARDS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterConfig {
     pub secret: String,
     #[serde(default)]
     pub peers: Vec<PeerConfig>,
     pub listen_addr: String,
+    #[serde(default = "default_cluster_shards")]
+    pub shards: usize,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            secret: String::new(),
+            peers: Vec::new(),
+            listen_addr: String::new(),
+            shards: DEFAULT_CLUSTER_SHARDS,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

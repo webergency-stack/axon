@@ -5,6 +5,10 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use axon_server::AxonServer;
 use axon_server::config::ServerConfig;
 
+#[cfg(all(not(target_env = "msvc"), feature = "jemalloc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::registry()

@@ -72,7 +72,9 @@ impl Decoder for AxonFrameCodec {
         }
 
         let version = src[2];
-        if version != PROTOCOL_VERSION {
+        if version < crate::opcodes::MIN_PROTOCOL_VERSION
+            || version > crate::opcodes::MAX_PROTOCOL_VERSION
+        {
             return Err(AxonCodecError::UnsupportedVersion(version));
         }
 

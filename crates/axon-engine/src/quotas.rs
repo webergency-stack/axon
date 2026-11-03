@@ -228,4 +228,30 @@ impl QuotaManager {
         }
         Ok(())
     }
+
+    pub fn export_snapshot(&self) -> QuotaSnapshot {
+        QuotaSnapshot {
+            quotas: self
+                .quotas
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            storage_usage: self
+                .storage_usage
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect(),
+        }
+    }
+
+    pub fn import_snapshot(&mut self, snap: QuotaSnapshot) {
+        self.quotas = snap.quotas.into_iter().collect();
+        self.storage_usage = snap.storage_usage.into_iter().collect();
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct QuotaSnapshot {
+    pub quotas: Vec<(String, TenantQuotas)>,
+    pub storage_usage: Vec<(String, usize)>,
 }

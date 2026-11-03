@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use thiserror::Error;
 
@@ -14,14 +15,14 @@ pub enum SessionError {
     EpochFenced { expected: u64, received: u64 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionState {
     Connected,
     DisconnectedInGrace,
     Terminated,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub session_id: String,
     pub resume_token_hash: [u8; 16],
@@ -187,6 +188,24 @@ impl SessionRegistry {
     pub fn get_session(&self, session_id: &str) -> Option<&Session> {
         self.sessions.get(session_id)
     }
+
+    pub fn export_snapshot(&self) -> SessionRegistrySnapshot {
+        SessionRegistrySnapshot {
+            sessions: self.sessions.values().cloned().collect(),
+        }
+    }
+
+    pub fn import_snapshot(&mut self, snap: SessionRegistrySnapshot) {
+        self.sessions.clear();
+        for session in snap.sessions {
+            self.sessions.insert(session.session_id.clone(), session);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRegistrySnapshot {
+    pub sessions: Vec<Session>,
 }
 
 fn hash_token(token: &str) -> [u8; 16] {

@@ -14,6 +14,20 @@ pub enum MeshCommand {
         #[serde(default)]
         priority: Option<u8>,
         #[serde(default)]
+        partition: Option<usize>,
+        #[serde(default)]
+        repeat_every_ms: Option<u64>,
+        #[serde(default)]
+        now_ms: u64,
+    },
+    PublishBatch {
+        queue: String,
+        topic: String,
+        payloads: Vec<Vec<u8>>,
+        retain: bool,
+        #[serde(default)]
+        deliver_at_ms: Option<u64>,
+        #[serde(default)]
         now_ms: u64,
     },
     Subscribe {
@@ -58,6 +72,8 @@ pub enum MeshCommand {
         queue: String,
         group_id: String,
         offset: u64,
+        #[serde(default)]
+        partition: usize,
     },
     RegisterSession {
         session_id: String,
@@ -88,6 +104,8 @@ pub enum MeshCommand {
         max_bytes: usize,
         overflow_policy: String,
         dlq: Option<String>,
+        #[serde(default)]
+        partitions: Option<usize>,
     },
     DeleteQueue {
         name: String,
@@ -109,6 +127,14 @@ pub enum MeshCommand {
         tenant_id: String,
         quotas: axon_engine::quotas::TenantQuotas,
     },
+    ReplayDlq {
+        dlq_name: String,
+        target_queue: String,
+        limit: usize,
+    },
+    PurgeQueue {
+        queue_name: String,
+    },
 }
 
 fn default_all_tenants() -> String {
@@ -122,6 +148,11 @@ pub enum MeshResponse {
         offset: u64,
         #[serde(default)]
         deduplicated: bool,
+        #[serde(default)]
+        partition: usize,
+    },
+    BatchPublished {
+        count: u32,
     },
     LeaseAcquired {
         message_id: u64,
@@ -129,6 +160,12 @@ pub enum MeshResponse {
         attempts: u32,
         #[serde(default)]
         priority: u8,
+    },
+    Replayed {
+        count: usize,
+    },
+    Purged {
+        count: usize,
     },
     NoLeaseAvailable,
     SessionRegistered {

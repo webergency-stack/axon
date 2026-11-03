@@ -1,7 +1,8 @@
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OverflowPolicy {
     RejectPublish,
     DropOldest,
@@ -68,55 +69,52 @@ impl TopicNode {
             && self.plus_child.is_none()
     }
 
-    fn match_topic(&self, segments: &[&str], matched: &mut HashSet<String>) {
+    fn match_topic<'a>(
+        &self,
+        mut segments: std::str::Split<'a, char>,
+        matched: &mut HashSet<String>,
+    ) {
         // Multi-level wildcard '#' matches current level and any sub-levels
         for sub in &self.hash_subscribers {
             matched.insert(sub.clone());
         }
 
-        if segments.is_empty() {
+        let Some(first) = segments.next() else {
             for sub in &self.subscribers {
                 matched.insert(sub.clone());
             }
             return;
-        }
-
-        let first = segments[0];
-        let rest = &segments[1..];
+        };
 
         // Exact match child
         if let Some(child) = self.children.get(first) {
-            child.match_topic(rest, matched);
+            child.match_topic(segments.clone(), matched);
         }
 
         // Single-level wildcard '+' child
         if let Some(child) = self.plus_child.as_ref() {
-            child.match_topic(rest, matched);
+            child.match_topic(segments, matched);
         }
     }
 }
 
 pub fn matches_topic(pattern: &str, topic: &str) -> bool {
-    let pattern_segments: Vec<&str> = pattern.split('/').collect();
-    let topic_segments: Vec<&str> = topic.split('/').collect();
-
-    fn check(p: &[&str], t: &[&str]) -> bool {
-        if p.is_empty() {
-            return t.is_empty();
-        }
-        if p[0] == "#" {
-            return true;
-        }
-        if t.is_empty() {
-            return false;
-        }
-        if p[0] == "+" || p[0] == t[0] {
-            return check(&p[1..], &t[1..]);
-        }
-        false
+    if pattern == "#" || pattern == topic {
+        return true;
     }
 
-    check(&pattern_segments, &topic_segments)
+    let mut p_iter = pattern.split('/');
+    let mut t_iter = topic.split('/');
+
+    loop {
+        match (p_iter.next(), t_iter.next()) {
+            (None, None) => return true,
+            (Some("#"), _) => return true,
+            (Some("+"), Some(_)) => continue,
+            (Some(p), Some(t)) if p == t => continue,
+            _ => return false,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -154,18 +152,25 @@ impl PubSubProcessor {
             if payload.is_empty() {
                 self.retained_messages.remove(topic);
             } else {
-                self.retained_messages
-                    .insert(topic.to_string(), payload.clone());
+                self.retained_messages.insert(topic.to_string(), payload);
             }
         }
 
-        let segments: Vec<&str> = topic.split('/').collect();
         let mut matched_subscribers = HashSet::new();
-        self.root.match_topic(&segments, &mut matched_subscribers);
+        self.root
+            .match_topic(topic.split('/'), &mut matched_subscribers);
         matched_subscribers
     }
 
     pub fn get_retained(&self, topic: &str) -> Option<Bytes> {
         self.retained_messages.get(topic).cloned()
+    }
+
+    pub fn export_retained(&self) -> HashMap<String, Bytes> {
+        self.retained_messages.clone()
+    }
+
+    pub fn import_retained(&mut self, retained: HashMap<String, Bytes>) {
+        self.retained_messages = retained;
     }
 }

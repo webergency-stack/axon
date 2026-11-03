@@ -115,10 +115,7 @@ where
 
     async fn truncate(&mut self, log_id: LogId<C::NodeId>) -> Result<(), StorageError<C::NodeId>> {
         let mut log = self.log.write().await;
-        let keys_to_remove: Vec<u64> = log.range(log_id.index..).map(|(&k, _)| k).collect();
-        for k in keys_to_remove {
-            log.remove(&k);
-        }
+        let _ = log.split_off(&log_id.index);
         Ok(())
     }
 
@@ -127,10 +124,7 @@ where
         *last_purged = Some(log_id.clone());
 
         let mut log = self.log.write().await;
-        let keys_to_remove: Vec<u64> = log.range(..=log_id.index).map(|(&k, _)| k).collect();
-        for k in keys_to_remove {
-            log.remove(&k);
-        }
+        *log = log.split_off(&(log_id.index + 1));
         Ok(())
     }
 

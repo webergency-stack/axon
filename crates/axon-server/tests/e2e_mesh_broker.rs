@@ -45,6 +45,7 @@ async fn create_test_server_with_tls(
             secret: "test-cluster-secret-32-bytes-long".into(),
             peers: peer_configs,
             listen_addr: format!("127.0.0.1:920{}", node_id),
+            shards: 360,
         },
         connectors: ConnectorsConfig {
             high_throughput: Some(HighThroughputConfig {
@@ -446,6 +447,7 @@ async fn test_ae3_single_consumer_lease_expiry_and_dead_letter_transition() {
         overflow_policy: "reject-publish".into(),
         dlq: Some("jobs.billing.dlq".into()),
         storage_tier: Some("memory".into()),
+        partitions: None,
     };
     let resp = send_admin(&mut admin_client, 10, create_req).await.unwrap();
     assert_eq!(resp["status"], "ok");
@@ -1212,6 +1214,7 @@ async fn create_multitenant_test_server(node_id: u64, hub: MeshNetworkHub) -> Ax
             secret: "test-cluster-secret-32-bytes-long".into(),
             peers: vec![],
             listen_addr: format!("127.0.0.1:930{}", node_id),
+            shards: 360,
         },
         connectors: ConnectorsConfig {
             high_throughput: Some(HighThroughputConfig {
@@ -1575,6 +1578,7 @@ async fn test_ae10_http_health_and_prometheus_metrics() {
             secret: "test-cluster-secret-32-bytes-long".into(),
             peers: vec![],
             listen_addr: "127.0.0.1:93060".into(),
+            shards: 360,
         },
         connectors: ConnectorsConfig {
             high_throughput: None,
@@ -1646,6 +1650,344 @@ async fn test_ae10_http_health_and_prometheus_metrics() {
     // 5. GET /invalid -> 404
     let res_404 = send_http_get(http_addr, "/nonexistent").await;
     assert!(res_404.starts_with("HTTP/1.1 404 Not Found"));
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_ae11_protocol_handshake_and_node_drain_for_rolling_updates() {
+    use axon_protocol::{HandshakeRequest, HandshakeResponse, capabilities};
+    use axon_server::config::{HighThroughputConfig, HttpMetricsConfig};
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let hub = MeshNetworkHub::new();
+    let config = ServerConfig {
+        node_id: 70,
+        data_dir: "./target/test-data/node-70".into(),
+        cluster: ClusterConfig {
+            secret: "test-cluster-secret-32-bytes-long".into(),
+            peers: vec![],
+            listen_addr: "127.0.0.1:93070".into(),
+            shards: 360,
+        },
+        connectors: ConnectorsConfig {
+            high_throughput: Some(HighThroughputConfig {
+                enabled: true,
+                listen_addr: "127.0.0.1:0".into(),
+                max_frame_size: 1048576,
+                batch_enabled: true,
+                pipelining_enabled: true,
+                auth_timeout_ms: 5000,
+                tls: None,
+            }),
+            low_bandwidth: None,
+            websocket: None,
+            http: Some(HttpMetricsConfig {
+                enabled: true,
+                listen_addr: "127.0.0.1:0".into(),
+            }),
+            tls: None,
+        },
+        tenants: vec![],
+        auth: AuthConfig {
+            providers: vec![AuthProviderConfig {
+                provider_type: "api_token".into(),
+                tokens: Some(vec![TokenEntryConfig::new(
+                    "admin-token-secret",
+                    "admin",
+                    "admin-operator",
+                )]),
+                algorithm: None,
+                secret: None,
+                issuer: None,
+            }],
+        },
+        acls: vec![AclConfig::new(
+            "admin",
+            vec!["admin".into(), "publish".into(), "consume".into()],
+            "*",
+        )],
+        queues: vec![],
+    };
+
+    let server = AxonServer::start(config, Some(hub)).await.unwrap();
+    let ht_addr = server.ht_addr().unwrap();
+    let http_addr = server.http_addr().unwrap();
+
+    // 1. Connect TCP client and perform Protocol Handshake
+    let s = TcpStream::connect(ht_addr).await.unwrap();
+    let mut framed = Framed::new(s, AxonFrameCodec::new(1048576));
+
+    let handshake_req = HandshakeRequest {
+        client_name: "@webergency/axon-client".to_string(),
+        client_version: "0.2.0".to_string(),
+        min_protocol_version: 1,
+        max_protocol_version: 1,
+        capabilities: capabilities::CAP_MICRO_BATCH | capabilities::CAP_BINARY_STREAM,
+    };
+    let req_payload = serde_json::to_vec(&handshake_req).unwrap();
+    let req_frame = StandardFrame::new(StandardOpcode::Handshake, 1, Bytes::from(req_payload));
+    framed.send(AxonFrame::Standard(req_frame)).await.unwrap();
+
+    let resp = framed.next().await.unwrap().unwrap();
+    match resp {
+        AxonFrame::Standard(f) => {
+            assert_eq!(f.opcode, StandardOpcode::HandshakeOk);
+            assert_eq!(f.correlation_id, 1);
+            let hs_resp: HandshakeResponse = serde_json::from_slice(&f.payload).unwrap();
+            assert_eq!(hs_resp.selected_version, 1);
+            assert_eq!(
+                hs_resp.capabilities & capabilities::CAP_MICRO_BATCH,
+                capabilities::CAP_MICRO_BATCH
+            );
+        }
+        _ => panic!("Expected standard HandshakeOk frame"),
+    }
+
+    // 2. Verify server starts ready
+    sleep(Duration::from_millis(100)).await;
+    async fn send_http(addr: SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    let ready_res = send_http(http_addr, "GET /readyz HTTP/1.1\r\n\r\n").await;
+    assert!(ready_res.starts_with("HTTP/1.1 200 OK"));
+
+    // 3. Trigger /admin/drain for rolling zero-downtime update
+    let drain_res = send_http(http_addr, "POST /admin/drain HTTP/1.1\r\n\r\n").await;
+    assert!(drain_res.starts_with("HTTP/1.1 200 OK"));
+    assert!(drain_res.contains("DRAINING_STARTED"));
+
+    // 4. Verify /readyz immediately signals 503 DRAINING so load balancers divert traffic
+    let draining_ready = send_http(http_addr, "GET /readyz HTTP/1.1\r\n\r\n").await;
+    assert!(draining_ready.starts_with("HTTP/1.1 503 Service Unavailable"));
+    assert!(draining_ready.contains("DRAINING"));
+
+    // 5. Verify new Auth attempts on draining node are rejected with drain notice
+    let s2 = TcpStream::connect(ht_addr).await.unwrap();
+    let mut framed2 = Framed::new(s2, AxonFrameCodec::new(1048576));
+    framed2
+        .send(AxonFrame::Standard(StandardFrame::new(
+            StandardOpcode::Auth,
+            2,
+            Bytes::from(serde_json::to_vec(&serde_json::json!({ "token": "test" })).unwrap()),
+        )))
+        .await
+        .unwrap();
+
+    let auth_resp = framed2.next().await.unwrap().unwrap();
+    match auth_resp {
+        AxonFrame::Standard(f) => {
+            assert_eq!(f.opcode, StandardOpcode::Error);
+            let msg = String::from_utf8_lossy(&f.payload);
+            assert!(
+                msg.contains("draining for update"),
+                "Expected drain error message, got: {}",
+                msg
+            );
+        }
+        _ => panic!("Expected error frame on draining node"),
+    }
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_ae12_dashboard_heatmap_dlq_replay_purge_and_cron() {
+    use axon_server::config::{HighThroughputConfig, HttpMetricsConfig};
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let hub = MeshNetworkHub::new();
+    let config = ServerConfig {
+        node_id: 80,
+        data_dir: "./target/test-data/node-80".into(),
+        cluster: ClusterConfig {
+            secret: "test-cluster-secret-32-bytes-long".into(),
+            peers: vec![],
+            listen_addr: "127.0.0.1:93080".into(),
+            shards: 360,
+        },
+        connectors: ConnectorsConfig {
+            high_throughput: Some(HighThroughputConfig {
+                enabled: true,
+                listen_addr: "127.0.0.1:0".into(),
+                max_frame_size: 1048576,
+                batch_enabled: true,
+                pipelining_enabled: true,
+                auth_timeout_ms: 5000,
+                tls: None,
+            }),
+            low_bandwidth: None,
+            websocket: None,
+            http: Some(HttpMetricsConfig {
+                enabled: true,
+                listen_addr: "127.0.0.1:0".into(),
+            }),
+            tls: None,
+        },
+        tenants: vec![],
+        auth: AuthConfig {
+            providers: vec![AuthProviderConfig {
+                provider_type: "api_token".into(),
+                tokens: Some(vec![TokenEntryConfig::new(
+                    "admin-token-secret",
+                    "admin",
+                    "admin-operator",
+                )]),
+                algorithm: None,
+                secret: None,
+                issuer: None,
+            }],
+        },
+        acls: vec![AclConfig::new(
+            "admin",
+            vec!["admin".into(), "publish".into(), "consume".into()],
+            "*",
+        )],
+        queues: vec![],
+    };
+
+    let server = AxonServer::start(config, Some(hub)).await.unwrap();
+    let ht_addr = server.ht_addr().unwrap();
+    let http_addr = server.http_addr().unwrap();
+
+    async fn http_req(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let req = match body {
+            Some(b) => format!(
+                "{} {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                method,
+                path,
+                b.len(),
+                b
+            ),
+            None => format!(
+                "{} {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                method, path
+            ),
+        };
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    // 1. Verify Embedded Dashboard HTML served at GET /dashboard
+    let dash_res = http_req(http_addr, "GET", "/dashboard", None).await;
+    assert!(dash_res.starts_with("HTTP/1.1 200 OK"));
+    assert!(dash_res.contains("360-Shard Multi-Raft Cluster Heatmap"));
+    assert!(dash_res.contains("12 Partitions"));
+    assert!(dash_res.contains("⚡ AXON"));
+
+    // 2. Verify REST API /api/cluster returns 360 shards and topology
+    let cluster_json_res = http_req(http_addr, "GET", "/api/cluster", None).await;
+    assert!(cluster_json_res.starts_with("HTTP/1.1 200 OK"));
+    assert!(cluster_json_res.contains("\"total_shards\":360"));
+    assert!(cluster_json_res.contains("\"node_id\":80"));
+
+    // 3. Connect client and create Stream and WorkQueue with DLQ
+    let mut framed = connect_client(ht_addr).await;
+    let _ = send_auth(&mut framed, "admin-token-secret", 0, None, None).await;
+
+    let create_stream = serde_json::to_vec(&serde_json::json!({
+        "action": "create_queue",
+        "name": "telemetry.stream",
+        "queue_type": "multi_consumer",
+        "partitions": 12,
+    }))
+    .unwrap();
+    framed
+        .send(AxonFrame::Standard(StandardFrame::new(
+            StandardOpcode::Admin,
+            1,
+            Bytes::from(create_stream),
+        )))
+        .await
+        .unwrap();
+    let _ = framed.next().await.unwrap().unwrap();
+
+    let create_wq = serde_json::to_vec(&serde_json::json!({
+        "action": "create_queue",
+        "name": "jobs.work",
+        "queue_type": "single_consumer",
+        "dlq": "jobs.dlq",
+    }))
+    .unwrap();
+    framed
+        .send(AxonFrame::Standard(StandardFrame::new(
+            StandardOpcode::Admin,
+            2,
+            Bytes::from(create_wq),
+        )))
+        .await
+        .unwrap();
+    let _ = framed.next().await.unwrap().unwrap();
+
+    // Verify /api/queues lists both queues
+    let queues_json = http_req(http_addr, "GET", "/api/queues", None).await;
+    assert!(queues_json.contains("telemetry.stream"));
+    assert!(queues_json.contains("jobs.work"));
+
+    // 4. Publish recurring BullMQ job with cron="@every 5s"
+    let recurring_pub = serde_json::to_vec(&serde_json::json!({
+        "queue": "jobs.work",
+        "payload": { "job": "nightly-cleanup" },
+        "job_id": "cron-job-101",
+        "cron": "@every 5s",
+    }))
+    .unwrap();
+    framed
+        .send(AxonFrame::Standard(StandardFrame::new(
+            StandardOpcode::Publish,
+            3,
+            Bytes::from(recurring_pub),
+        )))
+        .await
+        .unwrap();
+    let pub_ack = framed.next().await.unwrap().unwrap();
+    assert!(matches!(pub_ack, AxonFrame::Standard(f) if f.opcode == StandardOpcode::PubAck));
+
+    // 5. Test DLQ Replay and Purge via HTTP Admin Endpoints
+    let dlq_pub = serde_json::to_vec(&serde_json::json!({
+        "queue": "jobs.dlq",
+        "payload": { "error": "dead-message-001" },
+    }))
+    .unwrap();
+    framed
+        .send(AxonFrame::Standard(StandardFrame::new(
+            StandardOpcode::Publish,
+            4,
+            Bytes::from(dlq_pub),
+        )))
+        .await
+        .unwrap();
+    let _ = framed.next().await.unwrap().unwrap();
+
+    // Replay DLQ from jobs.dlq into jobs.work
+    let replay_body = serde_json::json!({
+        "dlq_name": "jobs.dlq",
+        "target_queue": "jobs.work",
+        "limit": 10,
+    })
+    .to_string();
+    let replay_res = http_req(http_addr, "POST", "/admin/dlq/replay", Some(&replay_body)).await;
+    assert!(replay_res.starts_with("HTTP/1.1 200 OK"));
+    assert!(replay_res.contains("Replayed 1 messages"));
+
+    // Purge queue jobs.work
+    let purge_body = serde_json::json!({
+        "name": "jobs.work"
+    })
+    .to_string();
+    let purge_res = http_req(http_addr, "POST", "/admin/dlq/purge", Some(&purge_body)).await;
+    assert!(purge_res.starts_with("HTTP/1.1 200 OK"));
+    assert!(purge_res.contains("Purged"));
 
     server.shutdown().await;
 }

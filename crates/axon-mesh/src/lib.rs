@@ -1,11 +1,18 @@
 pub mod leader_timers;
 pub mod network;
+pub mod sharding;
 pub mod state_machine;
 pub mod types;
 
 pub use leader_timers::LeaderTimerLoop;
 pub use network::{MeshNetwork, MeshNetworkFactory, MeshNetworkHub};
-pub use state_machine::AxonStateMachine;
+pub use sharding::{
+    DEFAULT_CLUSTER_SHARDS, DEFAULT_STREAM_PARTITIONS, ShardPlacement, ShardTopology,
+    shard_id_for_key, shard_id_for_partition,
+};
+pub use state_machine::{
+    AxonFullSnapshot, AxonStateMachine, SNAPSHOT_SCHEMA_VERSION, SnapshotEnvelope,
+};
 pub use types::{MeshCommand, MeshResponse, MeshTypeConfig};
 
 pub async fn write_or_forward(
@@ -18,14 +25,17 @@ pub async fn write_or_forward(
         Err(openraft::error::RaftError::APIError(
             openraft::error::ClientWriteError::ForwardToLeader(f),
         )) => {
-            if let Some(leader_id) = f.leader_id
-                && let Some(leader_raft) = hub.get(leader_id).await
-            {
-                let res = leader_raft
-                    .client_write(cmd)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                return Ok(res.response().clone());
+            if let Some(leader_id) = f.leader_id {
+                if let Some(leader_raft) = hub.get(leader_id).await {
+                    let res = leader_raft
+                        .client_write(cmd)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    return Ok(res.response().clone());
+                } else if let Some(ref leader_node) = f.leader_node {
+                    return network::forward_raft_client_write_tcp(&leader_node.addr, "", cmd)
+                        .await;
+                }
             }
             Err("Leader unavailable for write forwarding".to_string())
         }

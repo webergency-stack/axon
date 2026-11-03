@@ -1,10 +1,13 @@
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 use crate::processor::pubsub::{OverflowPolicy, PubSubProcessor};
-use crate::processor::stream::{MultiConsumerProcessor, StreamRecord};
-use crate::processor::work_queue::{NackOutcome, SingleConsumerProcessor, WorkItem};
+use crate::processor::stream::{MultiConsumerProcessor, StreamRecord, StreamSnapshot};
+use crate::processor::work_queue::{
+    NackOutcome, SingleConsumerProcessor, SingleConsumerSnapshot, WorkItem,
+};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum QueueRouterError {
@@ -23,14 +26,20 @@ pub enum QueueRouterError {
     Unauthorized(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueueType {
     PubSub,
     SingleConsumer,
     MultiConsumer,
 }
 
-#[derive(Debug, Clone)]
+pub const DEFAULT_STREAM_PARTITIONS: usize = crate::processor::stream::DEFAULT_STREAM_PARTITIONS;
+
+fn default_stream_partitions() -> usize {
+    DEFAULT_STREAM_PARTITIONS
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueConfig {
     pub name: String,
     pub queue_type: QueueType,
@@ -38,6 +47,8 @@ pub struct QueueConfig {
     pub max_bytes: usize,
     pub overflow_policy: OverflowPolicy,
     pub dlq: Option<String>,
+    #[serde(default = "default_stream_partitions")]
+    pub partitions: usize,
 }
 
 impl QueueConfig {
@@ -49,6 +60,11 @@ impl QueueConfig {
             max_bytes: 64 * 1024 * 1024,
             overflow_policy: OverflowPolicy::RejectPublish,
             dlq: None,
+            partitions: if queue_type == QueueType::MultiConsumer {
+                DEFAULT_STREAM_PARTITIONS
+            } else {
+                1
+            },
         }
     }
 
@@ -60,6 +76,11 @@ impl QueueConfig {
 
     pub fn with_dlq(mut self, dlq: impl Into<String>) -> Self {
         self.dlq = Some(dlq.into());
+        self
+    }
+
+    pub fn with_partitions(mut self, partitions: usize) -> Self {
+        self.partitions = partitions.max(1);
         self
     }
 }
@@ -79,6 +100,16 @@ pub enum QueueInstance {
         config: QueueConfig,
         processor: MultiConsumerProcessor,
     },
+}
+
+impl QueueInstance {
+    pub fn queue_type(&self) -> QueueType {
+        match self {
+            QueueInstance::PubSub { .. } => QueueType::PubSub,
+            QueueInstance::SingleConsumer { .. } => QueueType::SingleConsumer,
+            QueueInstance::MultiConsumer { .. } => QueueType::MultiConsumer,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -119,8 +150,8 @@ impl QueueRouter {
                 processor: SingleConsumerProcessor::new(),
             },
             QueueType::MultiConsumer => QueueInstance::MultiConsumer {
+                processor: MultiConsumerProcessor::with_partitions(config.partitions),
                 config,
-                processor: MultiConsumerProcessor::new(),
             },
         };
 
@@ -270,6 +301,61 @@ impl QueueRouter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_work_queue_advanced(
+        &mut self,
+        queue_name: &str,
+        payload: Bytes,
+        deliver_at_ms: Option<u64>,
+        job_id: Option<String>,
+        priority: Option<u8>,
+        repeat_every_ms: Option<u64>,
+        depends_on: Vec<String>,
+        now_ms: u64,
+    ) -> Result<(u64, bool), QueueRouterError> {
+        let queue = self
+            .queues
+            .get_mut(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::SingleConsumer { config, processor } => {
+                if processor.total_messages() >= config.max_messages {
+                    match config.overflow_policy {
+                        OverflowPolicy::RejectPublish => {
+                            return Err(QueueRouterError::CapacityReached {
+                                max: config.max_messages,
+                            });
+                        }
+                        OverflowPolicy::DropNewest => {
+                            return Ok((u64::MAX, false));
+                        }
+                        OverflowPolicy::DropOldest => {
+                            if processor.evict_oldest_unleased().is_none() {
+                                return Err(QueueRouterError::CapacityReached {
+                                    max: config.max_messages,
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(processor.publish_advanced(
+                    payload,
+                    deliver_at_ms,
+                    job_id,
+                    priority,
+                    repeat_every_ms,
+                    depends_on,
+                    now_ms,
+                ))
+            }
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "SingleConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
     pub fn acquire_lease(
         &mut self,
         queue_name: &str,
@@ -369,6 +455,50 @@ impl QueueRouter {
         Ok(outcome)
     }
 
+    pub fn replay_dlq(
+        &mut self,
+        dlq_name: &str,
+        target_queue: &str,
+        limit: usize,
+    ) -> Result<usize, QueueRouterError> {
+        let items: Vec<Bytes> = {
+            let dlq = self
+                .queues
+                .get_mut(dlq_name)
+                .ok_or_else(|| QueueRouterError::QueueNotFound(dlq_name.to_string()))?;
+            match dlq {
+                QueueInstance::SingleConsumer { processor, .. } => processor
+                    .drain_ready(limit)
+                    .into_iter()
+                    .map(|it| it.payload)
+                    .collect(),
+                _ => {
+                    return Err(QueueRouterError::TypeMismatch {
+                        expected: "SingleConsumer",
+                        found: dlq.type_name(),
+                    });
+                }
+            }
+        };
+
+        let count = items.len();
+        for payload in items {
+            self.publish_work_queue(target_queue, payload)?;
+        }
+        Ok(count)
+    }
+
+    pub fn purge_queue(&mut self, queue_name: &str) -> Result<usize, QueueRouterError> {
+        let queue = self
+            .queues
+            .get_mut(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+        match queue {
+            QueueInstance::SingleConsumer { processor, .. } => Ok(processor.clear()),
+            _ => Ok(0),
+        }
+    }
+
     pub fn update_progress(
         &mut self,
         queue_name: &str,
@@ -405,6 +535,25 @@ impl QueueRouter {
 
         match queue {
             QueueInstance::MultiConsumer { processor, .. } => Ok(processor.publish(payload)),
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "MultiConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn publish_stream_batch(
+        &mut self,
+        queue_name: &str,
+        payloads: Vec<Bytes>,
+    ) -> Result<Vec<u64>, QueueRouterError> {
+        let queue = self
+            .queues
+            .get_mut(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::MultiConsumer { processor, .. } => Ok(processor.publish_batch(payloads)),
             _ => Err(QueueRouterError::TypeMismatch {
                 expected: "MultiConsumer",
                 found: queue.type_name(),
@@ -454,6 +603,237 @@ impl QueueRouter {
             }),
         }
     }
+
+    pub fn publish_stream_keyed(
+        &mut self,
+        queue_name: &str,
+        key: &str,
+        payload: Bytes,
+        timestamp_ms: u64,
+    ) -> Result<(usize, u64), QueueRouterError> {
+        let queue = self
+            .queues
+            .get_mut(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::MultiConsumer { processor, .. } => {
+                Ok(processor.publish_keyed(key, payload, timestamp_ms))
+            }
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "MultiConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn publish_stream_partition(
+        &mut self,
+        queue_name: &str,
+        partition_id: usize,
+        payload: Bytes,
+        key: Option<String>,
+        timestamp_ms: u64,
+    ) -> Result<u64, QueueRouterError> {
+        let queue = self
+            .queues
+            .get_mut(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::MultiConsumer { processor, .. } => processor
+                .publish_to_partition(partition_id, payload, key, timestamp_ms)
+                .map_err(QueueRouterError::Unauthorized),
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "MultiConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn fetch_stream_partition(
+        &mut self,
+        queue_name: &str,
+        partition_id: usize,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<StreamRecord>, QueueRouterError> {
+        let queue = self
+            .queues
+            .get_mut(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::MultiConsumer { processor, .. } => processor
+                .fetch_partition(partition_id, group_id, limit)
+                .map_err(QueueRouterError::Unauthorized),
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "MultiConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn fetch_stream_partition_offset(
+        &self,
+        queue_name: &str,
+        partition_id: usize,
+        group_id: &str,
+        offset: u64,
+        limit: usize,
+    ) -> Result<Vec<StreamRecord>, QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::MultiConsumer { processor, .. } => processor
+                .fetch_partition_offset(partition_id, group_id, offset, limit)
+                .map_err(QueueRouterError::Unauthorized),
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "MultiConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn commit_stream_offset(
+        &mut self,
+        queue_name: &str,
+        group_id: &str,
+        offset: u64,
+    ) -> Result<(), QueueRouterError> {
+        let queue = self
+            .queues
+            .get_mut(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::MultiConsumer { processor, .. } => {
+                processor.commit_offset(group_id, offset);
+                Ok(())
+            }
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "MultiConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn commit_stream_partition_offset(
+        &mut self,
+        queue_name: &str,
+        partition_id: usize,
+        group_id: &str,
+        offset: u64,
+    ) -> Result<(), QueueRouterError> {
+        let queue = self
+            .queues
+            .get_mut(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::MultiConsumer { processor, .. } => processor
+                .commit_partition_offset(partition_id, group_id, offset)
+                .map_err(QueueRouterError::Unauthorized),
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "MultiConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn export_snapshot(&self) -> QueueRouterSnapshot {
+        let mut entries = Vec::new();
+        for instance in self.queues.values() {
+            match instance {
+                QueueInstance::PubSub {
+                    config, processor, ..
+                } => {
+                    entries.push(QueueSnapshotEntry {
+                        config: config.clone(),
+                        data: QueueDataSnapshot::PubSub {
+                            retained: processor.export_retained(),
+                        },
+                    });
+                }
+                QueueInstance::SingleConsumer { config, processor } => {
+                    entries.push(QueueSnapshotEntry {
+                        config: config.clone(),
+                        data: QueueDataSnapshot::SingleConsumer(processor.export_snapshot()),
+                    });
+                }
+                QueueInstance::MultiConsumer { config, processor } => {
+                    entries.push(QueueSnapshotEntry {
+                        config: config.clone(),
+                        data: QueueDataSnapshot::MultiConsumer(processor.export_snapshot()),
+                    });
+                }
+            }
+        }
+        QueueRouterSnapshot { queues: entries }
+    }
+
+    pub fn import_snapshot(&mut self, snap: QueueRouterSnapshot) {
+        self.queues.clear();
+        for entry in snap.queues {
+            match entry.data {
+                QueueDataSnapshot::PubSub { retained } => {
+                    let mut proc = PubSubProcessor::new();
+                    proc.import_retained(retained);
+                    self.queues.insert(
+                        entry.config.name.clone(),
+                        QueueInstance::PubSub {
+                            config: entry.config,
+                            processor: proc,
+                            message_count: 0,
+                        },
+                    );
+                }
+                QueueDataSnapshot::SingleConsumer(sc_snap) => {
+                    let mut proc = SingleConsumerProcessor::new();
+                    proc.import_snapshot(sc_snap);
+                    self.queues.insert(
+                        entry.config.name.clone(),
+                        QueueInstance::SingleConsumer {
+                            config: entry.config,
+                            processor: proc,
+                        },
+                    );
+                }
+                QueueDataSnapshot::MultiConsumer(mc_snap) => {
+                    let mut proc = MultiConsumerProcessor::new();
+                    proc.import_snapshot(mc_snap);
+                    self.queues.insert(
+                        entry.config.name.clone(),
+                        QueueInstance::MultiConsumer {
+                            config: entry.config,
+                            processor: proc,
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum QueueDataSnapshot {
+    PubSub { retained: HashMap<String, Bytes> },
+    SingleConsumer(SingleConsumerSnapshot),
+    MultiConsumer(StreamSnapshot),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueSnapshotEntry {
+    pub config: QueueConfig,
+    pub data: QueueDataSnapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueRouterSnapshot {
+    pub queues: Vec<QueueSnapshotEntry>,
 }
 
 impl QueueInstance {

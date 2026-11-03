@@ -38,10 +38,12 @@ pub struct AxonServer {
     pub lb_addr: Option<SocketAddr>,
     pub ws_addr: Option<SocketAddr>,
     pub http_addr: Option<SocketAddr>,
+    pub cluster_addr: Option<SocketAddr>,
     ht_handle: Option<tokio::task::JoinHandle<()>>,
     lb_handle: Option<tokio::task::JoinHandle<()>>,
     ws_handle: Option<tokio::task::JoinHandle<()>>,
     http_handle: Option<tokio::task::JoinHandle<()>>,
+    cluster_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl AxonServer {
@@ -182,6 +184,7 @@ impl AxonServer {
 
         // 8. Event Broadcast Channel
         let (event_tx, _) = broadcast::channel::<BrokerEvent>(4096);
+        let is_draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let context = ConnectionContext {
             raft: raft.clone(),
@@ -198,6 +201,7 @@ impl AxonServer {
             max_grace_period_ms: 300_000,
             default_lease_timeout_ms: 10_000,
             default_max_retries: 3,
+            is_draining: is_draining.clone(),
         };
 
         let cancel_token = CancellationToken::new();
@@ -369,10 +373,58 @@ impl AxonServer {
                 http_cfg.listen_addr.clone(),
                 raft.clone(),
                 state_machine.clone(),
+                is_draining.clone(),
             );
             let (addr, handle) = server.run().await?;
             http_addr = Some(addr);
             http_handle = Some(handle);
+        }
+
+        // 13. Start Cluster Raft Inter-Node TCP Listener (if cluster.listen_addr is set)
+        let mut cluster_addr = None;
+        let mut cluster_handle = None;
+        if !config.cluster.listen_addr.is_empty() {
+            match TcpListener::bind(&config.cluster.listen_addr).await {
+                Ok(listener) => {
+                    let bound_addr = listener.local_addr().ok();
+                    cluster_addr = bound_addr;
+                    let raft_for_listener = raft.clone();
+                    let secret_for_listener = config.cluster.secret.clone();
+                    let token = cancel_token.clone();
+
+                    let handle = tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                _ = token.cancelled() => break,
+                                accept_res = listener.accept() => {
+                                    match accept_res {
+                                        Ok((stream, _)) => {
+                                            let raft_clone = raft_for_listener.clone();
+                                            let secret_clone = secret_for_listener.clone();
+                                            tokio::spawn(async move {
+                                                let _ = axon_mesh::network::handle_raft_tcp_connection(
+                                                    stream,
+                                                    secret_clone,
+                                                    raft_clone,
+                                                ).await;
+                                            });
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    cluster_handle = Some(handle);
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        "Cluster Raft TCP listener not bound on {}: {}",
+                        config.cluster.listen_addr,
+                        e
+                    );
+                }
+            }
         }
 
         Ok(Self {
@@ -388,10 +440,12 @@ impl AxonServer {
             lb_addr,
             ws_addr,
             http_addr,
+            cluster_addr,
             ht_handle,
             lb_handle,
             ws_handle,
             http_handle,
+            cluster_handle,
         })
     }
 
@@ -411,6 +465,10 @@ impl AxonServer {
         self.http_addr
     }
 
+    pub fn cluster_addr(&self) -> Option<SocketAddr> {
+        self.cluster_addr
+    }
+
     pub async fn shutdown(&self) {
         self.cancel_token.cancel();
         self.leader_timers.stop();
@@ -424,6 +482,9 @@ impl AxonServer {
             h.abort();
         }
         if let Some(ref h) = self.http_handle {
+            h.abort();
+        }
+        if let Some(ref h) = self.cluster_handle {
             h.abort();
         }
     }

@@ -46,6 +46,7 @@ pub struct ConnectionContext {
     pub max_grace_period_ms: u64,
     pub default_lease_timeout_ms: u64,
     pub default_max_retries: u32,
+    pub is_draining: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub struct ConnectionHandler {
@@ -344,6 +345,12 @@ impl ConnectionHandler {
         let correlation_id = frame.correlation_id;
 
         match frame.opcode {
+            StandardOpcode::Handshake => {
+                self.handle_handshake(correlation_id, &frame.payload, control_tx)
+                    .await;
+                true
+            }
+
             StandardOpcode::Auth => {
                 self.handle_auth(correlation_id, &frame.payload, control_tx, data_tx)
                     .await
@@ -421,6 +428,74 @@ impl ConnectionHandler {
         }
     }
 
+    async fn handle_handshake(
+        &self,
+        correlation_id: u32,
+        payload: &[u8],
+        control_tx: &mpsc::Sender<AxonFrame>,
+    ) {
+        use axon_protocol::{
+            HandshakeRequest, HandshakeResponse, MAX_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION,
+            capabilities,
+        };
+
+        let is_draining = self
+            .ctx
+            .is_draining
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let req: Result<HandshakeRequest, _> = serde_json::from_slice(payload);
+        let resp = match req {
+            Ok(req) => {
+                if req.max_protocol_version < MIN_PROTOCOL_VERSION
+                    || req.min_protocol_version > MAX_PROTOCOL_VERSION
+                {
+                    let err_frame = StandardFrame::new(
+                        StandardOpcode::Error,
+                        correlation_id,
+                        Bytes::from(format!(
+                            "Incompatible protocol version: supported range is {}-{}",
+                            MIN_PROTOCOL_VERSION, MAX_PROTOCOL_VERSION
+                        )),
+                    );
+                    let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+                    return;
+                }
+
+                let selected_version = req.max_protocol_version.min(MAX_PROTOCOL_VERSION);
+                let negotiated_caps = req.capabilities & capabilities::DEFAULT_SERVER_CAPABILITIES;
+                let mut warnings = Vec::new();
+                if is_draining {
+                    warnings.push("Server is in drain mode for upgrade".to_string());
+                }
+
+                HandshakeResponse {
+                    server_name: "AxonBroker".to_string(),
+                    server_version: env!("CARGO_PKG_VERSION").to_string(),
+                    selected_version,
+                    capabilities: negotiated_caps,
+                    deprecation_warnings: warnings,
+                }
+            }
+            Err(_) => HandshakeResponse {
+                server_name: "AxonBroker".to_string(),
+                server_version: env!("CARGO_PKG_VERSION").to_string(),
+                selected_version: MAX_PROTOCOL_VERSION,
+                capabilities: capabilities::DEFAULT_SERVER_CAPABILITIES,
+                deprecation_warnings: Vec::new(),
+            },
+        };
+
+        if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
+            let resp_frame = StandardFrame {
+                opcode: StandardOpcode::HandshakeOk,
+                flags: FrameFlags::default(),
+                correlation_id,
+                payload: Bytes::from(resp_bytes),
+            };
+            let _ = control_tx.send(AxonFrame::Standard(resp_frame)).await;
+        }
+    }
+
     async fn handle_auth(
         &mut self,
         correlation_id: u32,
@@ -428,6 +503,22 @@ impl ConnectionHandler {
         control_tx: &mpsc::Sender<AxonFrame>,
         data_tx: &mpsc::Sender<AxonFrame>,
     ) -> bool {
+        if self
+            .ctx
+            .is_draining
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let err_frame = StandardFrame::new(
+                StandardOpcode::Error,
+                correlation_id,
+                Bytes::from(
+                    "Node is draining for update; please reconnect to another cluster node",
+                ),
+            );
+            let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+            return false;
+        }
+
         let (token, grace_ms, resume_token, client_subject, client_tenant) =
             parse_auth_payload(payload, self.ctx.default_grace_period_ms);
 
@@ -625,7 +716,146 @@ impl ConnectionHandler {
         }
 
         let now_ms = current_time_ms();
-        let (raw_queue, topic, data, deliver_at_ms, job_id, priority) =
+
+        if flags.batch {
+            let (raw_queue, topic, items) = match parse_publish_batch_payload(payload) {
+                Some(res) => res,
+                None => {
+                    let err = StandardFrame::new(
+                        StandardOpcode::Error,
+                        correlation_id,
+                        Bytes::from("Invalid BATCH PUBLISH payload framing"),
+                    );
+                    let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                    return;
+                }
+            };
+            let queue = self.scoped_queue(&raw_queue);
+            let total_bytes: usize = items.iter().map(|it| it.len()).sum();
+
+            // Quotas
+            {
+                let mut qm = self.ctx.state_machine.quotas().write().await;
+                if let Err(e) = qm.check_publish_rate(&self.authenticated_tenant, total_bytes) {
+                    let err = StandardFrame::new(
+                        StandardOpcode::Error,
+                        correlation_id,
+                        Bytes::from(format!("Quota error: {}", e)),
+                    );
+                    let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                    return;
+                }
+                if let Err(e) = qm.check_storage_quota(&self.authenticated_tenant, total_bytes) {
+                    let err = StandardFrame::new(
+                        StandardOpcode::Error,
+                        correlation_id,
+                        Bytes::from(format!("Quota error: {}", e)),
+                    );
+                    let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                    return;
+                }
+                qm.record_storage_delta(&self.authenticated_tenant, total_bytes as i64);
+            }
+
+            // ACL check
+            if self.authenticated_role.is_some() {
+                let acls = self.ctx.state_machine.acls().read().await;
+                let check_target = if topic.is_empty() {
+                    queue.clone()
+                } else {
+                    format!("{}/{}", queue, topic)
+                };
+                let authorized = acls.is_authorized_tenant(
+                    &self.authenticated_tenant,
+                    &self.authenticated_roles,
+                    Permission::Publish,
+                    &check_target,
+                ) || acls.is_authorized_tenant(
+                    &self.authenticated_tenant,
+                    &self.authenticated_roles,
+                    Permission::Publish,
+                    &queue,
+                ) || (!topic.is_empty()
+                    && acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::Publish,
+                        &topic,
+                    ));
+                if !authorized {
+                    let err = StandardFrame::new(
+                        StandardOpcode::Error,
+                        correlation_id,
+                        Bytes::from("Unauthorized: publish permission denied by ACL"),
+                    );
+                    let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                    return;
+                }
+            }
+
+            let cmd = MeshCommand::PublishBatch {
+                queue: queue.clone(),
+                topic: topic.clone(),
+                payloads: items.clone(),
+                retain: flags.retain,
+                deliver_at_ms: None,
+                now_ms,
+            };
+
+            let write_res = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+
+            match write_res {
+                Ok(MeshResponse::BatchPublished { count }) => {
+                    for it in items {
+                        let _ = self.ctx.event_tx.send(BrokerEvent::PubSubMessage {
+                            queue: queue.clone(),
+                            topic: topic.clone(),
+                            payload: it,
+                            retain: flags.retain,
+                        });
+                    }
+                    let _ = self.ctx.event_tx.send(BrokerEvent::WorkQueueAvailable {
+                        queue: queue.clone(),
+                    });
+
+                    let ack_payload = serde_json::to_vec(&serde_json::json!({
+                        "status": "ok",
+                        "batch": true,
+                        "count": count,
+                    }))
+                    .unwrap_or_default();
+
+                    let resp_flags = FrameFlags {
+                        batch: true,
+                        ..Default::default()
+                    };
+                    let pub_ack = StandardFrame::new(
+                        StandardOpcode::PubAck,
+                        correlation_id,
+                        Bytes::from(ack_payload),
+                    )
+                    .with_flags(resp_flags);
+                    let _ = control_tx.send(AxonFrame::Standard(pub_ack)).await;
+                }
+                Ok(MeshResponse::Error(err)) => {
+                    let err_frame =
+                        StandardFrame::new(StandardOpcode::Error, correlation_id, Bytes::from(err));
+                    let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+                }
+                Err(err) => {
+                    let err_frame = StandardFrame::new(
+                        StandardOpcode::Error,
+                        correlation_id,
+                        Bytes::from(format!("Raft publish error: {}", err)),
+                    );
+                    let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let (raw_queue, topic, data, deliver_at_ms, job_id, priority, partition, repeat_every_ms) =
             match parse_publish_payload(payload, now_ms) {
                 Some(res) => res,
                 None => {
@@ -709,6 +939,8 @@ impl ConnectionHandler {
             deliver_at_ms,
             job_id,
             priority,
+            partition,
+            repeat_every_ms,
             now_ms,
         };
 
@@ -718,6 +950,7 @@ impl ConnectionHandler {
             Ok(MeshResponse::Published {
                 offset,
                 deduplicated,
+                partition,
             }) => {
                 let is_delayed = deliver_at_ms.is_some_and(|t| t > now_ms);
                 if is_delayed {
@@ -744,6 +977,7 @@ impl ConnectionHandler {
                 let ack_payload = serde_json::to_vec(&serde_json::json!({
                     "status": "ok",
                     "offset": offset,
+                    "partition": partition,
                     "deduplicated": deduplicated,
                 }))
                 .unwrap_or_default();
@@ -935,7 +1169,9 @@ impl ConnectionHandler {
         let _ = control_tx.send(AxonFrame::Standard(sub_ack)).await;
 
         // If queue is single consumer work queue, attempt immediate lease
-        self.try_acquire_work_queue_lease(&queue, data_tx).await;
+        if is_work_queue {
+            self.try_acquire_work_queue_lease(&queue, data_tx).await;
+        }
     }
 
     async fn handle_ack(
@@ -1167,18 +1403,19 @@ impl ConnectionHandler {
         control_tx: &mpsc::Sender<AxonFrame>,
         data_tx: &mpsc::Sender<AxonFrame>,
     ) {
-        let (raw_queue, group_id, offset, max_count) = match parse_fetch_offset_payload(payload) {
-            Some(res) => res,
-            None => {
-                let err = StandardFrame::new(
-                    StandardOpcode::Error,
-                    correlation_id,
-                    Bytes::from("Invalid FETCH_OFFSET payload framing"),
-                );
-                let _ = control_tx.send(AxonFrame::Standard(err)).await;
-                return;
-            }
-        };
+        let (raw_queue, group_id, offset, max_count, partition) =
+            match parse_fetch_offset_payload(payload) {
+                Some(res) => res,
+                None => {
+                    let err = StandardFrame::new(
+                        StandardOpcode::Error,
+                        correlation_id,
+                        Bytes::from("Invalid FETCH_OFFSET payload framing"),
+                    );
+                    let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                    return;
+                }
+            };
 
         let queue = self.scoped_queue(&raw_queue);
 
@@ -1209,7 +1446,9 @@ impl ConnectionHandler {
         if let Some(axon_engine::QueueInstance::MultiConsumer { processor, .. }) =
             router.get_queue(&queue)
         {
-            let records = processor.fetch_offset(&group_id, offset, max_count);
+            let records = processor
+                .fetch_partition_offset(partition, &group_id, offset, max_count)
+                .unwrap_or_default();
             let resp_payload = serde_json::to_vec(&records).unwrap_or_default();
             let fetch_resp = StandardFrame::new(
                 StandardOpcode::FetchResp,
@@ -1233,7 +1472,7 @@ impl ConnectionHandler {
         payload: &[u8],
         control_tx: &mpsc::Sender<AxonFrame>,
     ) {
-        let (raw_queue, group_id, offset) = match parse_commit_offset_payload(payload) {
+        let (raw_queue, group_id, offset, partition) = match parse_commit_offset_payload(payload) {
             Some(res) => res,
             None => {
                 let err = StandardFrame::new(
@@ -1275,6 +1514,7 @@ impl ConnectionHandler {
             queue,
             group_id,
             offset,
+            partition,
         };
         let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
 
@@ -1340,6 +1580,7 @@ impl ConnectionHandler {
                 overflow_policy,
                 dlq,
                 storage_tier,
+                partitions,
             } => {
                 let scoped_name = self.scoped_queue(&name);
                 if !is_super_admin {
@@ -1389,6 +1630,7 @@ impl ConnectionHandler {
                     overflow_policy,
                     dlq,
                     storage_tier,
+                    partitions,
                 }
             }
             AdminRequest::DeleteQueue { name } => {
@@ -1663,6 +1905,8 @@ struct PublishJson {
     queue: String,
     #[serde(default)]
     topic: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
     #[serde(alias = "data")]
     payload: serde_json::Value,
     #[serde(default)]
@@ -1670,9 +1914,85 @@ struct PublishJson {
     #[serde(default)]
     delay_ms: Option<u64>,
     #[serde(default)]
+    repeat_every_ms: Option<u64>,
+    #[serde(default)]
+    cron: Option<String>,
+    #[serde(default)]
     job_id: Option<String>,
     #[serde(default)]
     priority: Option<u8>,
+    #[serde(default)]
+    partition: Option<usize>,
+}
+
+pub fn parse_cron_to_every_ms(cron: &str) -> Option<u64> {
+    let c = cron.trim();
+    if c.is_empty() {
+        return None;
+    }
+    match c {
+        "@minutely" => return Some(60_000),
+        "@hourly" => return Some(3_600_000),
+        "@daily" | "@midnight" => return Some(86_400_000),
+        "@weekly" => return Some(604_800_000),
+        _ => {}
+    }
+    if let Some(rest) = c.strip_prefix("@every ") {
+        let rest = rest.trim();
+        if let Some(ms) = rest.strip_suffix("ms") {
+            return ms.parse::<u64>().ok();
+        } else if let Some(s) = rest.strip_suffix("s") {
+            return s.parse::<u64>().ok().map(|v| v * 1_000);
+        } else if let Some(m) = rest.strip_suffix("m") {
+            return m.parse::<u64>().ok().map(|v| v * 60_000);
+        } else if let Some(h) = rest.strip_suffix("h") {
+            return h.parse::<u64>().ok().map(|v| v * 3_600_000);
+        } else if let Some(d) = rest.strip_suffix("d") {
+            return d.parse::<u64>().ok().map(|v| v * 86_400_000);
+        }
+    }
+    let parts: Vec<&str> = c.split_whitespace().collect();
+    if parts.len() == 5 {
+        let min = parts[0];
+        let hour = parts[1];
+        if min == "*" && hour == "*" {
+            return Some(60_000);
+        }
+        if let Some(step) = min.strip_prefix("*/")
+            && let Ok(n) = step.parse::<u64>()
+        {
+            return Some(n * 60_000);
+        }
+        if hour.starts_with("*/")
+            && (min == "0" || min == "*")
+            && let Ok(n) = hour[2..].parse::<u64>()
+        {
+            return Some(n * 3_600_000);
+        }
+        if min == "0" && hour == "*" {
+            return Some(3_600_000);
+        }
+        if min == "0" && hour == "0" {
+            return Some(86_400_000);
+        }
+    } else if parts.len() == 6 {
+        let sec = parts[0];
+        if sec == "*" {
+            return Some(1_000);
+        }
+        if let Some(step) = sec.strip_prefix("*/")
+            && let Ok(n) = step.parse::<u64>()
+        {
+            return Some(n * 1_000);
+        }
+        let min = parts[1];
+        if let Some(step) = min.strip_prefix("*/")
+            && let Ok(n) = step.parse::<u64>()
+        {
+            return Some(n * 60_000);
+        }
+    }
+    None
 }
 
 type ParsedPublish = (
@@ -1682,6 +2002,8 @@ type ParsedPublish = (
     Option<u64>,
     Option<String>,
     Option<u8>,
+    Option<usize>,
+    Option<u64>,
 );
 
 fn parse_publish_payload(payload: &[u8], now_ms: u64) -> Option<ParsedPublish> {
@@ -1697,13 +2019,19 @@ fn parse_publish_payload(payload: &[u8], now_ms: u64) -> Option<ParsedPublish> {
             other => other.to_string().into_bytes(),
         };
         let deliver_at_ms = j.deliver_at_ms.or_else(|| j.delay_ms.map(|d| now_ms + d));
+        let topic = j.topic.or(j.key).unwrap_or_default();
+        let repeat_every_ms = j
+            .repeat_every_ms
+            .or_else(|| j.cron.as_deref().and_then(parse_cron_to_every_ms));
         return Some((
             j.queue,
-            j.topic.unwrap_or_default(),
+            topic,
             data,
             deliver_at_ms,
             j.job_id,
             j.priority,
+            j.partition,
+            repeat_every_ms,
         ));
     }
 
@@ -1717,7 +2045,78 @@ fn parse_publish_payload(payload: &[u8], now_ms: u64) -> Option<ParsedPublish> {
             if payload.len() >= t_start + 2 + t_len {
                 let topic = std::str::from_utf8(&payload[t_start + 2..t_start + 2 + t_len]).ok()?;
                 let data = payload[t_start + 2 + t_len..].to_vec();
-                return Some((queue.to_string(), topic.to_string(), data, None, None, None));
+                return Some((
+                    queue.to_string(),
+                    topic.to_string(),
+                    data,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ));
+            }
+        }
+    }
+
+    None
+}
+
+#[derive(Deserialize)]
+struct PublishBatchJson {
+    queue: String,
+    #[serde(default)]
+    topic: Option<String>,
+    items: Vec<serde_json::Value>,
+}
+
+fn parse_publish_batch_payload(payload: &[u8]) -> Option<(String, String, Vec<Vec<u8>>)> {
+    if payload.starts_with(b"{")
+        && let Ok(j) = serde_json::from_slice::<PublishBatchJson>(payload)
+    {
+        let items = j
+            .items
+            .into_iter()
+            .map(|v| match v {
+                serde_json::Value::String(s) => s.into_bytes(),
+                serde_json::Value::Array(arr) => arr
+                    .into_iter()
+                    .filter_map(|b| b.as_u64().map(|byte| byte as u8))
+                    .collect(),
+                other => other.to_string().into_bytes(),
+            })
+            .collect();
+        return Some((j.queue, j.topic.unwrap_or_default(), items));
+    }
+
+    // Binary format: [queue_len: u16 BE][queue][topic_len: u16 BE][topic][count: u32 BE] + count * [len: u32 BE][payload]
+    if payload.len() >= 8 {
+        let q_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+        let mut idx = 2 + q_len;
+        if payload.len() >= idx + 6 {
+            let queue = std::str::from_utf8(&payload[2..idx]).ok()?;
+            let t_len = u16::from_be_bytes([payload[idx], payload[idx + 1]]) as usize;
+            idx += 2;
+            if payload.len() >= idx + t_len + 4 {
+                let topic = std::str::from_utf8(&payload[idx..idx + t_len]).ok()?;
+                idx += t_len;
+                let count = u32::from_be_bytes(payload[idx..idx + 4].try_into().ok()?) as usize;
+                idx += 4;
+                let mut items = Vec::with_capacity(count.min(100_000));
+                for _ in 0..count {
+                    if idx + 4 > payload.len() {
+                        return None;
+                    }
+                    let item_len =
+                        u32::from_be_bytes(payload[idx..idx + 4].try_into().ok()?) as usize;
+                    idx += 4;
+                    if idx + item_len > payload.len() {
+                        return None;
+                    }
+                    items.push(payload[idx..idx + item_len].to_vec());
+                    idx += item_len;
+                }
+                return Some((queue.to_string(), topic.to_string(), items));
             }
         }
     }
@@ -1863,20 +2262,22 @@ struct FetchOffsetJson {
     offset: u64,
     #[serde(default = "default_fetch_count")]
     max_count: usize,
+    #[serde(default)]
+    partition: usize,
 }
 
 fn default_fetch_count() -> usize {
     100
 }
 
-fn parse_fetch_offset_payload(payload: &[u8]) -> Option<(String, String, u64, usize)> {
+fn parse_fetch_offset_payload(payload: &[u8]) -> Option<(String, String, u64, usize, usize)> {
     if payload.starts_with(b"{")
         && let Ok(j) = serde_json::from_slice::<FetchOffsetJson>(payload)
     {
-        return Some((j.queue, j.group_id, j.offset, j.max_count));
+        return Some((j.queue, j.group_id, j.offset, j.max_count, j.partition));
     }
 
-    // Binary format: [queue_len: u16 BE][queue][group_len: u16 BE][group][offset: u64 BE][max_count: u32 BE]
+    // Binary format: [queue_len: u16 BE][queue][group_len: u16 BE][group][offset: u64 BE][max_count: u32 BE][optional partition: u32 BE]
     if payload.len() >= 16 {
         let q_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
         let mut idx = 2 + q_len;
@@ -1890,7 +2291,19 @@ fn parse_fetch_offset_payload(payload: &[u8]) -> Option<(String, String, u64, us
                 let offset = u64::from_be_bytes(payload[idx..idx + 8].try_into().ok()?);
                 idx += 8;
                 let max_count = u32::from_be_bytes(payload[idx..idx + 4].try_into().ok()?) as usize;
-                return Some((queue.to_string(), group_id.to_string(), offset, max_count));
+                idx += 4;
+                let partition = if payload.len() >= idx + 4 {
+                    u32::from_be_bytes(payload[idx..idx + 4].try_into().ok()?) as usize
+                } else {
+                    0
+                };
+                return Some((
+                    queue.to_string(),
+                    group_id.to_string(),
+                    offset,
+                    max_count,
+                    partition,
+                ));
             }
         }
     }
@@ -1903,16 +2316,18 @@ struct CommitOffsetJson {
     queue: String,
     group_id: String,
     offset: u64,
+    #[serde(default)]
+    partition: usize,
 }
 
-fn parse_commit_offset_payload(payload: &[u8]) -> Option<(String, String, u64)> {
+fn parse_commit_offset_payload(payload: &[u8]) -> Option<(String, String, u64, usize)> {
     if payload.starts_with(b"{")
         && let Ok(j) = serde_json::from_slice::<CommitOffsetJson>(payload)
     {
-        return Some((j.queue, j.group_id, j.offset));
+        return Some((j.queue, j.group_id, j.offset, j.partition));
     }
 
-    // Binary format: [queue_len: u16 BE][queue][group_len: u16 BE][group][offset: u64 BE]
+    // Binary format: [queue_len: u16 BE][queue][group_len: u16 BE][group][offset: u64 BE][optional partition: u32 BE]
     if payload.len() >= 12 {
         let q_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
         let mut idx = 2 + q_len;
@@ -1924,7 +2339,13 @@ fn parse_commit_offset_payload(payload: &[u8]) -> Option<(String, String, u64)> 
                 let group_id = std::str::from_utf8(&payload[idx..idx + g_len]).ok()?;
                 idx += g_len;
                 let offset = u64::from_be_bytes(payload[idx..idx + 8].try_into().ok()?);
-                return Some((queue.to_string(), group_id.to_string(), offset));
+                idx += 8;
+                let partition = if payload.len() >= idx + 4 {
+                    u32::from_be_bytes(payload[idx..idx + 4].try_into().ok()?) as usize
+                } else {
+                    0
+                };
+                return Some((queue.to_string(), group_id.to_string(), offset, partition));
             }
         }
     }

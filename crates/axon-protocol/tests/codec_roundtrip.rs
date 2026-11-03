@@ -270,3 +270,71 @@ fn test_unsupported_version() {
     let err = codec.decode(&mut buf).unwrap_err();
     assert!(matches!(err, AxonCodecError::UnsupportedVersion(0x99)));
 }
+
+#[test]
+fn test_handshake_frame_codec_roundtrip() {
+    use axon_protocol::{HandshakeRequest, HandshakeResponse, capabilities};
+
+    let req = HandshakeRequest {
+        client_name: "@webergency/axon-client".to_string(),
+        client_version: "0.2.0".to_string(),
+        min_protocol_version: 1,
+        max_protocol_version: 1,
+        capabilities: capabilities::CAP_MICRO_BATCH | capabilities::CAP_BINARY_STREAM,
+    };
+
+    let req_payload = serde_json::to_vec(&req).unwrap();
+    let frame = StandardFrame {
+        opcode: StandardOpcode::Handshake,
+        flags: FrameFlags::default(),
+        correlation_id: 101,
+        payload: Bytes::from(req_payload),
+    };
+
+    let mut codec = AxonFrameCodec::default();
+    let mut buf = BytesMut::new();
+    codec.encode(AxonFrame::Standard(frame), &mut buf).unwrap();
+
+    let decoded = codec.decode(&mut buf).unwrap().unwrap();
+    match decoded {
+        AxonFrame::Standard(decoded_frame) => {
+            assert_eq!(decoded_frame.opcode, StandardOpcode::Handshake);
+            assert_eq!(decoded_frame.correlation_id, 101);
+            let parsed_req: HandshakeRequest =
+                serde_json::from_slice(&decoded_frame.payload).unwrap();
+            assert_eq!(parsed_req, req);
+        }
+        _ => panic!("Expected standard frame"),
+    }
+
+    // Response roundtrip
+    let resp = HandshakeResponse {
+        server_name: "AxonBroker".to_string(),
+        server_version: "0.2.0".to_string(),
+        selected_version: 1,
+        capabilities: capabilities::DEFAULT_SERVER_CAPABILITIES,
+        deprecation_warnings: vec!["Notice: Opcode 0x99 deprecated".to_string()],
+    };
+    let resp_payload = serde_json::to_vec(&resp).unwrap();
+    let resp_frame = StandardFrame {
+        opcode: StandardOpcode::HandshakeOk,
+        flags: FrameFlags::default(),
+        correlation_id: 101,
+        payload: Bytes::from(resp_payload),
+    };
+
+    buf.clear();
+    codec
+        .encode(AxonFrame::Standard(resp_frame), &mut buf)
+        .unwrap();
+    let decoded_resp = codec.decode(&mut buf).unwrap().unwrap();
+    match decoded_resp {
+        AxonFrame::Standard(decoded_frame) => {
+            assert_eq!(decoded_frame.opcode, StandardOpcode::HandshakeOk);
+            let parsed_resp: HandshakeResponse =
+                serde_json::from_slice(&decoded_frame.payload).unwrap();
+            assert_eq!(parsed_resp, resp);
+        }
+        _ => panic!("Expected standard frame"),
+    }
+}

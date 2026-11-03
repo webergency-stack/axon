@@ -2,7 +2,7 @@ import { spawn, ChildProcess } from 'node:child_process';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AxonClient } from '../src/index.js';
+import { AxonClient, DEFAULT_STREAM_PARTITIONS, shardIdForKey, shardIdForPartition } from '../src/index.js';
 
 const __filename = fileURLToPath( import.meta.url );
 const __dirname = path.dirname( __filename );
@@ -39,6 +39,7 @@ async function isPortOpen( port: number, host = '127.0.0.1' ): Promise<boolean>
 async function ensureBroker(): Promise<ChildProcess | null>
 {
     const running = await isPortOpen( 8884 );
+
     if( running )
     {
         console.log( '[Test Setup] Using existing Axon broker on port 8884.' );
@@ -47,19 +48,20 @@ async function ensureBroker(): Promise<ChildProcess | null>
     }
 
     console.log( '[Test Setup] Spawning Axon broker binary...' );
-    const proc = spawn( 'cargo', [ 'run', '-p', 'axon-server', '--', './config/axon.standalone.toml' ], {
+    const proc = spawn( 'cargo', [ 'run', '-p', 'axon-server', '--', './config/axon.standalone.toml' ],
+    {
         cwd   : REPO_ROOT,
         stdio : 'inherit'
     });
 
-    // Poll until port opens
     for( let i = 0; i < 40; i++ )
     {
         await new Promise(( r ) => setTimeout( r, 500 ));
+
         if( await isPortOpen( 8884 ))
         {
             console.log( '[Test Setup] Axon broker is ready on port 8884.' );
-            await new Promise(( r ) => setTimeout( r, 400 )); // Give leader election a moment
+            await new Promise(( r ) => setTimeout( r, 400 ));
 
             return proc;
         }
@@ -77,7 +79,8 @@ async function runTestSuite(): Promise<void>
     {
         brokerProc = await ensureBroker();
 
-        const client = new AxonClient({
+        const client = new AxonClient(
+        {
             host  : '127.0.0.1',
             port  : 8884,
             token : 'dev-admin-token-12345'
@@ -103,11 +106,8 @@ async function runTestSuite(): Promise<void>
 
         await new Promise(( r ) => setTimeout( r, 100 ));
 
-        // Should match '+'
         await client.pubsub.publish( 'telemetry.sensors', 'sensors/living/alerts', 'Fire Detected' );
         await client.pubsub.publish( 'telemetry.sensors', 'sensors/kitchen/alerts', 'Gas Leak' );
-
-        // Should NOT match '+' (2 sublevels)
         await client.pubsub.publish( 'telemetry.sensors', 'sensors/floor1/room2/alerts', 'Door Open' );
 
         await new Promise(( r ) => setTimeout( r, 200 ));
@@ -120,7 +120,6 @@ async function runTestSuite(): Promise<void>
 
         console.log( '  -> Pub/Sub wildcard test PASSED' );
 
-        // Retained message verification
         await client.pubsub.publish( 'telemetry.sensors', 'sensors/retained/status', 'System Online 100%', { retain: true });
         await new Promise(( r ) => setTimeout( r, 100 ));
 
@@ -149,19 +148,21 @@ async function runTestSuite(): Promise<void>
         // -------------------------------------------------------------
         console.log( 'TEST 2: Single-Consumer Lease, ACK, NACK & DLQ Routing' );
 
-        // Ensure DLQ exists
         try
         {
-            await client.admin.createQueue({
+            await client.admin.createQueue(
+            {
                 name           : 'jobs.billing',
                 queueType      : 'single_consumer',
                 dlq            : 'jobs.billing.dlq',
                 overflowPolicy : 'reject-publish'
             });
         }
-        catch( _ ){}
+        catch( _ )
+        {
+            // Queue may already exist
+        }
 
-        // Publish job 1 (will be ACKed) and job 2 (will be NACKed to DLQ)
         await client.workQueue.publish( 'jobs.billing', { task: 'job-good', id: 101 });
         await client.workQueue.publish( 'jobs.billing', { task: 'job-poison', id: 666 });
 
@@ -177,7 +178,6 @@ async function runTestSuite(): Promise<void>
             }
             else
             {
-                // Poisoned job -> NACK with max_retries = 2
                 await job.nack( 2 );
             }
         });
@@ -198,9 +198,10 @@ async function runTestSuite(): Promise<void>
         console.log( 'TEST 3: Multi-Consumer Stream Append & Independent Replay' );
 
         const p1 = await client.stream.publish( 'events.orders', { seq: 1, item: 'Keyboard' });
-        const p2 = await client.stream.publish( 'events.orders', { seq: 2, item: 'Mouse' });
+        await client.stream.publish( 'events.orders', { seq: 2, item: 'Mouse' });
 
         const fetched = await client.stream.fetch( 'events.orders', 'group-audit', p1.offset, 10 );
+
         if( fetched.length < 2 )
         {
             throw new Error( `Expected at least 2 stream records, got ${ fetched.length }` );
@@ -221,7 +222,6 @@ async function runTestSuite(): Promise<void>
         // -------------------------------------------------------------
         console.log( 'TEST 5: BullMQ Delayed Tasks, Idempotency & Backoff' );
 
-        // 5a. Deduplication
         const pubTask1 = await client.workQueue.publish(
             'jobs.billing',
             { chargeId: 'CH-1' },
@@ -237,13 +237,14 @@ async function runTestSuite(): Promise<void>
         {
             throw new Error( `Deduplication failed: first=${ pubTask1.messageId }, second=${ pubTask2.messageId }, isDup=${ pubTask2.deduplicated }` );
         }
+
         console.log( '  -> Task idempotency / deduplication PASSED' );
 
-        // 5b. Delayed execution & backoff NACK
         let delayedClaimed = 0;
         const stopDelayedWorker = await client.workQueue.process( 'jobs.billing', async ( job ) =>
         {
             delayedClaimed++;
+
             if( delayedClaimed === 1 )
             {
                 await job.progress( 50 );
@@ -255,7 +256,6 @@ async function runTestSuite(): Promise<void>
             }
         });
 
-        // Wait for initial delay (250ms) + backoff (200ms)
         await new Promise(( r ) => setTimeout( r, 800 ));
         stopDelayedWorker();
 
@@ -263,15 +263,16 @@ async function runTestSuite(): Promise<void>
         {
             throw new Error( `Expected delayed task to be processed twice (after backoff), but got ${ delayedClaimed } claims` );
         }
+
         console.log( '  -> Delayed task execution and backoff retry PASSED' );
 
-        // 5c. Priority queue ordering
         console.log( '  -> Testing priority task ordering...' );
-        await client.admin.createQueue({
-            name            : 'jobs.priority',
-            queueType       : 'single_consumer',
-            maxMessages     : 1000,
-            overflowPolicy  : 'reject-publish'
+        await client.admin.createQueue(
+        {
+            name           : 'jobs.priority',
+            queueType      : 'single_consumer',
+            maxMessages    : 1000,
+            overflowPolicy : 'reject-publish'
         });
 
         await client.workQueue.publish( 'jobs.priority', 'prio-low', { priority: 5 });
@@ -287,15 +288,18 @@ async function runTestSuite(): Promise<void>
 
         for( let i = 0; i < 30; i++ )
         {
-            if( priorityOrder.length >= 3 ){ break; }
+            if( priorityOrder.length >= 3 ){ break }
+
             await new Promise(( r ) => setTimeout( r, 50 ));
         }
+
         stopPriorityWorker();
 
         if( priorityOrder[ 0 ] !== 'prio-urgent' || priorityOrder[ 1 ] !== 'prio-medium' || priorityOrder[ 2 ] !== 'prio-low' )
         {
             throw new Error( `Expected priority order [prio-urgent, prio-medium, prio-low], got: ${ JSON.stringify( priorityOrder ) }` );
         }
+
         console.log( '  -> Priority task ordering PASSED' );
 
         // -------------------------------------------------------------
@@ -303,7 +307,8 @@ async function runTestSuite(): Promise<void>
         // -------------------------------------------------------------
         console.log( 'TEST 6: WebSocket Binary Gateway (Port 8885)' );
 
-        const wsClient = new AxonClient({
+        const wsClient = new AxonClient(
+        {
             transport : 'ws',
             port      : 8885,
             token     : 'dev-admin-token-12345'
@@ -311,7 +316,7 @@ async function runTestSuite(): Promise<void>
         await wsClient.connect();
 
         let wsMsgReceived = false;
-        const unsubWs = await wsClient.pubsub.subscribe( 'telemetry.sensors', 'sensors/ws/test', ( msg ) =>
+        const unsubWs = await wsClient.pubsub.subscribe( 'telemetry.sensors', 'sensors/ws/test', () =>
         {
             wsMsgReceived = true;
         });
@@ -327,6 +332,7 @@ async function runTestSuite(): Promise<void>
         {
             throw new Error( 'WebSocket message delivery failed' );
         }
+
         console.log( '  -> WebSocket Gateway publish & subscribe PASSED' );
 
         // -------------------------------------------------------------
@@ -334,44 +340,43 @@ async function runTestSuite(): Promise<void>
         // -------------------------------------------------------------
         console.log( 'TEST 7: Multi-Tenancy & Tenant Quotas' );
 
-        // 7a. Set tenant quotas for tenant 'tenant-a'
-        await client.admin.setTenantQuotas( 'tenant-a', {
+        await client.admin.setTenantQuotas( 'tenant-a',
+        {
             maxConnections : 1,
             maxQueues      : 5
         });
 
-        // 7b. Connect as tenant-a
-        const tenantAClient1 = new AxonClient({
+        const tenantAClient1 = new AxonClient(
+        {
             port     : 8884,
             token    : 'dev-admin-token-12345',
             tenantId : 'tenant-a'
         });
         await tenantAClient1.connect();
 
-        // 7c. Second connection under tenant-a must fail due to maxConnections: 1 quota
-        const tenantAClient2 = new AxonClient({
+        const tenantAClient2 = new AxonClient(
+        {
             port     : 8884,
             token    : 'dev-admin-token-12345',
             tenantId : 'tenant-a'
         });
 
         let quotaRejected = false;
+
         try
         {
             await tenantAClient2.connect();
         }
         catch( err: any )
         {
-            if( err.message.includes( 'Quota error' ))
-            {
-                quotaRejected = true;
-            }
+            err.message.includes( 'Quota error' ) && ( quotaRejected = true );
         }
 
         if( !quotaRejected )
         {
             throw new Error( 'Expected tenant connection quota to reject 2nd connection' );
         }
+
         console.log( '  -> Tenant connection limit quota PASSED' );
 
         await tenantAClient1.disconnect();
@@ -383,6 +388,7 @@ async function runTestSuite(): Promise<void>
 
         const healthRes = await fetch( 'http://127.0.0.1:8886/healthz' );
         const healthText = await healthRes.text();
+
         if( healthRes.status !== 200 || !healthText.includes( 'OK' ))
         {
             throw new Error( `Expected /healthz to return 200 OK, got: ${ healthRes.status } ${ healthText }` );
@@ -390,6 +396,7 @@ async function runTestSuite(): Promise<void>
 
         const readyRes = await fetch( 'http://127.0.0.1:8886/readyz' );
         const readyText = await readyRes.text();
+
         if( readyRes.status !== 200 || !readyText.includes( 'READY' ))
         {
             throw new Error( `Expected /readyz to return 200 READY, got: ${ readyRes.status } ${ readyText }` );
@@ -397,11 +404,329 @@ async function runTestSuite(): Promise<void>
 
         const metricsRes = await fetch( 'http://127.0.0.1:8886/metrics' );
         const metricsText = await metricsRes.text();
+
         if( metricsRes.status !== 200 || !metricsText.includes( 'axon_uptime_seconds' ) || !metricsText.includes( 'axon_raft_is_leader 1' ))
         {
             throw new Error( `Expected /metrics to return Prometheus metrics, got: ${ metricsText }` );
         }
+
         console.log( '  -> /healthz, /readyz & Prometheus /metrics PASSED' );
+
+        // -------------------------------------------------------------
+        // TEST 9: Micro-Batching with FrameFlags::BATCH
+        // -------------------------------------------------------------
+        console.log( 'TEST 9: Micro-Batching with FrameFlags::BATCH' );
+
+        const batchStreamQueue = 'batch.stream';
+        await client.admin.createQueue(
+        {
+            name      : batchStreamQueue,
+            queueType : 'multi_consumer'
+        });
+
+        const batchCount = 50;
+        const batchItems = Array.from({ length: batchCount }, ( _, i ) => `batch-item-${ i }` );
+
+        const streamBatchRes = await client.stream.publishBatch( batchStreamQueue, batchItems );
+
+        if( streamBatchRes.count !== batchCount )
+        {
+            throw new Error( `Expected batch count ${ batchCount }, got ${ streamBatchRes.count }` );
+        }
+
+        const fetchedBatch = await client.stream.fetch( batchStreamQueue, 'batch-group', 0, 100 );
+
+        if( fetchedBatch.length !== batchCount )
+        {
+            throw new Error( `Expected fetched ${ batchCount } stream records, got ${ fetchedBatch.length }` );
+        }
+
+        if( fetchedBatch[ 0 ].text() !== 'batch-item-0' || fetchedBatch[ batchCount - 1 ].text() !== `batch-item-${ batchCount - 1 }` )
+        {
+            throw new Error( 'Stream batch payload mismatch' );
+        }
+
+        console.log( '  -> Stream publishBatch & fetch PASSED' );
+
+        // PubSub Batch
+        const batchPubSubQueue = 'batch.events';
+        await client.admin.createQueue(
+        {
+            name      : batchPubSubQueue,
+            queueType : 'pubsub'
+        });
+
+        let pubSubReceived = 0;
+        await client.pubsub.subscribe( batchPubSubQueue, 'sensors/#', ( _msg ) =>
+        {
+            pubSubReceived++;
+        });
+
+        await new Promise(( r ) => setTimeout( r, 100 ) );
+
+        const pubSubBatchRes = await client.pubsub.publishBatch(
+            batchPubSubQueue,
+            'sensors/temp',
+            [
+                'temp-1',
+                'temp-2',
+                'temp-3',
+                'temp-4',
+                'temp-5'
+            ]
+        );
+
+        if( pubSubBatchRes.count !== 5 )
+        {
+            throw new Error( `Expected pubsub batch count 5, got ${ pubSubBatchRes.count }` );
+        }
+
+        await new Promise(( r ) => setTimeout( r, 200 ) );
+
+        if( pubSubReceived !== 5 )
+        {
+            throw new Error( `Expected 5 pubsub batch messages received, got ${ pubSubReceived }` );
+        }
+
+        console.log( '  -> PubSub publishBatch PASSED' );
+
+        // -------------------------------------------------------------
+        // TEST 10: Dynamic Handshake & Version Capability Negotiation
+        // -------------------------------------------------------------
+        console.log( 'TEST 10: Dynamic Handshake & Version Capability Negotiation' );
+
+        const info = client.serverInfo;
+
+        if( !info )
+        {
+            throw new Error( 'Expected serverInfo to be populated by automatic handshake' );
+        }
+
+        if( info.server_name !== 'AxonBroker' || info.selected_version !== 1 )
+        {
+            throw new Error( `Unexpected handshake response: ${ JSON.stringify( info ) }` );
+        }
+
+        if( !info.capabilities || info.capabilities <= 0 )
+        {
+            throw new Error( 'Expected server capabilities bitflags to be non-zero' );
+        }
+
+        console.log( `  -> Handshake negotiated version: ${ info.selected_version }, server: ${ info.server_name } ${ info.server_version } (caps: 0x${ info.capabilities.toString(16) }) PASSED` );
+
+        // -------------------------------------------------------------
+        // TEST 11: 360-Shard Multi-Raft Topology & Hash Placement
+        // -------------------------------------------------------------
+        console.log( 'TEST 11: 360-Shard Multi-Raft Topology & Hash Placement' );
+
+        const clusterStatus = await client.admin.clusterStatus();
+
+        if( clusterStatus.totalShards !== 360 || !clusterStatus.shards || clusterStatus.shards.length !== 360 )
+        {
+            throw new Error( `Expected 360 shards in cluster topology, got: ${ clusterStatus.totalShards }` );
+        }
+
+        const sid1 = shardIdForKey( 'tasks.billing' );
+        const sid2 = shardIdForKey( 'events.stream.partition-0' );
+
+        if( typeof sid1 !== 'number' || sid1 < 0 || sid1 >= 360 || typeof sid2 !== 'number' || sid2 < 0 || sid2 >= 360 )
+        {
+            throw new Error( `Invalid shard hash computation: ${ sid1 }, ${ sid2 }` );
+        }
+
+        console.log( `  -> Cluster topology verified: ${ clusterStatus.totalShards } shards, shardIdForKey verified PASSED` );
+
+        // -------------------------------------------------------------
+        // TEST 12: 12-Partition Stream Hashing & Shard Mapping
+        // -------------------------------------------------------------
+        console.log( 'TEST 12: 12-Partition Stream Hashing & Shard Mapping' );
+
+        // 1. Create a 12-partition stream via Admin
+        await client.admin.createQueue(
+        {
+            name       : 'events.orders.partitioned',
+            queueType  : 'multi_consumer',
+            partitions : DEFAULT_STREAM_PARTITIONS
+        });
+
+        // 2. Publish keyed stream records
+        const resA1 = await client.stream.publish( 'events.orders.partitioned', { orderId: 'ord-101', amount: 100 }, { key: 'customer:101' });
+        const resA2 = await client.stream.publish( 'events.orders.partitioned', { orderId: 'ord-102', amount: 250 }, { key: 'customer:101' });
+        const resB = await client.stream.publish( 'events.orders.partitioned', { orderId: 'ord-201', amount: 50 }, { key: 'customer:205' });
+
+        // Same key must land on identical partition
+        if( resA1.partition !== resA2.partition )
+        {
+            throw new Error( `Expected same partition for identical key, got ${ resA1.partition } vs ${ resA2.partition }` );
+        }
+
+        if( resA1.partition < 0 || resA1.partition >= DEFAULT_STREAM_PARTITIONS )
+        {
+            throw new Error( `Partition ${ resA1.partition } out of bounds [0, 12)` );
+        }
+
+        // 3. Fetch from that specific partition
+        const partRecords = await client.stream.fetch( 'events.orders.partitioned', 'processor-grp', 0, 10, resA1.partition );
+
+        if( partRecords.length !== 2 )
+        {
+            throw new Error( `Expected 2 records in partition ${ resA1.partition }, got ${ partRecords.length }` );
+        }
+
+        // 4. Verify 12 partitions map across the 360 cluster shards
+        const partitionShards = new Set<number>();
+
+        for( let p = 0; p < DEFAULT_STREAM_PARTITIONS; p++ )
+        {
+            const sid = shardIdForPartition( 'events.orders.partitioned', p );
+
+            if( sid < 0 || sid >= 360 )
+            {
+                throw new Error( `Invalid shard ID ${ sid } for partition ${ p }` );
+            }
+
+            partitionShards.add( sid );
+        }
+
+        if( partitionShards.size < 10 )
+        {
+            throw new Error( `Expected at least 10 distinct shards across 12 partitions, got: ${ partitionShards.size }` );
+        }
+
+        console.log( `  -> 12-Partition stream verified: key-routing, partition fetching & 360-shard mapping PASSED` );
+
+        // -------------------------------------------------------------
+        // TEST 13: Embedded HTTP Dashboard, REST APIs & DLQ Replay / Purge
+        // -------------------------------------------------------------
+        console.log( 'TEST 13: Embedded HTTP Dashboard, REST APIs & DLQ Replay / Purge' );
+
+        // 1. Fetch dashboard HTML
+        const dashResp = await fetch( 'http://127.0.0.1:8886/dashboard' );
+        const dashHtml = await dashResp.text();
+
+        if( !dashHtml.includes( '360-Shard Multi-Raft Cluster Heatmap' ) || !dashHtml.includes( '12 Partitions' ) )
+        {
+            throw new Error( 'Dashboard HTML missing expected content' );
+        }
+
+        // 2. Fetch /api/cluster
+        const clusterApi = await fetch( 'http://127.0.0.1:8886/api/cluster' ).then(( r ) => r.json() );
+
+        if( clusterApi.cluster_info?.total_shards !== 360 )
+        {
+            throw new Error( `Expected 360 total_shards from /api/cluster, got: ${ clusterApi.cluster_info?.total_shards }` );
+        }
+
+        // 3. Create a work queue with DLQ and test purge & replay
+        await client.admin.createQueue(
+        {
+            name      : 'tasks.repair',
+            queueType : 'single_consumer',
+            dlq       : 'tasks.repair.dlq'
+        });
+
+        // Publish to tasks.repair.dlq
+        await client.workQueue.publish( 'tasks.repair.dlq', { error: 'err-42' } );
+
+        // Replay DLQ via admin RPC
+        const replayMsg = await client.admin.replayDlq( 'tasks.repair.dlq', 'tasks.repair', 5 );
+
+        if( !replayMsg.includes( 'Replayed 1 messages' ) )
+        {
+            throw new Error( `Unexpected replay response: ${ replayMsg }` );
+        }
+
+        // Purge queue tasks.repair
+        const purgeMsg = await client.admin.purgeQueue( 'tasks.repair' );
+
+        if( !purgeMsg.includes( 'Purged' ) )
+        {
+            throw new Error( `Unexpected purge response: ${ purgeMsg }` );
+        }
+
+        console.log( '  -> Dashboard HTML, Cluster API & DLQ Replay/Purge PASSED' );
+
+        // -------------------------------------------------------------
+        // TEST 14: BullMQ Recurring Jobs
+        // -------------------------------------------------------------
+        console.log( 'TEST 14: BullMQ Recurring Jobs' );
+
+        await client.admin.createQueue(
+        {
+            name      : 'tasks.cron',
+            queueType : 'single_consumer'
+        });
+
+        const recurringRes = await client.workQueue.publishRecurring(
+            'tasks.cron',
+            { job: 'nightly-reindex' },
+            {
+                everyMs : 10000,
+                jobId   : 'cron-reindex-1'
+            }
+        );
+
+        if( typeof recurringRes.messageId !== 'bigint' )
+        {
+            throw new Error( 'Expected valid messageId for recurring job' );
+        }
+
+        console.log( '  -> BullMQ recurring job publish PASSED' );
+
+        // -------------------------------------------------------------
+        // TEST 15: High-Level Stream Consumer Coordinator across 12 Partitions
+        // -------------------------------------------------------------
+        console.log( 'TEST 15: High-Level Stream Consumer Coordinator across 12 Partitions' );
+
+        await client.admin.createQueue(
+        {
+            name       : 'events.stream.highlevel',
+            queueType  : 'multi_consumer',
+            partitions : DEFAULT_STREAM_PARTITIONS
+        });
+
+        // Publish records across different keys so they distribute across multiple partitions
+        for( let i = 0; i < 6; i++ )
+        {
+            await client.stream.publish(
+                'events.stream.highlevel',
+                { msgIndex: i, text: `Event-${ i }` },
+                { key: `key-user-${ i }` }
+            );
+        }
+
+        const consumedRecords: Array<{ msgIndex: number; partition: number }> = [];
+
+        const consumerHandle = client.stream.consume(
+            'events.stream.highlevel',
+            'analytics-group',
+            ( record ) =>
+            {
+                const data = record.json<{ msgIndex: number }>();
+                consumedRecords.push( { msgIndex: data.msgIndex, partition: record.partition } );
+            },
+            {
+                pollIntervalMs : 20,
+                batchSize      : 10
+            }
+        );
+
+        // Wait up to 2.5 seconds for consumer loop to process all 6 records across all partitions
+        const startConsume = Date.now();
+
+        while( consumedRecords.length < 6 && ( Date.now() - startConsume ) < 2500 )
+        {
+            await new Promise(( r ) => setTimeout( r, 50 ));
+        }
+
+        consumerHandle.stop();
+
+        if( consumedRecords.length !== 6 )
+        {
+            throw new Error( `Expected 6 consumed records across 12 partitions, got: ${ consumedRecords.length }` );
+        }
+
+        console.log( `  -> High-level stream consumer received ${ consumedRecords.length } records across partitions PASSED` );
 
         await client.disconnect();
         console.log( '\nALL TESTS PASSED SUCCESSFULLY!' );
