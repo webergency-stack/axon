@@ -5,4 +5,7 @@ target/
 *~
 .DS_Store
 dist/
+release/
+.env
+axon-installer*.sh
 
