@@ -62,6 +62,21 @@ build_with_cross() {
   echo -e "${GREEN}✓ Cross build complete:${NC} dist/bin/${dest_arch}/"
 }
 
+build_with_zigbuild() {
+  local target="$1"
+  local dest_arch="$2"
+
+  echo -e "[*] Cross-compiling for ${GREEN}${target}${NC} via 'cargo zigbuild' (Zero Docker required)..."
+  rustup target add "${target}" 2>/dev/null || true
+  cargo zigbuild --target "${target}" --release -p axon-server -p axon-cli
+
+  cp -f "target/${target}/release/axon-server" "dist/bin/${dest_arch}/axon-server"
+  cp -f "target/${target}/release/axon-cli" "dist/bin/${dest_arch}/axon-cli"
+  chmod +x "dist/bin/${dest_arch}/axon-server" "dist/bin/${dest_arch}/axon-cli"
+
+  echo -e "${GREEN}✓ Zigbuild complete:${NC} dist/bin/${dest_arch}/"
+}
+
 build_with_docker() {
   local platform="$1"
   local dest_arch="$2"
@@ -113,32 +128,35 @@ build_arch() {
     return
   fi
 
-  # 2. If 'cross' is installed
+  # 2. If 'cargo-zigbuild' and 'zig' are available (zero Docker required)
+  if command -v cargo-zigbuild &>/dev/null && command -v zig &>/dev/null; then
+    build_with_zigbuild "${cross_target}" "${arch}"
+    return
+  fi
+
+  # 3. If 'cross' is installed
   if command -v cross &>/dev/null; then
     build_with_cross "${cross_target}" "${arch}"
     return
   fi
 
-  # 3. If Docker is available
+  # 4. If Docker is available
   if command -v docker &>/dev/null; then
     build_with_docker "${platform}" "${arch}"
     return
   fi
 
   # If none of the above are available
-  echo -e "${RED}[Error] Could not find 'cross' or 'docker' for cross-compilation on $(uname -s).${NC}"
+  echo -e "${RED}[Error] No cross-compiler found on $(uname -s) for ${arch}.${NC}"
   echo ""
-  echo "Available options to build Linux binaries:"
-  echo "  Option A (Direct on Ubuntu): Copy source code to your Ubuntu server and run:"
-  echo "      ./scripts/install-ubuntu.sh"
-  echo "      (It will compile natively via cargo)"
+  echo "Non-Docker build options:"
+  echo "  1. Directly on target Linux server (Ubuntu/Debian/Fedora/Arch):"
+  echo "     git clone <repo> && cargo build --release -p axon-server -p axon-cli"
+  echo "     Or run: sudo ./scripts/install-universal.sh (auto-compiles with cargo)"
   echo ""
-  echo "  Option B (Install cross):"
-  echo "      cargo install cross --git https://github.com/cross-rs/cross"
-  echo "      ./scripts/build-linux.sh ${arch}"
-  echo ""
-  echo "  Option C (Use Docker):"
-  echo "      Start Docker Desktop and rerun ./scripts/build-linux.sh ${arch}"
+  echo "  2. Cross-compile locally without Docker using zig:"
+  echo "     cargo install cargo-zigbuild"
+  echo "     ./scripts/build-linux.sh ${arch}"
   exit 1
 }
 
