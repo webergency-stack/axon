@@ -6,11 +6,4 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-axon-protocol = { workspace = true }
-clap = { workspace = true }
-tokio = { workspace = true }
-tokio-util = { workspace = true }
-futures-util = { workspace = true }
-bytes = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
+webergency-stack-core = { workspace = true }

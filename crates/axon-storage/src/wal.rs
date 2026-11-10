@@ -1,4 +1,4 @@
-use bytes::Bytes;
+use axon_protocol::bytes::Bytes;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -260,10 +260,47 @@ impl StorageEngine for SegmentWalStore {
     }
 
     fn read_range(&self, start_offset: u64, limit: usize) -> Result<Vec<Record>, AxonStorageError> {
-        let mut results = Vec::with_capacity(limit.min(self.index.len()));
-        for &offset in self.index.range(start_offset..).map(|(k, _)| k).take(limit) {
-            results.push(self.read_at(offset)?);
+        if limit == 0 {
+            return Ok(Vec::new());
         }
+
+        let mut results = Vec::with_capacity(limit.min(self.index.len()));
+        let mut iter = self.index.range(start_offset..).take(limit).peekable();
+
+        while let Some((&_off, &(base_offset, first_pos, first_len))) = iter.next() {
+            let mut run_bytes = crate::segment::RECORD_HEADER_LEN + (first_len as usize);
+            let mut run_count = 1usize;
+            let mut expected_next_pos = first_pos + (run_bytes as u64);
+
+            while let Some(&(&_next_off, &(next_base, next_pos, next_len))) = iter.peek() {
+                let rec_bytes = crate::segment::RECORD_HEADER_LEN + (next_len as usize);
+                // Coalesce contiguous records in the same segment up to 4 MB per pread batch
+                if next_base == base_offset
+                    && next_pos == expected_next_pos
+                    && run_bytes + rec_bytes <= 4 * 1024 * 1024
+                {
+                    iter.next();
+                    run_bytes += rec_bytes;
+                    run_count += 1;
+                    expected_next_pos += rec_bytes as u64;
+                } else {
+                    break;
+                }
+            }
+
+            let seg = self
+                .segments
+                .get(&base_offset)
+                .ok_or(AxonStorageError::NotFound(start_offset))?;
+
+            if run_count == 1 {
+                results.push(seg.read_record_with_len(first_pos, Some(first_len))?);
+            } else {
+                let batch = seg.read_contiguous_batch(first_pos, run_bytes, run_count)?;
+                results.extend(batch);
+            }
+        }
+
         Ok(results)
     }
 

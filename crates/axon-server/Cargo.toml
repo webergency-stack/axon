@@ -6,35 +6,16 @@ authors.workspace = true
 license.workspace = true
 
 [features]
-default = ["jemalloc"]
-jemalloc = ["dep:tikv-jemallocator"]
+default = []
 
 [dependencies]
 axon-protocol = { workspace = true }
 axon-storage = { workspace = true }
 axon-engine = { workspace = true }
 axon-mesh = { workspace = true }
-tokio = { workspace = true }
-tokio-util = { workspace = true }
-bytes = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-toml = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-crc32fast = { workspace = true }
-openraft = { workspace = true }
-futures-util = { workspace = true }
-tokio-tungstenite = { workspace = true }
-tokio-rustls = { workspace = true }
-rustls-pki-types = { workspace = true }
-rustls-pemfile = { workspace = true }
-tikv-jemallocator = { version = "0.6", optional = true }
+webergency-stack-core = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true }
-rcgen = { workspace = true }
 
 [package.metadata.generate-rpm]
 package = "axon"
@@ -57,6 +38,7 @@ chmod 750 /var/lib/axon /var/log/axon
 exit 0
 """
 post_install_script = """
+ln -sf /usr/bin/axon-cli /usr/bin/axon 2>/dev/null || true
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
     systemctl enable axon
@@ -65,7 +47,12 @@ fi
 """
 pre_uninstall_script = """
 if [ -d /run/systemd/system ]; then
-    curl -s -X POST http://127.0.0.1:8886/admin/drain 2>/dev/null || true
+    ADMIN_TOKEN=$(grep -E '^[[:space:]]*admin_token[[:space:]]*=' /etc/axon/axon.toml 2>/dev/null | sed -E 's/.*=[[:space:]]*["'"'"']?([^"'"'"']*)["'"'"']?.*/\\1/' || true)
+    if [ -n "$ADMIN_TOKEN" ]; then
+        curl -s -X POST -H "X-Axon-Admin-Token: $ADMIN_TOKEN" http://127.0.0.1:8886/admin/drain 2>/dev/null || true
+    else
+        curl -s -X POST http://127.0.0.1:8886/admin/drain 2>/dev/null || true
+    fi
     systemctl stop axon || true
     systemctl disable axon || true
 fi

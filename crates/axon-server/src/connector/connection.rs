@@ -2,13 +2,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::{BufMut, Bytes, BytesMut};
-use futures_util::{SinkExt, StreamExt};
-use openraft::Raft;
-use serde::Deserialize;
-use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc};
-use tokio_util::codec::{Decoder, Encoder, Framed};
+use axon_protocol::bytes::{Bytes, BytesMut};
+use axon_protocol::codec::{AsyncStream, Decoder, Encoder, Framed};
+use axon_protocol::{json, log};
+use webergency_stack_core::consensus::Raft;
+use webergency_stack_core::net::TcpStream;
+use webergency_stack_core::rt::{broadcast, mpsc, select, sleep, spawn};
 
 use axon_engine::processor::pubsub::matches_topic;
 use axon_engine::{AuthProvider, Permission};
@@ -27,7 +26,7 @@ pub enum BrokerEvent {
     PubSubMessage {
         queue: String,
         topic: String,
-        payload: Vec<u8>,
+        payload: Bytes,
         retain: bool,
     },
     WorkQueueAvailable {
@@ -113,7 +112,7 @@ impl ConnectionHandler {
         max_frame_size: usize,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     where
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        S: AsyncStream,
     {
         let codec = AxonFrameCodec::new(max_frame_size);
         let framed = Framed::new(stream, codec);
@@ -125,43 +124,83 @@ impl ConnectionHandler {
 
         let mut event_rx = self.ctx.event_tx.subscribe();
 
-        // Biased writer task
-        let writer_handle = tokio::spawn(async move {
+        // Biased writer task with batch coalescing (feed + flush)
+        let _writer_handle = spawn(async move {
+            enum OutboundItem {
+                Control(Option<AxonFrame>),
+                Data(Option<AxonFrame>),
+            }
             loop {
-                tokio::select! {
-                    biased;
-                    Some(frame) = control_rx.recv() => {
-                        if let Err(e) = frame_sink.send(frame).await {
-                            tracing::debug!("Connection writer control send error: {}", e);
+                let item = select! {
+                    c = control_rx.recv() => OutboundItem::Control(c),
+                    d = data_rx.recv() => OutboundItem::Data(d),
+                };
+                match item {
+                    OutboundItem::Control(c) => {
+                        let Some(frame) = c else { break };
+                        if let Err(e) = frame_sink.feed(frame).await {
+                            log::debug!("Connection writer control feed error: {}", e);
+                            break;
+                        }
+                        for _ in 0..127 {
+                            match control_rx.try_recv() {
+                                Some(next) => {
+                                    if frame_sink.feed(next).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                None => break,
+                            }
+                        }
+                        if let Err(e) = frame_sink.flush::<AxonFrame>().await {
+                            log::debug!("Connection writer control flush error: {}", e);
                             break;
                         }
                     }
-                    Some(frame) = data_rx.recv() => {
-                        if let Err(e) = frame_sink.send(frame).await {
-                            tracing::debug!("Connection writer data send error: {}", e);
+                    OutboundItem::Data(d) => {
+                        let Some(frame) = d else { break };
+                        if let Err(e) = frame_sink.feed(frame).await {
+                            log::debug!("Connection writer data feed error: {}", e);
+                            break;
+                        }
+                        for _ in 0..127 {
+                            if let Some(ctrl) = control_rx.try_recv() {
+                                let _ = frame_sink.feed(ctrl).await;
+                                break;
+                            }
+                            match data_rx.try_recv() {
+                                Some(next) => {
+                                    if frame_sink.feed(next).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                None => break,
+                            }
+                        }
+                        if let Err(e) = frame_sink.flush::<AxonFrame>().await {
+                            log::debug!("Connection writer data flush error: {}", e);
                             break;
                         }
                     }
-                    else => break,
                 }
             }
         });
 
         // Main reader loop
         loop {
-            tokio::select! {
+            select! {
                 // Inbound network frames
                 inbound = frame_stream.next() => {
                     match inbound {
                         Some(Ok(frame)) => {
                             let should_continue = self.handle_inbound_frame(frame, &control_tx, &data_tx).await;
                             if !should_continue {
-                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                sleep(Duration::from_millis(50)).await;
                                 break;
                             }
                         }
                         Some(Err(err)) => {
-                            tracing::debug!("Connection decode error: {}", err);
+                            log::debug!("Connection decode error: {}", err);
                             break;
                         }
                         None => {
@@ -169,11 +208,13 @@ impl ConnectionHandler {
                             break;
                         }
                     }
-                }
+                },
 
                 // Inbound broker broadcast events (PubSub deliveries & work queue wakeups)
-                Ok(event) = event_rx.recv() => {
-                    self.handle_broker_event(event, &data_tx).await;
+                ev_res = event_rx.recv() => {
+                    if let Ok(event) = ev_res {
+                        self.handle_broker_event(event, &data_tx).await;
+                    }
                 }
             }
         }
@@ -190,8 +231,8 @@ impl ConnectionHandler {
             let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
         }
 
-        // Drop writer task
-        writer_handle.abort();
+        drop(control_tx);
+        drop(data_tx);
 
         if self.session_id.is_some() {
             self.ctx
@@ -211,9 +252,9 @@ impl ConnectionHandler {
         max_frame_size: usize,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     where
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        S: AsyncStream,
     {
-        let ws_stream = tokio_tungstenite::accept_async(stream).await?;
+        let ws_stream = crate::connector::websocket::accept_async(stream).await?;
         let (mut ws_sink, mut ws_source) = ws_stream.split();
 
         let (control_tx, mut control_rx) = mpsc::channel::<AxonFrame>(64);
@@ -221,31 +262,31 @@ impl ConnectionHandler {
         let mut event_rx = self.ctx.event_tx.subscribe();
 
         // Biased writer task
-        let writer_handle = tokio::spawn(async move {
+        let _writer_handle = spawn(async move {
             loop {
-                tokio::select! {
-                    biased;
-                    Some(frame) = control_rx.recv() => {
+                select! {
+                    c = control_rx.recv() => {
+                        let Some(frame) = c else { break; };
                         let mut buf = BytesMut::new();
                         let mut codec = AxonFrameCodec::new(max_frame_size);
                         if codec.encode(frame, &mut buf).is_ok() {
-                            let msg = tokio_tungstenite::tungstenite::Message::Binary(buf.freeze());
+                            let msg = webergency_stack_core::net::ws::WsMessage::Binary(buf.to_vec());
+                            if ws_sink.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                    },
+                    d = data_rx.recv() => {
+                        let Some(frame) = d else { break; };
+                        let mut buf = BytesMut::new();
+                        let mut codec = AxonFrameCodec::new(max_frame_size);
+                        if codec.encode(frame, &mut buf).is_ok() {
+                            let msg = webergency_stack_core::net::ws::WsMessage::Binary(buf.to_vec());
                             if ws_sink.send(msg).await.is_err() {
                                 break;
                             }
                         }
                     }
-                    Some(frame) = data_rx.recv() => {
-                        let mut buf = BytesMut::new();
-                        let mut codec = AxonFrameCodec::new(max_frame_size);
-                        if codec.encode(frame, &mut buf).is_ok() {
-                            let msg = tokio_tungstenite::tungstenite::Message::Binary(buf.freeze());
-                            if ws_sink.send(msg).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    else => break,
                 }
             }
         });
@@ -254,32 +295,34 @@ impl ConnectionHandler {
         let mut read_buf = BytesMut::new();
 
         loop {
-            tokio::select! {
+            select! {
                 inbound = ws_source.next() => {
                     match inbound {
-                        Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(bin))) => {
+                        Some(Ok(webergency_stack_core::net::ws::WsMessage::Binary(bin))) => {
                             read_buf.extend_from_slice(&bin);
                             while let Ok(Some(frame)) = codec.decode(&mut read_buf) {
                                 let should_continue = self.handle_inbound_frame(frame, &control_tx, &data_tx).await;
                                 if !should_continue {
-                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                    sleep(Duration::from_millis(50)).await;
                                     break;
                                 }
                             }
                         }
-                        Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_))) => {
+                        Some(Ok(webergency_stack_core::net::ws::WsMessage::Ping(_))) => {
                             let _ = control_tx
                                 .send(AxonFrame::Compact(CompactFrame::new_pong(false)))
                                 .await;
                         }
-                        Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => {
+                        Some(Ok(webergency_stack_core::net::ws::WsMessage::Close(_))) | None => {
                             break;
                         }
                         _ => {}
                     }
-                }
-                Ok(event) = event_rx.recv() => {
-                    self.handle_broker_event(event, &data_tx).await;
+                },
+                ev_res = event_rx.recv() => {
+                    if let Ok(event) = ev_res {
+                        self.handle_broker_event(event, &data_tx).await;
+                    }
                 }
             }
         }
@@ -295,7 +338,8 @@ impl ConnectionHandler {
             let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
         }
 
-        writer_handle.abort();
+        drop(control_tx);
+        drop(data_tx);
 
         if self.session_id.is_some() {
             self.ctx
@@ -443,7 +487,7 @@ impl ConnectionHandler {
             .ctx
             .is_draining
             .load(std::sync::atomic::Ordering::Relaxed);
-        let req: Result<HandshakeRequest, _> = serde_json::from_slice(payload);
+        let req: Result<HandshakeRequest, _> = json::from_slice(payload);
         let resp = match req {
             Ok(req) => {
                 if req.max_protocol_version < MIN_PROTOCOL_VERSION
@@ -485,7 +529,7 @@ impl ConnectionHandler {
             },
         };
 
-        if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
+        if let Ok(resp_bytes) = json::to_vec(&resp) {
             let resp_frame = StandardFrame {
                 opcode: StandardOpcode::HandshakeOk,
                 flags: FrameFlags::default(),
@@ -531,19 +575,49 @@ impl ConnectionHandler {
         let identity = match auth_res {
             Ok(id) => id,
             Err(e) => {
-                let err_frame = StandardFrame::new(
-                    StandardOpcode::Error,
-                    correlation_id,
-                    Bytes::from(format!("Authentication failed: {}", e)),
-                );
-                let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
-                return true;
+                let dyn_id = self
+                    .ctx
+                    .state_machine
+                    .acls()
+                    .read()
+                    .await
+                    .authenticate_dynamic(&token, client_subject.as_deref());
+                match dyn_id {
+                    Some(id) => id,
+                    None => {
+                        let err_frame = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from(format!("Authentication failed: {}", e)),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+                        return true;
+                    }
+                }
             }
         };
 
-        let effective_tenant = client_tenant
-            .or_else(|| (identity.tenant_id != "default").then(|| identity.tenant_id.clone()))
-            .unwrap_or_else(|| identity.tenant_id.clone());
+        // Enforce tenant binding: if identity is bound to a specific non-default tenant,
+        // reject attempts to impersonate another tenant via client_tenant.
+        if identity.tenant_id != "*"
+            && identity.tenant_id != "default"
+            && let Some(ref req_t) = client_tenant
+            && req_t != &identity.tenant_id
+        {
+            let err_frame = StandardFrame::new(
+                StandardOpcode::Error,
+                correlation_id,
+                Bytes::from("Authentication failed: identity is bound to another tenant"),
+            );
+            let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+            return true;
+        }
+
+        let effective_tenant = if identity.tenant_id != "*" && identity.tenant_id != "default" {
+            identity.tenant_id.clone()
+        } else {
+            client_tenant.unwrap_or_else(|| identity.tenant_id.clone())
+        };
 
         // Check connection quota limit
         if let Err(e) = self
@@ -600,7 +674,7 @@ impl ConnectionHandler {
                         flags.missed_overflow = true;
                     }
 
-                    let resp_payload = serde_json::to_vec(&serde_json::json!({
+                    let resp_payload = json::to_vec(&json::json!({
                         "status": "ok",
                         "session_id": session_id,
                         "epoch": epoch,
@@ -661,7 +735,7 @@ impl ConnectionHandler {
             }) => {
                 self.epoch = epoch;
 
-                let resp_payload = serde_json::to_vec(&serde_json::json!({
+                let resp_payload = json::to_vec(&json::json!({
                     "status": "ok",
                     "session_id": session_id,
                     "resume_token": resume_token,
@@ -810,7 +884,7 @@ impl ConnectionHandler {
                         let _ = self.ctx.event_tx.send(BrokerEvent::PubSubMessage {
                             queue: queue.clone(),
                             topic: topic.clone(),
-                            payload: it,
+                            payload: Bytes::from(it),
                             retain: flags.retain,
                         });
                     }
@@ -818,7 +892,7 @@ impl ConnectionHandler {
                         queue: queue.clone(),
                     });
 
-                    let ack_payload = serde_json::to_vec(&serde_json::json!({
+                    let ack_payload = json::to_vec(&json::json!({
                         "status": "ok",
                         "batch": true,
                         "count": count,
@@ -958,15 +1032,15 @@ impl ConnectionHandler {
                     let delay_dur = Duration::from_millis(target_time.saturating_sub(now_ms));
                     let event_tx = self.ctx.event_tx.clone();
                     let q_name = queue.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(delay_dur).await;
+                    spawn(async move {
+                        sleep(delay_dur).await;
                         let _ = event_tx.send(BrokerEvent::WorkQueueAvailable { queue: q_name });
                     });
                 } else {
                     let _ = self.ctx.event_tx.send(BrokerEvent::PubSubMessage {
                         queue: queue.clone(),
                         topic: topic.clone(),
-                        payload: data.clone(),
+                        payload: Bytes::from(data),
                         retain: flags.retain,
                     });
                     let _ = self.ctx.event_tx.send(BrokerEvent::WorkQueueAvailable {
@@ -974,7 +1048,7 @@ impl ConnectionHandler {
                     });
                 }
 
-                let ack_payload = serde_json::to_vec(&serde_json::json!({
+                let ack_payload = json::to_vec(&json::json!({
                     "status": "ok",
                     "offset": offset,
                     "partition": partition,
@@ -1006,12 +1080,12 @@ impl ConnectionHandler {
                     let _ = self.ctx.event_tx.send(BrokerEvent::PubSubMessage {
                         queue: queue.clone(),
                         topic: topic.clone(),
-                        payload: data.clone(),
+                        payload: Bytes::from(data),
                         retain: flags.retain,
                     });
                 }
 
-                let ack_payload = serde_json::to_vec(&serde_json::json!({
+                let ack_payload = json::to_vec(&json::json!({
                     "status": "ok",
                 }))
                 .unwrap_or_default();
@@ -1132,10 +1206,18 @@ impl ConnectionHandler {
 
         if is_work_queue {
             self.work_queue_subs.insert(queue.clone());
-            self.try_acquire_work_queue_lease(&queue, data_tx).await;
         } else {
             self.subscriptions.insert((queue.clone(), pattern.clone()));
         }
+
+        let sub_ack = StandardFrame::new(
+            StandardOpcode::SubAck,
+            correlation_id,
+            Bytes::from(
+                json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default(),
+            ),
+        );
+        let _ = control_tx.send(AxonFrame::Standard(sub_ack)).await;
 
         // Check if queue is pubsub and has a retained message matching pattern
         {
@@ -1158,15 +1240,6 @@ impl ConnectionHandler {
                 }
             }
         }
-
-        let sub_ack = StandardFrame::new(
-            StandardOpcode::SubAck,
-            correlation_id,
-            Bytes::from(
-                serde_json::to_vec(&serde_json::json!({ "status": "ok" })).unwrap_or_default(),
-            ),
-        );
-        let _ = control_tx.send(AxonFrame::Standard(sub_ack)).await;
 
         // If queue is single consumer work queue, attempt immediate lease
         if is_work_queue {
@@ -1251,7 +1324,7 @@ impl ConnectionHandler {
             StandardOpcode::CmdAck,
             correlation_id,
             Bytes::from(
-                serde_json::to_vec(&serde_json::json!({ "status": "ok" })).unwrap_or_default(),
+                json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default(),
             ),
         );
         let _ = control_tx.send(AxonFrame::Standard(cmd_ack)).await;
@@ -1329,8 +1402,8 @@ impl ConnectionHandler {
             let delay_dur = Duration::from_millis(delay);
             let event_tx = self.ctx.event_tx.clone();
             let q_name = queue.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(delay_dur).await;
+            spawn(async move {
+                sleep(delay_dur).await;
                 let _ = event_tx.send(BrokerEvent::WorkQueueAvailable { queue: q_name });
             });
         } else {
@@ -1344,7 +1417,7 @@ impl ConnectionHandler {
             StandardOpcode::CmdAck,
             correlation_id,
             Bytes::from(
-                serde_json::to_vec(&serde_json::json!({ "status": "ok" })).unwrap_or_default(),
+                json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default(),
             ),
         );
         let _ = control_tx.send(AxonFrame::Standard(cmd_ack)).await;
@@ -1390,7 +1463,7 @@ impl ConnectionHandler {
             StandardOpcode::CmdAck,
             correlation_id,
             Bytes::from(
-                serde_json::to_vec(&serde_json::json!({ "status": "ok" })).unwrap_or_default(),
+                json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default(),
             ),
         );
         let _ = control_tx.send(AxonFrame::Standard(cmd_ack)).await;
@@ -1449,7 +1522,7 @@ impl ConnectionHandler {
             let records = processor
                 .fetch_partition_offset(partition, &group_id, offset, max_count)
                 .unwrap_or_default();
-            let resp_payload = serde_json::to_vec(&records).unwrap_or_default();
+            let resp_payload = json::to_vec(&records).unwrap_or_default();
             let fetch_resp = StandardFrame::new(
                 StandardOpcode::FetchResp,
                 correlation_id,
@@ -1522,7 +1595,7 @@ impl ConnectionHandler {
             StandardOpcode::CmdAck,
             correlation_id,
             Bytes::from(
-                serde_json::to_vec(&serde_json::json!({ "status": "ok" })).unwrap_or_default(),
+                json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default(),
             ),
         );
         let _ = control_tx.send(AxonFrame::Standard(cmd_ack)).await;
@@ -1544,7 +1617,7 @@ impl ConnectionHandler {
             return;
         }
 
-        let admin_req: AdminRequest = match serde_json::from_slice(payload) {
+        let admin_req: AdminRequest = match json::from_slice(payload) {
             Ok(req) => req,
             Err(e) => {
                 let err = StandardFrame::new(
@@ -1659,24 +1732,21 @@ impl ConnectionHandler {
                 }
                 AdminRequest::DeleteQueue { name: scoped_name }
             }
-            AdminRequest::SetAcl {
-                tenant_id,
-                role,
-                permissions,
-                pattern,
-            } => {
+            AdminRequest::PurgeQueue { name } => {
+                let scoped_name = self.scoped_queue(&name);
                 if !is_super_admin {
-                    if tenant_id != self.authenticated_tenant {
-                        let err = StandardFrame::new(
-                            StandardOpcode::Error,
-                            correlation_id,
-                            Bytes::from("Unauthorized: cannot set ACL for another tenant"),
-                        );
-                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
-                        return;
-                    }
                     let acls = self.ctx.state_machine.acls().read().await;
                     if !acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::QueuePurge,
+                        &scoped_name,
+                    ) && !acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::QueueDelete,
+                        &scoped_name,
+                    ) && !acls.is_authorized_tenant(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
                         Permission::TenantAdmin,
@@ -1685,7 +1755,70 @@ impl ConnectionHandler {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
-                            Bytes::from("Unauthorized: tenant admin permission required"),
+                            Bytes::from("Unauthorized: queue purge permission denied"),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                }
+                AdminRequest::PurgeQueue { name: scoped_name }
+            }
+            AdminRequest::ReplayDlq {
+                dlq_name,
+                target_queue,
+                limit,
+            } => {
+                let scoped_dlq = self.scoped_queue(&dlq_name);
+                let scoped_target = self.scoped_queue(&target_queue);
+                if !is_super_admin {
+                    let acls = self.ctx.state_machine.acls().read().await;
+                    if !acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::DlqReplay,
+                        &scoped_dlq,
+                    ) && !acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::TenantAdmin,
+                        "*",
+                    ) {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from("Unauthorized: dlq replay permission denied"),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                }
+                AdminRequest::ReplayDlq {
+                    dlq_name: scoped_dlq,
+                    target_queue: scoped_target,
+                    limit,
+                }
+            }
+            AdminRequest::SetAcl {
+                tenant_id,
+                role,
+                permissions,
+                pattern,
+            } => {
+                if !is_super_admin {
+                    let acls = self.ctx.state_machine.acls().read().await;
+                    if !acls.can_manage_identity(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        &tenant_id,
+                        &role,
+                        &permissions,
+                    ) {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from(
+                                "Unauthorized: insufficient permissions to manage ACL for tenant/role",
+                            ),
                         );
                         let _ = control_tx.send(AxonFrame::Standard(err)).await;
                         return;
@@ -1715,6 +1848,11 @@ impl ConnectionHandler {
                         &self.authenticated_roles,
                         Permission::TenantAdmin,
                         "*",
+                    ) && !acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::UserManage,
+                        "*",
                     ) {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
@@ -1727,10 +1865,70 @@ impl ConnectionHandler {
                 }
                 AdminRequest::DeleteTenantAcl { tenant_id }
             }
-            AdminRequest::ClusterStatus => {
+            AdminRequest::CreateApiKey {
+                name,
+                tenant_id,
+                role,
+                permissions,
+            } => {
+                let effective_target_tenant =
+                    if !is_super_admin && tenant_id == "*" && self.authenticated_tenant != "*" {
+                        self.authenticated_tenant.clone()
+                    } else {
+                        tenant_id
+                    };
                 if !is_super_admin {
                     let acls = self.ctx.state_machine.acls().read().await;
+                    if !acls.can_manage_identity(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        &effective_target_tenant,
+                        &role,
+                        &permissions,
+                    ) {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from(
+                                "Unauthorized: insufficient permissions to create API key for target tenant/role",
+                            ),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                }
+                AdminRequest::CreateApiKey {
+                    name,
+                    tenant_id: effective_target_tenant,
+                    role,
+                    permissions,
+                }
+            }
+            AdminRequest::RevokeApiKey {
+                id_or_name,
+                tenant_id,
+            } => {
+                let effective_tenant_filter = if is_super_admin {
+                    tenant_id
+                } else {
+                    if let Some(ref req_t) = tenant_id
+                        && req_t != &self.authenticated_tenant
+                    {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from("Unauthorized: cannot revoke API key for another tenant"),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                    let acls = self.ctx.state_machine.acls().read().await;
                     if !acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::UserManage,
+                        "*",
+                    ) && !acls.is_authorized_tenant(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
                         Permission::TenantAdmin,
@@ -1739,7 +1937,119 @@ impl ConnectionHandler {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
-                            Bytes::from("Unauthorized: admin permission required"),
+                            Bytes::from("Unauthorized: user:manage permission required"),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                    Some(self.authenticated_tenant.clone())
+                };
+                AdminRequest::RevokeApiKey {
+                    id_or_name,
+                    tenant_id: effective_tenant_filter,
+                }
+            }
+            AdminRequest::CreateUser {
+                name,
+                password,
+                tenant_id,
+                role,
+                permissions,
+            } => {
+                let effective_target_tenant =
+                    if !is_super_admin && tenant_id == "*" && self.authenticated_tenant != "*" {
+                        self.authenticated_tenant.clone()
+                    } else {
+                        tenant_id
+                    };
+                if !is_super_admin {
+                    let acls = self.ctx.state_machine.acls().read().await;
+                    if !acls.can_manage_identity(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        &effective_target_tenant,
+                        &role,
+                        &permissions,
+                    ) {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from(
+                                "Unauthorized: insufficient permissions to create user for target tenant/role",
+                            ),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                }
+                AdminRequest::CreateUser {
+                    name,
+                    password,
+                    tenant_id: effective_target_tenant,
+                    role,
+                    permissions,
+                }
+            }
+            AdminRequest::RemoveUser { name, tenant_id } => {
+                let effective_tenant_filter = if is_super_admin {
+                    tenant_id
+                } else {
+                    if let Some(ref req_t) = tenant_id
+                        && req_t != &self.authenticated_tenant
+                    {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from("Unauthorized: cannot remove user from another tenant"),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                    let acls = self.ctx.state_machine.acls().read().await;
+                    if !acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::UserManage,
+                        "*",
+                    ) && !acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::TenantAdmin,
+                        "*",
+                    ) {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from("Unauthorized: user:manage permission required"),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                    Some(self.authenticated_tenant.clone())
+                };
+                AdminRequest::RemoveUser {
+                    name,
+                    tenant_id: effective_tenant_filter,
+                }
+            }
+            AdminRequest::ClusterStatus => {
+                if !is_super_admin {
+                    let acls = self.ctx.state_machine.acls().read().await;
+                    if !acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::TenantAdmin,
+                        "*",
+                    ) && !acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::StateRead,
+                        "*",
+                    ) {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from("Unauthorized: state read permission required"),
                         );
                         let _ = control_tx.send(AxonFrame::Standard(err)).await;
                         return;
@@ -1763,7 +2073,7 @@ impl ConnectionHandler {
 
         match handle_admin_request(&self.ctx.raft, admin_req).await {
             Ok(resp) => {
-                let resp_bytes = serde_json::to_vec(&resp).unwrap_or_default();
+                let resp_bytes = json::to_vec(&resp).unwrap_or_default();
                 let admin_ok = StandardFrame::new(
                     StandardOpcode::AdminOk,
                     correlation_id,
@@ -1849,7 +2159,7 @@ impl ConnectionHandler {
             let deliver_frame = StandardFrame::new(StandardOpcode::Deliver, 0, deliver_payload);
             let _ = data_tx.send(AxonFrame::Standard(deliver_frame)).await;
         } else {
-            tracing::debug!("try_acquire_work_queue_lease result: {:?}", lease_res);
+            log::debug!("try_acquire_work_queue_lease result: {:?}", lease_res);
         }
     }
 }
@@ -1863,66 +2173,27 @@ fn current_time_ms() -> u64 {
 
 // Payload Parsers & Encoders
 
-#[derive(Deserialize)]
-struct AuthJson {
-    token: String,
-    #[serde(default)]
-    grace_ms: Option<u64>,
-    #[serde(default)]
-    resume_token: Option<String>,
-    #[serde(default)]
-    subject: Option<String>,
-    #[serde(default)]
-    tenant: Option<String>,
-    #[serde(default)]
-    tenant_id: Option<String>,
-}
-
 fn parse_auth_payload(
     payload: &[u8],
     default_grace_ms: u64,
 ) -> (String, u64, Option<String>, Option<String>, Option<String>) {
     if payload.starts_with(b"{")
-        && let Ok(j) = serde_json::from_slice::<AuthJson>(payload)
+        && let Ok(val) = json::from_slice::<json::Value>(payload)
+        && let Some(token) = val["token"].as_str()
     {
-        let tenant = j.tenant.or(j.tenant_id);
-        return (
-            j.token,
-            j.grace_ms.unwrap_or(default_grace_ms),
-            j.resume_token,
-            j.subject,
-            tenant,
-        );
+        let grace_ms = val["grace_ms"].as_u64().unwrap_or(default_grace_ms);
+        let resume_token = val["resume_token"].as_str().map(|s| s.to_string());
+        let subject = val["subject"].as_str().map(|s| s.to_string());
+        let tenant = val["tenant"]
+            .as_str()
+            .or_else(|| val["tenant_id"].as_str())
+            .map(|s| s.to_string());
+        return (token.to_string(), grace_ms, resume_token, subject, tenant);
     }
 
     // Binary / plain string fallback
     let s = String::from_utf8_lossy(payload).trim().to_string();
     (s, default_grace_ms, None, None, None)
-}
-
-#[derive(Deserialize)]
-struct PublishJson {
-    queue: String,
-    #[serde(default)]
-    topic: Option<String>,
-    #[serde(default)]
-    key: Option<String>,
-    #[serde(alias = "data")]
-    payload: serde_json::Value,
-    #[serde(default)]
-    deliver_at_ms: Option<u64>,
-    #[serde(default)]
-    delay_ms: Option<u64>,
-    #[serde(default)]
-    repeat_every_ms: Option<u64>,
-    #[serde(default)]
-    cron: Option<String>,
-    #[serde(default)]
-    job_id: Option<String>,
-    #[serde(default)]
-    priority: Option<u8>,
-    #[serde(default)]
-    partition: Option<usize>,
 }
 
 pub fn parse_cron_to_every_ms(cron: &str) -> Option<u64> {
@@ -2008,29 +2279,40 @@ type ParsedPublish = (
 
 fn parse_publish_payload(payload: &[u8], now_ms: u64) -> Option<ParsedPublish> {
     if payload.starts_with(b"{")
-        && let Ok(j) = serde_json::from_slice::<PublishJson>(payload)
+        && let Ok(val) = json::from_slice::<json::Value>(payload)
+        && let Some(queue) = val["queue"].as_str()
+        && let Some(p_val) = val.get("payload").or_else(|| val.get("data"))
     {
-        let data = match j.payload {
-            serde_json::Value::String(s) => s.into_bytes(),
-            serde_json::Value::Array(arr) => arr
-                .into_iter()
+        let data = match p_val {
+            json::Value::String(s) => s.as_bytes().to_vec(),
+            json::Value::Array(arr) => arr
+                .iter()
                 .filter_map(|v| v.as_u64().map(|b| b as u8))
                 .collect(),
             other => other.to_string().into_bytes(),
         };
-        let deliver_at_ms = j.deliver_at_ms.or_else(|| j.delay_ms.map(|d| now_ms + d));
-        let topic = j.topic.or(j.key).unwrap_or_default();
-        let repeat_every_ms = j
-            .repeat_every_ms
-            .or_else(|| j.cron.as_deref().and_then(parse_cron_to_every_ms));
+        let deliver_at_ms = val["deliver_at_ms"]
+            .as_u64()
+            .or_else(|| val["delay_ms"].as_u64().map(|d| now_ms + d));
+        let topic = val["topic"]
+            .as_str()
+            .or_else(|| val["key"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        let repeat_every_ms = val["repeat_every_ms"]
+            .as_u64()
+            .or_else(|| val["cron"].as_str().and_then(parse_cron_to_every_ms));
+        let job_id = val["job_id"].as_str().map(|s| s.to_string());
+        let priority = val["priority"].as_u64().map(|n| n as u8);
+        let partition = val["partition"].as_u64().map(|n| n as usize);
         return Some((
-            j.queue,
+            queue.to_string(),
             topic,
             data,
             deliver_at_ms,
-            j.job_id,
-            j.priority,
-            j.partition,
+            job_id,
+            priority,
+            partition,
             repeat_every_ms,
         ));
     }
@@ -2062,31 +2344,25 @@ fn parse_publish_payload(payload: &[u8], now_ms: u64) -> Option<ParsedPublish> {
     None
 }
 
-#[derive(Deserialize)]
-struct PublishBatchJson {
-    queue: String,
-    #[serde(default)]
-    topic: Option<String>,
-    items: Vec<serde_json::Value>,
-}
-
 fn parse_publish_batch_payload(payload: &[u8]) -> Option<(String, String, Vec<Vec<u8>>)> {
     if payload.starts_with(b"{")
-        && let Ok(j) = serde_json::from_slice::<PublishBatchJson>(payload)
+        && let Ok(val) = json::from_slice::<json::Value>(payload)
+        && let Some(queue) = val["queue"].as_str()
+        && let Some(items_arr) = val["items"].as_array()
     {
-        let items = j
-            .items
-            .into_iter()
+        let items = items_arr
+            .iter()
             .map(|v| match v {
-                serde_json::Value::String(s) => s.into_bytes(),
-                serde_json::Value::Array(arr) => arr
-                    .into_iter()
+                json::Value::String(s) => s.as_bytes().to_vec(),
+                json::Value::Array(arr) => arr
+                    .iter()
                     .filter_map(|b| b.as_u64().map(|byte| byte as u8))
                     .collect(),
                 other => other.to_string().into_bytes(),
             })
             .collect();
-        return Some((j.queue, j.topic.unwrap_or_default(), items));
+        let topic = val["topic"].as_str().unwrap_or_default().to_string();
+        return Some((queue.to_string(), topic, items));
     }
 
     // Binary format: [queue_len: u16 BE][queue][topic_len: u16 BE][topic][count: u32 BE] + count * [len: u32 BE][payload]
@@ -2124,18 +2400,13 @@ fn parse_publish_batch_payload(payload: &[u8]) -> Option<(String, String, Vec<Ve
     None
 }
 
-#[derive(Deserialize)]
-struct SubscribeJson {
-    queue: String,
-    #[serde(default)]
-    pattern: Option<String>,
-}
-
 fn parse_subscribe_payload(payload: &[u8]) -> Option<(String, String)> {
     if payload.starts_with(b"{")
-        && let Ok(j) = serde_json::from_slice::<SubscribeJson>(payload)
+        && let Ok(val) = json::from_slice::<json::Value>(payload)
+        && let Some(queue) = val["queue"].as_str()
     {
-        return Some((j.queue, j.pattern.unwrap_or_default()));
+        let pattern = val["pattern"].as_str().unwrap_or_default().to_string();
+        return Some((queue.to_string(), pattern));
     }
 
     // Binary format: [queue_len: u16 BE][queue][pattern_len: u16 BE][pattern]
@@ -2168,21 +2439,13 @@ fn parse_subscribe_payload(payload: &[u8]) -> Option<(String, String)> {
     Some((q, pat))
 }
 
-#[derive(Deserialize)]
-struct AckJson {
-    queue: String,
-    message_id: u64,
-    #[serde(default)]
-    max_retries: Option<u32>,
-    #[serde(default)]
-    backoff_ms: Option<u64>,
-}
-
 fn parse_ack_payload(payload: &[u8]) -> Option<(String, u64)> {
     if payload.starts_with(b"{")
-        && let Ok(j) = serde_json::from_slice::<AckJson>(payload)
+        && let Ok(val) = json::from_slice::<json::Value>(payload)
+        && let Some(queue) = val["queue"].as_str()
+        && let Some(message_id) = val["message_id"].as_u64()
     {
-        return Some((j.queue, j.message_id));
+        return Some((queue.to_string(), message_id));
     }
 
     // Binary format: [queue_len: u16 BE][queue][message_id: u64 BE]
@@ -2204,14 +2467,16 @@ fn parse_nack_payload(
     default_max_retries: u32,
 ) -> Option<(String, u64, u32, Option<u64>)> {
     if payload.starts_with(b"{")
-        && let Ok(j) = serde_json::from_slice::<AckJson>(payload)
+        && let Ok(val) = json::from_slice::<json::Value>(payload)
+        && let Some(queue) = val["queue"].as_str()
+        && let Some(message_id) = val["message_id"].as_u64()
     {
-        return Some((
-            j.queue,
-            j.message_id,
-            j.max_retries.unwrap_or(default_max_retries),
-            j.backoff_ms,
-        ));
+        let max_retries = val["max_retries"]
+            .as_u64()
+            .map(|n| n as u32)
+            .unwrap_or(default_max_retries);
+        let backoff_ms = val["backoff_ms"].as_u64();
+        return Some((queue.to_string(), message_id, max_retries, backoff_ms));
     }
 
     if payload.len() >= 10 {
@@ -2232,38 +2497,26 @@ fn parse_nack_payload(
     None
 }
 
-#[derive(Deserialize)]
-struct JobProgressJson {
-    queue: String,
-    message_id: u64,
-    progress: u8,
-    #[serde(default)]
-    data: Option<serde_json::Value>,
-}
-
 fn parse_job_progress_payload(payload: &[u8]) -> Option<(String, u64, u8, Option<Vec<u8>>)> {
     if payload.starts_with(b"{")
-        && let Ok(j) = serde_json::from_slice::<JobProgressJson>(payload)
+        && let Ok(val) = json::from_slice::<json::Value>(payload)
+        && let Some(queue) = val["queue"].as_str()
+        && let Some(message_id) = val["message_id"].as_u64()
+        && let Some(progress) = val["progress"].as_u64()
     {
-        let data_bytes = j.data.map(|v| match v {
-            serde_json::Value::String(s) => s.into_bytes(),
-            other => other.to_string().into_bytes(),
+        let data_bytes = val.get("data").and_then(|v| {
+            if v.is_null() {
+                None
+            } else if let Some(s) = v.as_str() {
+                Some(s.as_bytes().to_vec())
+            } else {
+                Some(v.to_string().into_bytes())
+            }
         });
-        return Some((j.queue, j.message_id, j.progress, data_bytes));
+        return Some((queue.to_string(), message_id, progress as u8, data_bytes));
     }
 
     None
-}
-
-#[derive(Deserialize)]
-struct FetchOffsetJson {
-    queue: String,
-    group_id: String,
-    offset: u64,
-    #[serde(default = "default_fetch_count")]
-    max_count: usize,
-    #[serde(default)]
-    partition: usize,
 }
 
 fn default_fetch_count() -> usize {
@@ -2272,9 +2525,23 @@ fn default_fetch_count() -> usize {
 
 fn parse_fetch_offset_payload(payload: &[u8]) -> Option<(String, String, u64, usize, usize)> {
     if payload.starts_with(b"{")
-        && let Ok(j) = serde_json::from_slice::<FetchOffsetJson>(payload)
+        && let Ok(val) = json::from_slice::<json::Value>(payload)
+        && let Some(queue) = val["queue"].as_str()
+        && let Some(group_id) = val["group_id"].as_str()
+        && let Some(offset) = val["offset"].as_u64()
     {
-        return Some((j.queue, j.group_id, j.offset, j.max_count, j.partition));
+        let max_count = val["max_count"]
+            .as_u64()
+            .map(|n| n as usize)
+            .unwrap_or_else(default_fetch_count);
+        let partition = val["partition"].as_u64().map(|n| n as usize).unwrap_or(0);
+        return Some((
+            queue.to_string(),
+            group_id.to_string(),
+            offset,
+            max_count,
+            partition,
+        ));
     }
 
     // Binary format: [queue_len: u16 BE][queue][group_len: u16 BE][group][offset: u64 BE][max_count: u32 BE][optional partition: u32 BE]
@@ -2311,20 +2578,15 @@ fn parse_fetch_offset_payload(payload: &[u8]) -> Option<(String, String, u64, us
     None
 }
 
-#[derive(Deserialize)]
-struct CommitOffsetJson {
-    queue: String,
-    group_id: String,
-    offset: u64,
-    #[serde(default)]
-    partition: usize,
-}
-
 fn parse_commit_offset_payload(payload: &[u8]) -> Option<(String, String, u64, usize)> {
     if payload.starts_with(b"{")
-        && let Ok(j) = serde_json::from_slice::<CommitOffsetJson>(payload)
+        && let Ok(val) = json::from_slice::<json::Value>(payload)
+        && let Some(queue) = val["queue"].as_str()
+        && let Some(group_id) = val["group_id"].as_str()
+        && let Some(offset) = val["offset"].as_u64()
     {
-        return Some((j.queue, j.group_id, j.offset, j.partition));
+        let partition = val["partition"].as_u64().map(|n| n as usize).unwrap_or(0);
+        return Some((queue.to_string(), group_id.to_string(), offset, partition));
     }
 
     // Binary format: [queue_len: u16 BE][queue][group_len: u16 BE][group][offset: u64 BE][optional partition: u32 BE]

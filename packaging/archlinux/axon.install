@@ -17,7 +17,12 @@ post_upgrade() {
 pre_remove() {
     if systemctl is-active --quiet axon 2>/dev/null; then
         echo ":: Draining Axon broker before removal..."
-        curl -s -X POST http://127.0.0.1:8886/admin/drain 2>/dev/null || true
+        ADMIN_TOKEN=$(grep -E '^[[:space:]]*admin_token[[:space:]]*=' /etc/axon/axon.toml 2>/dev/null | sed -E 's/.*=[[:space:]]*["'"'"']?([^"'"'"']*)["'"'"']?.*/\1/' || true)
+        if [ -n "$ADMIN_TOKEN" ]; then
+            curl -s -X POST -H "X-Axon-Admin-Token: $ADMIN_TOKEN" http://127.0.0.1:8886/admin/drain 2>/dev/null || true
+        else
+            curl -s -X POST http://127.0.0.1:8886/admin/drain 2>/dev/null || true
+        fi
         systemctl stop axon || true
         systemctl disable axon || true
     fi

@@ -1,10 +1,12 @@
 pub mod leader_timers;
+pub mod multi_raft;
 pub mod network;
 pub mod sharding;
 pub mod state_machine;
 pub mod types;
 
 pub use leader_timers::LeaderTimerLoop;
+pub use multi_raft::{DEFAULT_RAFT_GROUPS, MultiRaftNetworkHub, MultiRaftNode};
 pub use network::{MeshNetwork, MeshNetworkFactory, MeshNetworkHub};
 pub use sharding::{
     DEFAULT_CLUSTER_SHARDS, DEFAULT_STREAM_PARTITIONS, ShardPlacement, ShardTopology,
@@ -16,14 +18,14 @@ pub use state_machine::{
 pub use types::{MeshCommand, MeshResponse, MeshTypeConfig};
 
 pub async fn write_or_forward(
-    raft: &openraft::Raft<MeshTypeConfig>,
+    raft: &webergency_stack_core::consensus::Raft<MeshTypeConfig>,
     hub: &MeshNetworkHub,
     cmd: MeshCommand,
 ) -> Result<MeshResponse, String> {
     match raft.client_write(cmd.clone()).await {
         Ok(resp) => Ok(resp.response().clone()),
-        Err(openraft::error::RaftError::APIError(
-            openraft::error::ClientWriteError::ForwardToLeader(f),
+        Err(webergency_stack_core::consensus::error::RaftError::APIError(
+            webergency_stack_core::consensus::error::ClientWriteError::ForwardToLeader(f),
         )) => {
             if let Some(leader_id) = f.leader_id {
                 if let Some(leader_raft) = hub.get(leader_id).await {

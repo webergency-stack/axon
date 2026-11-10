@@ -1,4 +1,4 @@
-use bytes::Bytes;
+use axon_protocol::bytes::Bytes;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -163,7 +163,7 @@ impl Segment {
         header[20..24].copy_from_slice(&payload_len.to_be_bytes());
 
         // CRC32 over header[4..24] (offset, timestamp, payload_len) + payload
-        let mut hasher = crc32fast::Hasher::new();
+        let mut hasher = webergency_stack_core::codec::crc32::Hasher::new();
         hasher.update(&header[4..24]);
         hasher.update(&record.payload);
         let crc = hasher.finalize();
@@ -228,7 +228,7 @@ impl Segment {
             header[12..20].copy_from_slice(&record.timestamp.to_be_bytes());
             header[20..24].copy_from_slice(&payload_len.to_be_bytes());
 
-            let mut hasher = crc32fast::Hasher::new();
+            let mut hasher = webergency_stack_core::codec::crc32::Hasher::new();
             hasher.update(&header[4..24]);
             hasher.update(&record.payload);
             let crc = hasher.finalize();
@@ -294,7 +294,7 @@ impl Segment {
 
             if actual_len == payload_len {
                 let payload_slice = &combined[RECORD_HEADER_LEN..];
-                let mut hasher = crc32fast::Hasher::new();
+                let mut hasher = webergency_stack_core::codec::crc32::Hasher::new();
                 hasher.update(&header[4..24]);
                 hasher.update(payload_slice);
                 let computed_crc = hasher.finalize();
@@ -361,7 +361,7 @@ impl Segment {
             file.read_exact(&mut payload_buf)?;
         }
 
-        let mut hasher = crc32fast::Hasher::new();
+        let mut hasher = webergency_stack_core::codec::crc32::Hasher::new();
         hasher.update(&header[4..24]);
         hasher.update(&payload_buf);
         let computed_crc = hasher.finalize();
@@ -381,6 +381,85 @@ impl Segment {
             timestamp,
             payload: Bytes::from(payload_buf),
         })
+    }
+
+    /// Reads a contiguous span of `expected_count` records starting at `start_pos` spanning `total_bytes`
+    /// in a single positional `pread` (`read_exact_at`) syscall and zero-copy slices payloads from a shared `Bytes` buffer.
+    pub fn read_contiguous_batch(
+        &self,
+        start_pos: u64,
+        total_bytes: usize,
+        expected_count: usize,
+    ) -> Result<Vec<Record>, AxonStorageError> {
+        let mut raw = vec![0u8; total_bytes];
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.read_exact_at(&mut raw, start_pos)?;
+        }
+
+        #[cfg(not(unix))]
+        {
+            let mut file = &self.file;
+            file.seek(SeekFrom::Start(start_pos))?;
+            file.read_exact(&mut raw)?;
+        }
+
+        let shared_bytes = Bytes::from(raw);
+        let mut records = Vec::with_capacity(expected_count);
+        let mut cursor = 0usize;
+
+        while cursor + RECORD_HEADER_LEN <= total_bytes && records.len() < expected_count {
+            let header = &shared_bytes[cursor..cursor + RECORD_HEADER_LEN];
+            let magic = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+            if magic != WAL_MAGIC {
+                return Err(AxonStorageError::CorruptRecord {
+                    offset: 0,
+                    reason: format!("Invalid WAL magic 0x{:08X}", magic),
+                });
+            }
+
+            let offset = u64::from_be_bytes(header[4..12].try_into().unwrap());
+            let timestamp = u64::from_be_bytes(header[12..20].try_into().unwrap());
+            let payload_len = u32::from_be_bytes(header[20..24].try_into().unwrap()) as usize;
+            let expected_crc = u32::from_be_bytes(header[24..28].try_into().unwrap());
+
+            let payload_start = cursor + RECORD_HEADER_LEN;
+            let payload_end = payload_start + payload_len;
+            if payload_end > total_bytes {
+                return Err(AxonStorageError::CorruptRecord {
+                    offset,
+                    reason: "Truncated contiguous batch record".to_string(),
+                });
+            }
+
+            let payload_slice = &shared_bytes[payload_start..payload_end];
+            let mut hasher = webergency_stack_core::codec::crc32::Hasher::new();
+            hasher.update(&header[4..24]);
+            hasher.update(payload_slice);
+            let computed_crc = hasher.finalize();
+
+            if expected_crc != computed_crc {
+                return Err(AxonStorageError::CorruptRecord {
+                    offset,
+                    reason: format!(
+                        "CRC mismatch: expected 0x{:08X}, computed 0x{:08X}",
+                        expected_crc, computed_crc
+                    ),
+                });
+            }
+
+            records.push(Record {
+                offset,
+                timestamp,
+                payload: shared_bytes.slice(payload_start..payload_end),
+            });
+
+            cursor = payload_end;
+        }
+
+        Ok(records)
     }
 
     /// Scans the segment file from beginning to end, recovering valid records.
@@ -488,7 +567,7 @@ impl Segment {
                 return Err(AxonStorageError::from(e));
             }
 
-            let mut hasher = crc32fast::Hasher::new();
+            let mut hasher = webergency_stack_core::codec::crc32::Hasher::new();
             hasher.update(&header[4..24]);
             hasher.update(&payload_buf);
             let computed_crc = hasher.finalize();

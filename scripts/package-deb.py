@@ -37,7 +37,11 @@ def create_tar_gz_bytes(file_entries):
             ti.mode = mode
             ti.mtime = 1730000000
 
-            if is_file:
+            if entry.get("link_target"):
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = entry["link_target"]
+                tar.addfile(ti)
+            elif is_file:
                 if isinstance(entry["data"], (bytes, bytearray)):
                     content = entry["data"]
                     ti.size = len(content)
@@ -124,6 +128,7 @@ def build_deb(arch, bin_dir, output_dir):
 
     if os.path.exists(cli_bin):
         data_entries.append({ "name": "./usr/local/bin/axon-cli", "data": cli_bin, "mode": 0o755, "is_file": True })
+        data_entries.append({ "name": "./usr/local/bin/axon", "link_target": "axon-cli", "mode": 0o755, "is_file": False })
 
     data_tar_gz = create_tar_gz_bytes(data_entries)
 

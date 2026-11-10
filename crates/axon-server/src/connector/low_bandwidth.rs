@@ -1,6 +1,8 @@
 use std::net::SocketAddr;
-use tokio::net::TcpListener;
-use tokio_util::sync::CancellationToken;
+use axon_protocol::log;
+use axon_protocol::sync::CancellationToken;
+use webergency_stack_core::net::TcpListener;
+use webergency_stack_core::rt::{select, spawn};
 
 use crate::config::LowBandwidthConfig;
 use crate::connector::connection::{ConnectionContext, ConnectionHandler};
@@ -8,7 +10,7 @@ use crate::connector::connection::{ConnectionContext, ConnectionHandler};
 pub struct LowBandwidthConnector {
     config: LowBandwidthConfig,
     context: ConnectionContext,
-    tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    tls_acceptor: Option<crate::tls::TlsAcceptor>,
 }
 
 impl LowBandwidthConnector {
@@ -20,7 +22,7 @@ impl LowBandwidthConnector {
         }
     }
 
-    pub fn with_tls(mut self, tls_acceptor: Option<tokio_rustls::TlsAcceptor>) -> Self {
+    pub fn with_tls(mut self, tls_acceptor: Option<crate::tls::TlsAcceptor>) -> Self {
         self.tls_acceptor = tls_acceptor;
         self
     }
@@ -29,27 +31,27 @@ impl LowBandwidthConnector {
         &self,
         cancel_token: CancellationToken,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let listener = TcpListener::bind(&self.config.listen_addr).await?;
-        tracing::info!(
+        let listener = TcpListener::bind(&self.config.listen_addr)?;
+        log::info!(
             "LowBandwidth connector listening on {}",
             self.config.listen_addr
         );
 
         loop {
-            tokio::select! {
+            select! {
                 _ = cancel_token.cancelled() => {
-                    tracing::info!("LowBandwidth connector shutting down");
+                    log::info!("LowBandwidth connector shutting down");
                     break;
-                }
+                },
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, addr)) => {
-                            tracing::debug!("LowBandwidth accepted connection from {}", addr);
+                            log::debug!("LowBandwidth accepted connection from {}", addr);
                             let handler = ConnectionHandler::new(self.context.clone());
                             let max_frame = self.config.max_frame_size;
                             let nodelay = self.config.tcp_nodelay;
                             let tls = self.tls_acceptor.clone();
-                            tokio::spawn(async move {
+                            spawn(async move {
                                 if nodelay {
                                     let _ = stream.set_nodelay(true);
                                 }
@@ -58,12 +60,12 @@ impl LowBandwidthConnector {
                                         let _ = handler.run_stream(tls_stream, max_frame).await;
                                     }
                                 } else if let Err(e) = handler.run(stream, max_frame, false).await {
-                                    tracing::debug!("Connection from {} closed: {}", addr, e);
+                                    log::debug!("Connection from {} closed: {}", addr, e);
                                 }
                             });
                         }
                         Err(e) => {
-                            tracing::warn!("LowBandwidth accept error: {}", e);
+                            log::warn!("LowBandwidth accept error: {}", e);
                         }
                     }
                 }
@@ -74,7 +76,7 @@ impl LowBandwidthConnector {
     }
 
     pub async fn local_addr(&self) -> Result<SocketAddr, std::io::Error> {
-        let listener = TcpListener::bind(&self.config.listen_addr).await?;
+        let listener = TcpListener::bind(&self.config.listen_addr)?;
         listener.local_addr()
     }
 }

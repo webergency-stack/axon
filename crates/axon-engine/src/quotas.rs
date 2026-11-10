@@ -1,34 +1,79 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::time::Instant;
-use thiserror::Error;
+use axon_protocol::json::{CodecError, FromJson, ToJson, Value, json};
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum QuotaError {
-    #[error("Tenant '{tenant}' connection limit exceeded (max: {max})")]
     ConnectionLimitExceeded { tenant: String, max: usize },
-    #[error("Tenant '{tenant}' publish rate limit exceeded (max: {max_bytes_per_sec} B/s)")]
     RateLimitExceeded {
         tenant: String,
         max_bytes_per_sec: u64,
     },
-    #[error("Tenant '{tenant}' storage quota exceeded (max: {max_bytes} B)")]
     StorageQuotaExceeded { tenant: String, max_bytes: usize },
-    #[error("Tenant '{tenant}' maximum queue limit reached (max: {max})")]
     QueueLimitReached { tenant: String, max: usize },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+impl fmt::Display for QuotaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ConnectionLimitExceeded { tenant, max } => write!(
+                f,
+                "Tenant '{tenant}' connection limit exceeded (max: {max})"
+            ),
+            Self::RateLimitExceeded {
+                tenant,
+                max_bytes_per_sec,
+            } => write!(
+                f,
+                "Tenant '{tenant}' publish rate limit exceeded (max: {max_bytes_per_sec} B/s)"
+            ),
+            Self::StorageQuotaExceeded { tenant, max_bytes } => write!(
+                f,
+                "Tenant '{tenant}' storage quota exceeded (max: {max_bytes} B)"
+            ),
+            Self::QueueLimitReached { tenant, max } => write!(
+                f,
+                "Tenant '{tenant}' maximum queue limit reached (max: {max})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for QuotaError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TenantQuotas {
-    #[serde(default = "default_max_queues")]
     pub max_queues: usize,
-    #[serde(default = "default_max_storage_bytes")]
     pub max_storage_bytes: usize,
-    #[serde(default = "default_max_rate")]
     pub max_publish_rate_bytes_per_sec: u64,
-    #[serde(default = "default_max_connections")]
     pub max_connections: usize,
-    #[serde(default = "default_max_inflight")]
     pub max_inflight_leases: usize,
+}
+
+impl ToJson for TenantQuotas {
+    fn to_json(&self) -> Value {
+        json!({
+            "max_queues": self.max_queues,
+            "max_storage_bytes": self.max_storage_bytes,
+            "max_publish_rate_bytes_per_sec": self.max_publish_rate_bytes_per_sec,
+            "max_connections": self.max_connections,
+            "max_inflight_leases": self.max_inflight_leases,
+        })
+    }
+}
+
+impl FromJson for TenantQuotas {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            max_queues: val.get_as_or("max_queues", default_max_queues()),
+            max_storage_bytes: val.get_as_or("max_storage_bytes", default_max_storage_bytes()),
+            max_publish_rate_bytes_per_sec: val
+                .get_as_or("max_publish_rate_bytes_per_sec", default_max_rate()),
+            max_connections: val.get_as_or("max_connections", default_max_connections()),
+            max_inflight_leases: val.get_as_or("max_inflight_leases", default_max_inflight()),
+        })
+    }
 }
 
 fn default_max_queues() -> usize {
@@ -250,8 +295,60 @@ impl QuotaManager {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone)]
 pub struct QuotaSnapshot {
     pub quotas: Vec<(String, TenantQuotas)>,
     pub storage_usage: Vec<(String, usize)>,
+}
+
+impl ToJson for QuotaSnapshot {
+    fn to_json(&self) -> Value {
+        let quotas_arr: Vec<Value> = self
+            .quotas
+            .iter()
+            .map(|(k, v)| json!([k, v]))
+            .collect();
+        let storage_arr: Vec<Value> = self
+            .storage_usage
+            .iter()
+            .map(|(k, v)| json!([k, v]))
+            .collect();
+        json!({
+            "quotas": Value::Array(quotas_arr),
+            "storage_usage": Value::Array(storage_arr),
+        })
+    }
+}
+
+impl FromJson for QuotaSnapshot {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        let mut quotas = Vec::new();
+        if let Some(Value::Array(arr)) = val.get("quotas") {
+            for item in arr {
+                let Value::Array(pair) = item else {
+                    return Err(CodecError::message("expected [k, v] in quotas"));
+                };
+                if pair.len() != 2 {
+                    return Err(CodecError::message("expected [k, v] of len 2 in quotas"));
+                }
+                quotas.push((String::from_json(&pair[0])?, TenantQuotas::from_json(&pair[1])?));
+            }
+        }
+        let mut storage_usage = Vec::new();
+        if let Some(Value::Array(arr)) = val.get("storage_usage") {
+            for item in arr {
+                let Value::Array(pair) = item else {
+                    return Err(CodecError::message("expected [k, v] in storage_usage"));
+                };
+                if pair.len() != 2 {
+                    return Err(CodecError::message("expected [k, v] of len 2 in storage_usage"));
+                }
+                storage_usage.push((String::from_json(&pair[0])?, usize::from_json(&pair[1])?));
+            }
+        }
+        Ok(Self {
+            quotas,
+            storage_usage,
+        })
+    }
 }

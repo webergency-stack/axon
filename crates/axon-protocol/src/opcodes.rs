@@ -1,4 +1,6 @@
-use serde::{Deserialize, Serialize};
+use webergency_stack_core::codec::{FromJson, ToJson, Value};
+use webergency_stack_core::error::CodecError;
+use webergency_stack_core::json;
 
 pub const MAGIC: u16 = 0xA801;
 pub const PROTOCOL_VERSION: u8 = 0x01;
@@ -115,7 +117,7 @@ pub mod capabilities {
         | CAP_DRAIN_AWARE;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakeRequest {
     pub client_name: String,
     pub client_version: String,
@@ -124,12 +126,59 @@ pub struct HandshakeRequest {
     pub capabilities: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl ToJson for HandshakeRequest {
+    fn to_json(&self) -> Value {
+        json!({
+            "client_name": self.client_name,
+            "client_version": self.client_version,
+            "min_protocol_version": self.min_protocol_version,
+            "max_protocol_version": self.max_protocol_version,
+            "capabilities": self.capabilities,
+        })
+    }
+}
+
+impl FromJson for HandshakeRequest {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            client_name: val.get_as::<String>("client_name")?,
+            client_version: val.get_as::<String>("client_version")?,
+            min_protocol_version: val.get_as::<u8>("min_protocol_version")?,
+            max_protocol_version: val.get_as::<u8>("max_protocol_version")?,
+            capabilities: val.get_as::<u64>("capabilities")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakeResponse {
     pub server_name: String,
     pub server_version: String,
     pub selected_version: u8,
     pub capabilities: u64,
-    #[serde(default)]
     pub deprecation_warnings: Vec<String>,
+}
+
+impl ToJson for HandshakeResponse {
+    fn to_json(&self) -> Value {
+        json!({
+            "server_name": self.server_name,
+            "server_version": self.server_version,
+            "selected_version": self.selected_version,
+            "capabilities": self.capabilities,
+            "deprecation_warnings": self.deprecation_warnings,
+        })
+    }
+}
+
+impl FromJson for HandshakeResponse {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            server_name: val.get_as::<String>("server_name")?,
+            server_version: val.get_as::<String>("server_version")?,
+            selected_version: val.get_as::<u8>("selected_version")?,
+            capabilities: val.get_as::<u64>("capabilities")?,
+            deprecation_warnings: val.get_or_default::<Vec<String>>("deprecation_warnings"),
+        })
+    }
 }

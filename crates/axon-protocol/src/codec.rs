@@ -1,6 +1,10 @@
-use bytes::{Buf, BufMut, BytesMut};
-use tokio_util::codec::{Decoder, Encoder};
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
 
+use webergency_stack_core::codec::crc32::crc32;
+
+use crate::bytes::BytesMut;
 use crate::error::AxonCodecError;
 use crate::frame::{AxonFrame, CompactFrame, FrameFlags, StandardFrame};
 use crate::opcodes::{
@@ -9,6 +13,253 @@ use crate::opcodes::{
 };
 
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MB
+
+/// Zero-dependency frame decoder trait.
+pub trait Decoder {
+    type Item;
+    type Error: From<io::Error>;
+
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error>;
+}
+
+/// Zero-dependency frame encoder trait.
+pub trait Encoder<Item> {
+    type Error: From<io::Error>;
+
+    fn encode(&mut self, item: Item, dst: &mut BytesMut) -> Result<(), Self::Error>;
+}
+
+/// Async transport stream abstraction for `Framed`.
+pub trait AsyncStream: Sized + Send + 'static {
+    fn read<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>>;
+
+    fn write_all<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+
+    fn flush<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+
+    fn split_io(self) -> (Self, Self);
+}
+
+impl AsyncStream for webergency_stack_core::net::TcpStream {
+    fn read<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+        Box::pin(async move { webergency_stack_core::net::TcpStream::read(self, buf).await })
+    }
+
+    fn write_all<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move { webergency_stack_core::net::TcpStream::write_all(self, buf).await })
+    }
+
+    fn flush<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move { webergency_stack_core::net::TcpStream::flush(self).await })
+    }
+
+    fn split_io(self) -> (Self, Self) {
+        let cloned = self
+            .try_clone()
+            .expect("Failed to clone TcpStream for full-duplex split");
+        (self, cloned)
+    }
+}
+
+/// Write half of a split `Framed` transport.
+pub struct FramedWrite<S, C> {
+    stream: S,
+    codec: C,
+    write_buf: BytesMut,
+}
+
+impl<S: AsyncStream, C> FramedWrite<S, C> {
+    pub async fn feed<I>(&mut self, item: I) -> Result<(), C::Error>
+    where
+        C: Encoder<I>,
+    {
+        self.codec.encode(item, &mut self.write_buf)
+    }
+
+    pub async fn flush<I>(&mut self) -> Result<(), C::Error>
+    where
+        C: Encoder<I>,
+    {
+        if !self.write_buf.is_empty() {
+            self.stream.write_all(&self.write_buf).await?;
+            self.write_buf.clear();
+        }
+        self.stream.flush().await?;
+        Ok(())
+    }
+
+    pub async fn send<I>(&mut self, item: I) -> Result<(), C::Error>
+    where
+        C: Encoder<I>,
+    {
+        self.codec.encode(item, &mut self.write_buf)?;
+        if !self.write_buf.is_empty() {
+            self.stream.write_all(&self.write_buf).await?;
+            self.write_buf.clear();
+        }
+        self.stream.flush().await?;
+        Ok(())
+    }
+}
+
+/// Read half of a split `Framed` transport.
+pub struct FramedRead<S, C> {
+    stream: S,
+    codec: C,
+    read_buf: BytesMut,
+}
+
+impl<S: AsyncStream, C: Decoder> FramedRead<S, C> {
+    pub async fn next(&mut self) -> Option<Result<C::Item, C::Error>> {
+        loop {
+            match self.codec.decode(&mut self.read_buf) {
+                Ok(Some(item)) => return Some(Ok(item)),
+                Ok(None) => {}
+                Err(e) => return Some(Err(e)),
+            }
+
+            let mut temp = [0u8; 8192];
+            match self.stream.read(&mut temp).await {
+                Ok(0) => {
+                    if self.read_buf.is_empty() {
+                        return None;
+                    }
+                    match self.codec.decode(&mut self.read_buf) {
+                        Ok(Some(item)) => return Some(Ok(item)),
+                        Ok(None) => {
+                            self.read_buf.clear();
+                            return None;
+                        }
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                Ok(n) => {
+                    self.read_buf.extend_from_slice(&temp[..n]);
+                }
+                Err(e) => return Some(Err(e.into())),
+            }
+        }
+    }
+}
+
+/// Full-duplex framed transport combining an `AsyncStream` and a `Decoder` + `Encoder`.
+pub struct Framed<S, C> {
+    stream: S,
+    codec: C,
+    read_buf: BytesMut,
+    write_buf: BytesMut,
+}
+
+impl<S, C> Framed<S, C> {
+    pub fn new(stream: S, codec: C) -> Self {
+        Self {
+            stream,
+            codec,
+            read_buf: BytesMut::with_capacity(8192),
+            write_buf: BytesMut::with_capacity(8192),
+        }
+    }
+
+    pub fn into_inner(self) -> S {
+        self.stream
+    }
+}
+
+impl<S: AsyncStream, C: Clone> Framed<S, C> {
+    pub fn split(self) -> (FramedWrite<S, C>, FramedRead<S, C>) {
+        let (write_stream, read_stream) = self.stream.split_io();
+        let writer = FramedWrite {
+            stream: write_stream,
+            codec: self.codec.clone(),
+            write_buf: self.write_buf,
+        };
+        let reader = FramedRead {
+            stream: read_stream,
+            codec: self.codec,
+            read_buf: self.read_buf,
+        };
+        (writer, reader)
+    }
+}
+
+impl<S: AsyncStream, C: Decoder> Framed<S, C> {
+    pub async fn next(&mut self) -> Option<Result<C::Item, C::Error>> {
+        loop {
+            match self.codec.decode(&mut self.read_buf) {
+                Ok(Some(item)) => return Some(Ok(item)),
+                Ok(None) => {}
+                Err(e) => return Some(Err(e)),
+            }
+
+            let mut temp = [0u8; 8192];
+            match self.stream.read(&mut temp).await {
+                Ok(0) => {
+                    if self.read_buf.is_empty() {
+                        return None;
+                    }
+                    match self.codec.decode(&mut self.read_buf) {
+                        Ok(Some(item)) => return Some(Ok(item)),
+                        Ok(None) => {
+                            self.read_buf.clear();
+                            return None;
+                        }
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                Ok(n) => {
+                    self.read_buf.extend_from_slice(&temp[..n]);
+                }
+                Err(e) => return Some(Err(e.into())),
+            }
+        }
+    }
+}
+
+impl<S: AsyncStream, C> Framed<S, C> {
+    pub async fn feed<I>(&mut self, item: I) -> Result<(), C::Error>
+    where
+        C: Encoder<I>,
+    {
+        self.codec.encode(item, &mut self.write_buf)
+    }
+
+    pub async fn flush<I>(&mut self) -> Result<(), C::Error>
+    where
+        C: Encoder<I>,
+    {
+        if !self.write_buf.is_empty() {
+            self.stream.write_all(&self.write_buf).await?;
+            self.write_buf.clear();
+        }
+        self.stream.flush().await?;
+        Ok(())
+    }
+
+    pub async fn send<I>(&mut self, item: I) -> Result<(), C::Error>
+    where
+        C: Encoder<I>,
+    {
+        self.codec.encode(item, &mut self.write_buf)?;
+        if !self.write_buf.is_empty() {
+            self.stream.write_all(&self.write_buf).await?;
+            self.write_buf.clear();
+        }
+        self.stream.flush().await?;
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AxonFrameCodec {
@@ -72,8 +323,8 @@ impl Decoder for AxonFrameCodec {
         }
 
         let version = src[2];
-        if version < crate::opcodes::MIN_PROTOCOL_VERSION
-            || version > crate::opcodes::MAX_PROTOCOL_VERSION
+        if !(crate::opcodes::MIN_PROTOCOL_VERSION..=crate::opcodes::MAX_PROTOCOL_VERSION)
+            .contains(&version)
         {
             return Err(AxonCodecError::UnsupportedVersion(version));
         }
@@ -89,7 +340,7 @@ impl Decoder for AxonFrameCodec {
         let payload_len = u32::from_be_bytes([src[10], src[11], src[12], src[13]]) as usize;
         let expected_header_crc = u16::from_be_bytes([src[14], src[15]]);
 
-        let computed_header_crc = (crc32fast::hash(&src[0..14]) & 0xFFFF) as u16;
+        let computed_header_crc = (crc32(&src[0..14]) & 0xFFFF) as u16;
         if expected_header_crc != computed_header_crc {
             return Err(AxonCodecError::InvalidHeaderChecksum {
                 expected: expected_header_crc,
@@ -125,7 +376,7 @@ impl Decoder for AxonFrameCodec {
                 raw_payload[data_len + 2],
                 raw_payload[data_len + 3],
             ]);
-            let computed_payload_crc = crc32fast::hash(&data);
+            let computed_payload_crc = crc32(&data);
             if expected_payload_crc != computed_payload_crc {
                 return Err(AxonCodecError::InvalidPayloadChecksum {
                     expected: expected_payload_crc,
@@ -186,14 +437,14 @@ impl Encoder<AxonFrame> for AxonFrameCodec {
                 header[6..10].copy_from_slice(&standard.correlation_id.to_be_bytes());
                 header[10..14].copy_from_slice(&(payload_len as u32).to_be_bytes());
 
-                let header_crc = (crc32fast::hash(&header[0..14]) & 0xFFFF) as u16;
+                let header_crc = (crc32(&header[0..14]) & 0xFFFF) as u16;
                 header[14..16].copy_from_slice(&header_crc.to_be_bytes());
 
                 dst.extend_from_slice(&header);
                 dst.extend_from_slice(&standard.payload);
 
                 if standard.flags.integrity_crc32 {
-                    let payload_crc = crc32fast::hash(&standard.payload);
+                    let payload_crc = crc32(&standard.payload);
                     dst.put_u32(payload_crc);
                 }
 

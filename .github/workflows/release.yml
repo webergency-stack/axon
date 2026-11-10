@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            platform: linux-x86_64
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            platform: linux-aarch64
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            platform: darwin-x86_64
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            platform: darwin-aarch64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Checkout sibling webergency-stack/core
+        uses: actions/checkout@v4
+        with:
+          repository: webergency-stack/core
+          path: .core-checkout
+
+      - name: Place sibling core at ../core
+        run: |
+          rm -rf ../core
+          mv .core-checkout ../core
+
+      - name: Install Linux ARM64 cross-compilation toolchain
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binaries
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --workspace --target ${{ matrix.target }}
+
+      - name: Package release archive
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME:-v0.1.0}"
+          STAGE_DIR="dist/axon-${VERSION}-${{ matrix.target }}"
+          mkdir -p "${STAGE_DIR}/packaging" "${STAGE_DIR}/scripts"
+          for bin in axon-server axon-cli; do
+            if [ -f "target/${{ matrix.target }}/release/${bin}" ]; then
+              cp "target/${{ matrix.target }}/release/${bin}" "${STAGE_DIR}/"
+            fi
+          done
+          cp packaging/axon.service "${STAGE_DIR}/packaging/axon.service"
+          cp scripts/install.sh "${STAGE_DIR}/scripts/install.sh"
+          chmod +x "${STAGE_DIR}/scripts/install.sh"
+          tar -C dist -czf "dist/axon-${VERSION}-${{ matrix.target }}.tar.gz" "axon-${VERSION}-${{ matrix.target }}"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/*.tar.gz
+            artifacts/SHA256SUMS
+          generate_release_notes: true

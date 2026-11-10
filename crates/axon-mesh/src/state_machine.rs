@@ -1,22 +1,29 @@
 use std::io::Cursor;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use webergency_stack_core::rt::AsyncRwLock as RwLock;
 
-use bytes::Bytes;
-use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine, Snapshot, SnapshotMeta};
-use openraft::{EntryPayload, LogId, RaftLogId, StorageError, StoredMembership};
+use axon_protocol::bytes::Bytes;
+use axon_protocol::json::{CodecError, FromJson, ToJson, Value, json};
+use webergency_stack_core::codec::ConfigValue;
+use webergency_stack_core::consensus::storage::{
+    RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine, Snapshot, SnapshotMeta,
+};
+use webergency_stack_core::consensus::{
+    BasicNode, Entry, EntryPayload, LogId, RaftLogId, StorageError, StoredMembership,
+};
 
 use axon_engine::processor::pubsub::OverflowPolicy;
 use axon_engine::{
-    AclEngine, AclRule, AclSnapshot, Permission, QueueConfig, QueueRouter, QueueRouterSnapshot,
-    QueueType, QuotaManager, QuotaSnapshot, SessionRegistry, SessionRegistrySnapshot,
+    AclEngine, AclRule, AclSnapshot, AxonApiKeyEntry, AxonUserEntry, Permission, QueueConfig,
+    QueueRouter, QueueRouterSnapshot, QueueType, QuotaManager, QuotaSnapshot, SessionRegistry,
+    SessionRegistrySnapshot,
 };
 
 use crate::types::{MeshCommand, MeshResponse, MeshTypeConfig};
 
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone)]
 pub struct SnapshotEnvelope {
     pub schema_version: u32,
     pub app_version: String,
@@ -24,7 +31,29 @@ pub struct SnapshotEnvelope {
     pub snapshot: AxonFullSnapshot,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+impl ToJson for SnapshotEnvelope {
+    fn to_json(&self) -> Value {
+        json!({
+            "schema_version": self.schema_version,
+            "app_version": self.app_version,
+            "created_at_ms": self.created_at_ms,
+            "snapshot": self.snapshot,
+        })
+    }
+}
+
+impl FromJson for SnapshotEnvelope {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            schema_version: val.get_as("schema_version")?,
+            app_version: val.get_as("app_version")?,
+            created_at_ms: val.get_as("created_at_ms")?,
+            snapshot: val.get_as("snapshot")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct AxonFullSnapshot {
     pub version: u32,
     pub router: QueueRouterSnapshot,
@@ -33,11 +62,35 @@ pub struct AxonFullSnapshot {
     pub quotas: QuotaSnapshot,
 }
 
+impl ToJson for AxonFullSnapshot {
+    fn to_json(&self) -> Value {
+        json!({
+            "version": self.version,
+            "router": self.router,
+            "sessions": self.sessions,
+            "acls": self.acls,
+            "quotas": self.quotas,
+        })
+    }
+}
+
+impl FromJson for AxonFullSnapshot {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            version: val.get_as("version")?,
+            router: val.get_as("router")?,
+            sessions: val.get_as("sessions")?,
+            acls: val.get_as("acls")?,
+            quotas: val.get_as("quotas")?,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AxonSnapshotBuilder {
     data: Vec<u8>,
     last_applied_log: Option<LogId<u64>>,
-    last_membership: StoredMembership<u64, openraft::BasicNode>,
+    last_membership: StoredMembership<u64, BasicNode>,
 }
 
 impl RaftSnapshotBuilder<MeshTypeConfig> for AxonSnapshotBuilder {
@@ -58,15 +111,22 @@ impl RaftSnapshotBuilder<MeshTypeConfig> for AxonSnapshotBuilder {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AxonStateMachine {
     router: Arc<RwLock<QueueRouter>>,
     sessions: Arc<RwLock<SessionRegistry>>,
     acls: Arc<RwLock<AclEngine>>,
     quotas: Arc<RwLock<QuotaManager>>,
     last_applied_log: Arc<RwLock<Option<LogId<u64>>>>,
-    last_membership: Arc<RwLock<StoredMembership<u64, openraft::BasicNode>>>,
+    last_membership: Arc<RwLock<StoredMembership<u64, BasicNode>>>,
     current_snapshot: Arc<RwLock<Option<Snapshot<MeshTypeConfig>>>>,
+    persistence_dir: Option<std::path::PathBuf>,
+}
+
+impl std::fmt::Debug for AxonStateMachine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AxonStateMachine").finish_non_exhaustive()
+    }
 }
 
 impl Default for AxonStateMachine {
@@ -95,7 +155,179 @@ impl AxonStateMachine {
             last_applied_log: Arc::new(RwLock::new(None)),
             last_membership: Arc::new(RwLock::new(StoredMembership::default())),
             current_snapshot: Arc::new(RwLock::new(None)),
+            persistence_dir: None,
         }
+    }
+
+    pub fn with_persistence_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.persistence_dir = Some(dir.into());
+        self
+    }
+
+    pub async fn save_snapshot_to_disk(&self) -> Result<(), String> {
+        let Some(ref dir) = self.persistence_dir else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Failed to create snapshot directory {}: {e}", dir.display()))?;
+
+        let last_applied_log = *self.last_applied_log.read().await;
+        let last_membership = self.last_membership.read().await.clone();
+
+        let router_snap = self.router.read().await.export_snapshot();
+        let sessions_snap = self.sessions.read().await.export_snapshot();
+        let acls_snap = self.acls.read().await.export_snapshot();
+        let quotas_snap = self.quotas.read().await.export_snapshot();
+
+        let full_snapshot = AxonFullSnapshot {
+            version: 1,
+            router: router_snap,
+            sessions: sessions_snap,
+            acls: acls_snap,
+            quotas: quotas_snap,
+        };
+
+        let envelope = SnapshotEnvelope {
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            created_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            snapshot: full_snapshot,
+        };
+
+        let snap_bytes = axon_protocol::json::to_vec(&envelope)
+            .map_err(|e| format!("Failed to serialize snapshot envelope: {e}"))?;
+
+        let snap_path = dir.join("snapshot.json");
+        let snap_tmp = dir.join("snapshot.json.tmp");
+        std::fs::write(&snap_tmp, &snap_bytes)
+            .map_err(|e| format!("Failed to write {}: {e}", snap_tmp.display()))?;
+        std::fs::rename(&snap_tmp, &snap_path)
+            .map_err(|e| format!("Failed to rename {}: {e}", snap_path.display()))?;
+
+        let mut meta_map = std::collections::BTreeMap::new();
+        meta_map.insert("last_applied_log".to_string(), last_applied_log.to_json());
+        meta_map.insert("last_membership".to_string(), last_membership.to_json());
+        let meta_json = webergency_stack_core::codec::to_json_string(&ConfigValue::Object(meta_map));
+
+        let meta_path = dir.join("snapshot_meta.json");
+        let meta_tmp = dir.join("snapshot_meta.json.tmp");
+        std::fs::write(&meta_tmp, meta_json.as_bytes())
+            .map_err(|e| format!("Failed to write {}: {e}", meta_tmp.display()))?;
+        std::fs::rename(&meta_tmp, &meta_path)
+            .map_err(|e| format!("Failed to rename {}: {e}", meta_path.display()))?;
+
+        let meta = SnapshotMeta {
+            last_log_id: last_applied_log,
+            last_membership,
+            snapshot_id: format!(
+                "snapshot-{}",
+                last_applied_log.map(|l| l.index).unwrap_or(0)
+            ),
+        };
+        *self.current_snapshot.write().await = Some(Snapshot {
+            meta,
+            snapshot: Box::new(Cursor::new(snap_bytes)),
+        });
+
+        Ok(())
+    }
+
+    pub async fn load_snapshot_from_disk(&mut self) -> Result<bool, String> {
+        let Some(ref dir) = self.persistence_dir else {
+            return Ok(false);
+        };
+        let snap_path = dir.join("snapshot.json");
+        if !snap_path.exists() {
+            return Ok(false);
+        }
+
+        let snap_bytes = std::fs::read(&snap_path)
+            .map_err(|e| format!("Failed to read {}: {e}", snap_path.display()))?;
+        if snap_bytes.is_empty() {
+            return Ok(false);
+        }
+
+        let full_snapshot = if let Ok(envelope) =
+            axon_protocol::json::from_slice::<SnapshotEnvelope>(&snap_bytes)
+        {
+            envelope.snapshot
+        } else {
+            axon_protocol::json::from_slice::<AxonFullSnapshot>(&snap_bytes)
+                .map_err(|e| format!("Failed to parse {}: {e}", snap_path.display()))?
+        };
+
+        self.router
+            .write()
+            .await
+            .import_snapshot(full_snapshot.router);
+        self.sessions
+            .write()
+            .await
+            .import_snapshot(full_snapshot.sessions);
+        self.acls.write().await.import_snapshot(full_snapshot.acls);
+        self.quotas
+            .write()
+            .await
+            .import_snapshot(full_snapshot.quotas);
+
+        let meta_path = dir.join("snapshot_meta.json");
+        if meta_path.exists()
+            && let Ok(meta_str) = std::fs::read_to_string(&meta_path)
+            && let Ok(val) = webergency_stack_core::codec::parse_json(&meta_str)
+            && let Some(obj) = val.as_object()
+        {
+            if let Some(la_val) = obj.get("last_applied_log")
+                && let Ok(la) = Option::<LogId<u64>>::from_json(la_val)
+            {
+                *self.last_applied_log.write().await = la;
+            }
+            if let Some(lm_val) = obj.get("last_membership")
+                && let Ok(lm) = StoredMembership::<u64, BasicNode>::from_json(lm_val)
+            {
+                *self.last_membership.write().await = lm;
+            }
+        }
+
+        Ok(true)
+    }
+
+    pub async fn replay_wal_from_disk<LS>(&mut self, log_store: &mut LS) -> Result<bool, String>
+    where
+        LS: RaftLogStorage<MeshTypeConfig>,
+    {
+        let log_state = log_store
+            .get_log_state()
+            .await
+            .map_err(|e| format!("Failed to inspect Raft log state: {e}"))?;
+
+        let last_applied_idx = self
+            .last_applied_log
+            .read()
+            .await
+            .map(|l| l.index)
+            .unwrap_or(0);
+
+        if let Some(last_log_id) = log_state.last_log_id {
+            if last_log_id.index > last_applied_idx {
+                let entries = log_store
+                    .try_get_log_entries((last_applied_idx + 1)..=last_log_id.index)
+                    .await
+                    .map_err(|e| format!("Failed to read Raft WAL entries for replay: {e}"))?;
+
+                if !entries.is_empty() {
+                    self.apply(entries)
+                        .await
+                        .map_err(|e| format!("Failed to apply Raft WAL entries: {e}"))?;
+                    let _ = self.save_snapshot_to_disk().await;
+                }
+            }
+            return Ok(true);
+        }
+
+        Ok(self.last_applied_log.read().await.is_some())
     }
 
     pub fn router(&self) -> &Arc<RwLock<QueueRouter>> {
@@ -548,6 +780,71 @@ impl AxonStateMachine {
                     Err(e) => MeshResponse::Error(e.to_string()),
                 }
             }
+
+            MeshCommand::UpsertApiKey {
+                id,
+                name,
+                tenant_id,
+                role,
+                permissions,
+                token_hash,
+                created_at_ms,
+            } => {
+                let perms: Vec<Permission> = permissions
+                    .iter()
+                    .filter_map(|p| Permission::from_str_name(p))
+                    .collect();
+                let mut acls = self.acls.write().await;
+                acls.upsert_api_key(AxonApiKeyEntry {
+                    id,
+                    name,
+                    tenant_id,
+                    role,
+                    permissions: perms,
+                    token_hash,
+                    created_at_ms,
+                });
+                MeshResponse::Ok
+            }
+
+            MeshCommand::RevokeApiKey {
+                id_or_name,
+                tenant_id,
+            } => {
+                let mut acls = self.acls.write().await;
+                let _ = acls.revoke_api_key(&id_or_name, tenant_id.as_deref());
+                MeshResponse::Ok
+            }
+
+            MeshCommand::UpsertUser {
+                name,
+                tenant_id,
+                role,
+                permissions,
+                password_hash,
+                created_at_ms,
+            } => {
+                let perms: Vec<Permission> = permissions
+                    .iter()
+                    .filter_map(|p| Permission::from_str_name(p))
+                    .collect();
+                let mut acls = self.acls.write().await;
+                acls.upsert_user(AxonUserEntry {
+                    name,
+                    tenant_id,
+                    role,
+                    permissions: perms,
+                    password_hash,
+                    created_at_ms,
+                });
+                MeshResponse::Ok
+            }
+
+            MeshCommand::RemoveUser { name, tenant_id } => {
+                let mut acls = self.acls.write().await;
+                let _ = acls.remove_user(&name, tenant_id.as_deref());
+                MeshResponse::Ok
+            }
         }
     }
 }
@@ -560,7 +857,7 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
     ) -> Result<
         (
             Option<LogId<u64>>,
-            StoredMembership<u64, openraft::BasicNode>,
+            StoredMembership<u64, BasicNode>,
         ),
         StorageError<u64>,
     > {
@@ -571,7 +868,7 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
 
     async fn apply<I>(&mut self, entries: I) -> Result<Vec<MeshResponse>, StorageError<u64>>
     where
-        I: IntoIterator<Item = openraft::Entry<MeshTypeConfig>> + Send,
+        I: IntoIterator<Item = Entry<MeshTypeConfig>> + Send,
         I::IntoIter: Send,
     {
         let mut responses = Vec::new();
@@ -631,7 +928,8 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
             snapshot: full_snapshot,
         };
 
-        let data = serde_json::to_vec(&envelope).unwrap_or_default();
+        let data = axon_protocol::json::to_vec(&envelope).unwrap_or_default();
+        let _ = self.save_snapshot_to_disk().await;
 
         AxonSnapshotBuilder {
             data,
@@ -648,16 +946,16 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
 
     async fn install_snapshot(
         &mut self,
-        meta: &SnapshotMeta<u64, openraft::BasicNode>,
+        meta: &SnapshotMeta<u64, BasicNode>,
         snapshot: Box<Cursor<Vec<u8>>>,
     ) -> Result<(), StorageError<u64>> {
         let snap_bytes = snapshot.into_inner();
         if !snap_bytes.is_empty() {
             let full_snapshot_opt =
-                if let Ok(envelope) = serde_json::from_slice::<SnapshotEnvelope>(&snap_bytes) {
+                if let Ok(envelope) = axon_protocol::json::from_slice::<SnapshotEnvelope>(&snap_bytes) {
                     Some(envelope.snapshot)
                 } else {
-                    serde_json::from_slice::<AxonFullSnapshot>(&snap_bytes).ok()
+                    axon_protocol::json::from_slice::<AxonFullSnapshot>(&snap_bytes).ok()
                 };
 
             if let Some(full_snapshot) = full_snapshot_opt {
@@ -679,8 +977,12 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
 
         let mut last_applied = self.last_applied_log.write().await;
         *last_applied = meta.last_log_id;
+        drop(last_applied);
         let mut last_membership = self.last_membership.write().await;
         *last_membership = meta.last_membership.clone();
+        drop(last_membership);
+
+        let _ = self.save_snapshot_to_disk().await;
         Ok(())
     }
 

@@ -1,9 +1,9 @@
-use bytes::Bytes;
-use serde::{Deserialize, Serialize};
+use axon_protocol::bytes::Bytes;
+use axon_protocol::json::{CodecError, FromJson, ToJson, Value, json};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkItem {
     pub message_id: u64,
     pub attempts: u32,
@@ -12,6 +12,34 @@ pub struct WorkItem {
     pub job_id: Option<String>,
     pub repeat_every_ms: Option<u64>,
     pub depends_on: Vec<String>,
+}
+
+impl ToJson for WorkItem {
+    fn to_json(&self) -> Value {
+        json!({
+            "message_id": self.message_id,
+            "attempts": self.attempts,
+            "priority": self.priority,
+            "payload": self.payload,
+            "job_id": self.job_id,
+            "repeat_every_ms": self.repeat_every_ms,
+            "depends_on": self.depends_on,
+        })
+    }
+}
+
+impl FromJson for WorkItem {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            message_id: val.get_as("message_id")?,
+            attempts: val.get_as("attempts")?,
+            priority: val.get_as("priority")?,
+            payload: val.get_as("payload")?,
+            job_id: val.get_as_opt("job_id")?,
+            repeat_every_ms: val.get_as_opt("repeat_every_ms")?,
+            depends_on: val.get_or_default("depends_on"),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,10 +60,28 @@ impl PartialOrd for PrioritizedWorkItem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DelayedWorkItem {
     pub deliver_at_ms: u64,
     pub item: WorkItem,
+}
+
+impl ToJson for DelayedWorkItem {
+    fn to_json(&self) -> Value {
+        json!({
+            "deliver_at_ms": self.deliver_at_ms,
+            "item": self.item,
+        })
+    }
+}
+
+impl FromJson for DelayedWorkItem {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            deliver_at_ms: val.get_as("deliver_at_ms")?,
+            item: val.get_as("item")?,
+        })
+    }
 }
 
 impl Ord for DelayedWorkItem {
@@ -53,7 +99,7 @@ impl PartialOrd for DelayedWorkItem {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct LeaseState {
     pub assigned_consumer: String,
     pub lease_deadline_ms: u64,
@@ -61,6 +107,32 @@ pub struct LeaseState {
     pub item: WorkItem,
     pub progress: u8,
     pub progress_data: Option<Bytes>,
+}
+
+impl ToJson for LeaseState {
+    fn to_json(&self) -> Value {
+        json!({
+            "assigned_consumer": self.assigned_consumer,
+            "lease_deadline_ms": self.lease_deadline_ms,
+            "attempts": self.attempts,
+            "item": self.item,
+            "progress": self.progress,
+            "progress_data": self.progress_data,
+        })
+    }
+}
+
+impl FromJson for LeaseState {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            assigned_consumer: val.get_as("assigned_consumer")?,
+            lease_deadline_ms: val.get_as("lease_deadline_ms")?,
+            attempts: val.get_as("attempts")?,
+            item: val.get_as("item")?,
+            progress: val.get_as("progress")?,
+            progress_data: val.get_as_opt("progress_data")?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -481,7 +553,7 @@ impl SingleConsumerProcessor {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct SingleConsumerSnapshot {
     pub ready: Vec<WorkItem>,
     pub delayed: Vec<DelayedWorkItem>,
@@ -491,4 +563,139 @@ pub struct SingleConsumerSnapshot {
     pub waiting_deps: Vec<(u64, (WorkItem, Vec<String>))>,
     pub dependents: Vec<(String, Vec<u64>)>,
     pub next_message_id: u64,
+}
+
+impl ToJson for SingleConsumerSnapshot {
+    fn to_json(&self) -> Value {
+        let leases_arr: Vec<Value> = self.leases.iter().map(|(k, v)| json!([k, v])).collect();
+        let dedup_arr: Vec<Value> = self
+            .dedup_map
+            .iter()
+            .map(|(k, (m, e))| json!([k, [m, e]]))
+            .collect();
+        let completed_arr: Vec<Value> = self
+            .completed_jobs
+            .iter()
+            .map(|(k, v)| json!([k, v]))
+            .collect();
+        let waiting_arr: Vec<Value> = self
+            .waiting_deps
+            .iter()
+            .map(|(k, (w, deps))| json!([k, [w, deps]]))
+            .collect();
+        let dependents_arr: Vec<Value> = self
+            .dependents
+            .iter()
+            .map(|(k, v)| json!([k, v]))
+            .collect();
+        json!({
+            "ready": self.ready,
+            "delayed": self.delayed,
+            "leases": Value::Array(leases_arr),
+            "dedup_map": Value::Array(dedup_arr),
+            "completed_jobs": Value::Array(completed_arr),
+            "waiting_deps": Value::Array(waiting_arr),
+            "dependents": Value::Array(dependents_arr),
+            "next_message_id": self.next_message_id,
+        })
+    }
+}
+
+impl FromJson for SingleConsumerSnapshot {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        let mut leases = Vec::new();
+        if let Some(Value::Array(arr)) = val.get("leases") {
+            for item in arr {
+                let Value::Array(pair) = item else {
+                    return Err(CodecError::message("expected [k, v] in leases"));
+                };
+                if pair.len() != 2 {
+                    return Err(CodecError::message("expected [k, v] len 2 in leases"));
+                }
+                leases.push((u64::from_json(&pair[0])?, LeaseState::from_json(&pair[1])?));
+            }
+        }
+        let mut dedup_map = Vec::new();
+        if let Some(Value::Array(arr)) = val.get("dedup_map") {
+            for item in arr {
+                let Value::Array(pair) = item else {
+                    return Err(CodecError::message("expected [k, [m, e]] in dedup_map"));
+                };
+                if pair.len() != 2 {
+                    return Err(CodecError::message("expected len 2 in dedup_map"));
+                }
+                let Value::Array(inner) = &pair[1] else {
+                    return Err(CodecError::message("expected [m, e] in dedup_map"));
+                };
+                if inner.len() != 2 {
+                    return Err(CodecError::message("expected [m, e] len 2 in dedup_map"));
+                }
+                dedup_map.push((
+                    String::from_json(&pair[0])?,
+                    (u64::from_json(&inner[0])?, u64::from_json(&inner[1])?),
+                ));
+            }
+        }
+        let mut completed_jobs = Vec::new();
+        if let Some(Value::Array(arr)) = val.get("completed_jobs") {
+            for item in arr {
+                let Value::Array(pair) = item else {
+                    return Err(CodecError::message("expected [k, v] in completed_jobs"));
+                };
+                if pair.len() != 2 {
+                    return Err(CodecError::message("expected len 2 in completed_jobs"));
+                }
+                completed_jobs.push((String::from_json(&pair[0])?, u64::from_json(&pair[1])?));
+            }
+        }
+        let mut waiting_deps = Vec::new();
+        if let Some(Value::Array(arr)) = val.get("waiting_deps") {
+            for item in arr {
+                let Value::Array(pair) = item else {
+                    return Err(CodecError::message("expected [k, [w, deps]] in waiting_deps"));
+                };
+                if pair.len() != 2 {
+                    return Err(CodecError::message("expected len 2 in waiting_deps"));
+                }
+                let Value::Array(inner) = &pair[1] else {
+                    return Err(CodecError::message("expected [w, deps] in waiting_deps"));
+                };
+                if inner.len() != 2 {
+                    return Err(CodecError::message("expected [w, deps] len 2 in waiting_deps"));
+                }
+                waiting_deps.push((
+                    u64::from_json(&pair[0])?,
+                    (
+                        WorkItem::from_json(&inner[0])?,
+                        Vec::<String>::from_json(&inner[1])?,
+                    ),
+                ));
+            }
+        }
+        let mut dependents = Vec::new();
+        if let Some(Value::Array(arr)) = val.get("dependents") {
+            for item in arr {
+                let Value::Array(pair) = item else {
+                    return Err(CodecError::message("expected [k, v] in dependents"));
+                };
+                if pair.len() != 2 {
+                    return Err(CodecError::message("expected len 2 in dependents"));
+                }
+                dependents.push((
+                    String::from_json(&pair[0])?,
+                    Vec::<u64>::from_json(&pair[1])?,
+                ));
+            }
+        }
+        Ok(Self {
+            ready: val.get_as("ready")?,
+            delayed: val.get_as("delayed")?,
+            leases,
+            dedup_map,
+            completed_jobs,
+            waiting_deps,
+            dependents,
+            next_message_id: val.get_as("next_message_id")?,
+        })
+    }
 }

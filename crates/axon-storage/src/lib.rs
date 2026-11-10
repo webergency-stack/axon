@@ -1,30 +1,55 @@
 pub mod memory_store;
+pub mod migration;
 pub mod raft_store;
 pub mod segment;
 pub mod wal;
 
-use bytes::Bytes;
-use thiserror::Error;
+use std::fmt;
 
-#[derive(Debug, Error)]
+use axon_protocol::bytes::Bytes;
+
+#[derive(Debug)]
 pub enum AxonStorageError {
-    #[error("Corrupt record at offset {offset}: {reason}")]
     CorruptRecord { offset: u64, reason: String },
-
-    #[error("Record not found at offset {0}")]
     NotFound(u64),
-
-    #[error("Offset {offset} already exists")]
     DuplicateOffset { offset: u64 },
-
-    #[error("Incompatible storage format version: expected <= {expected}, found {found}")]
     IncompatibleStorageVersion { expected: u16, found: u16 },
-
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
-
-    #[error("Serialization error: {0}")]
+    Io(std::io::Error),
     Serialization(String),
+}
+
+impl fmt::Display for AxonStorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CorruptRecord { offset, reason } => {
+                write!(f, "Corrupt record at offset {}: {}", offset, reason)
+            }
+            Self::NotFound(offset) => write!(f, "Record not found at offset {}", offset),
+            Self::DuplicateOffset { offset } => write!(f, "Offset {} already exists", offset),
+            Self::IncompatibleStorageVersion { expected, found } => write!(
+                f,
+                "Incompatible storage format version: expected <= {}, found {}",
+                expected, found
+            ),
+            Self::Io(err) => write!(f, "IO error: {}", err),
+            Self::Serialization(msg) => write!(f, "Serialization error: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for AxonStorageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for AxonStorageError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +87,7 @@ pub trait StorageEngine: Send + Sync {
 }
 
 pub use memory_store::MemoryStore;
+pub use migration::{StorageInspection, inspect_storage, migrate_storage};
 pub use raft_store::RaftLogStore;
 pub use segment::Segment;
 pub use wal::SegmentWalStore;

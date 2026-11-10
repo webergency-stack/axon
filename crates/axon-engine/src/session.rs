@@ -1,28 +1,63 @@
-use bytes::Bytes;
-use serde::{Deserialize, Serialize};
+use axon_protocol::bytes::Bytes;
+use axon_protocol::json::{CodecError, FromJson, ToJson, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use thiserror::Error;
+use std::fmt;
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum SessionError {
-    #[error("Session not found: {0}")]
     NotFound(String),
-    #[error("Invalid resume token")]
     InvalidResumeToken,
-    #[error("Session expired")]
     SessionExpired,
-    #[error("Session epoch fencing conflict: expected > {expected}, got {received}")]
     EpochFenced { expected: u64, received: u64 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(id) => write!(f, "Session not found: {id}"),
+            Self::InvalidResumeToken => write!(f, "Invalid resume token"),
+            Self::SessionExpired => write!(f, "Session expired"),
+            Self::EpochFenced { expected, received } => write!(
+                f,
+                "Session epoch fencing conflict: expected > {expected}, got {received}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
     Connected,
     DisconnectedInGrace,
     Terminated,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl ToJson for SessionState {
+    fn to_json(&self) -> Value {
+        let s = match self {
+            Self::Connected => "Connected",
+            Self::DisconnectedInGrace => "DisconnectedInGrace",
+            Self::Terminated => "Terminated",
+        };
+        Value::String(s.to_string())
+    }
+}
+
+impl FromJson for SessionState {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        let s = String::from_json(val)?;
+        match s.as_str() {
+            "Connected" => Ok(Self::Connected),
+            "DisconnectedInGrace" => Ok(Self::DisconnectedInGrace),
+            "Terminated" => Ok(Self::Terminated),
+            other => Err(CodecError::message(format!("Unknown SessionState: {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Session {
     pub session_id: String,
     pub resume_token_hash: [u8; 16],
@@ -35,6 +70,51 @@ pub struct Session {
     pub max_missed_messages: usize,
     pub missed_overflow: bool,
     pub acl_epoch: u64,
+}
+
+impl ToJson for Session {
+    fn to_json(&self) -> Value {
+        let token_vec: Vec<u8> = self.resume_token_hash.to_vec();
+        let missed_vec: Vec<Bytes> = self.missed_messages.iter().cloned().collect();
+        json!({
+            "session_id": self.session_id,
+            "resume_token_hash": token_vec,
+            "session_epoch": self.session_epoch,
+            "state": self.state,
+            "grace_ms": self.grace_ms,
+            "grace_deadline_ms": self.grace_deadline_ms,
+            "subscriptions": self.subscriptions,
+            "missed_messages": missed_vec,
+            "max_missed_messages": self.max_missed_messages,
+            "missed_overflow": self.missed_overflow,
+            "acl_epoch": self.acl_epoch,
+        })
+    }
+}
+
+impl FromJson for Session {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        let token_vec: Vec<u8> = val.get_as("resume_token_hash")?;
+        if token_vec.len() != 16 {
+            return Err(CodecError::message("resume_token_hash must be 16 bytes"));
+        }
+        let mut resume_token_hash = [0u8; 16];
+        resume_token_hash.copy_from_slice(&token_vec);
+        let missed_vec: Vec<Bytes> = val.get_as("missed_messages")?;
+        Ok(Self {
+            session_id: val.get_as("session_id")?,
+            resume_token_hash,
+            session_epoch: val.get_as("session_epoch")?,
+            state: val.get_as("state")?,
+            grace_ms: val.get_as("grace_ms")?,
+            grace_deadline_ms: val.get_as("grace_deadline_ms")?,
+            subscriptions: val.get_as("subscriptions")?,
+            missed_messages: missed_vec.into_iter().collect(),
+            max_missed_messages: val.get_as("max_missed_messages")?,
+            missed_overflow: val.get_as("missed_overflow")?,
+            acl_epoch: val.get_as("acl_epoch")?,
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -57,7 +137,7 @@ impl SessionRegistry {
         let raw_token = format!(
             "{}-token-{:016x}",
             session_id,
-            crc32fast::hash(session_id.as_bytes()) as u64 ^ 0xDEADBEEF
+            webergency_stack_core::codec::crc32::crc32(session_id.as_bytes()) as u64 ^ 0xDEADBEEF
         );
         let token_hash = hash_token(&raw_token);
 
@@ -203,16 +283,32 @@ impl SessionRegistry {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct SessionRegistrySnapshot {
     pub sessions: Vec<Session>,
 }
 
+impl ToJson for SessionRegistrySnapshot {
+    fn to_json(&self) -> Value {
+        json!({
+            "sessions": self.sessions,
+        })
+    }
+}
+
+impl FromJson for SessionRegistrySnapshot {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            sessions: val.get_as("sessions")?,
+        })
+    }
+}
+
 fn hash_token(token: &str) -> [u8; 16] {
-    let hash1 = crc32fast::hash(token.as_bytes());
-    let hash2 = crc32fast::hash(&hash1.to_be_bytes());
-    let hash3 = crc32fast::hash(&hash2.to_be_bytes());
-    let hash4 = crc32fast::hash(&hash3.to_be_bytes());
+    let hash1 = webergency_stack_core::codec::crc32::crc32(token.as_bytes());
+    let hash2 = webergency_stack_core::codec::crc32::crc32(&hash1.to_be_bytes());
+    let hash3 = webergency_stack_core::codec::crc32::crc32(&hash2.to_be_bytes());
+    let hash4 = webergency_stack_core::codec::crc32::crc32(&hash3.to_be_bytes());
 
     let mut res = [0u8; 16];
     res[0..4].copy_from_slice(&hash1.to_be_bytes());

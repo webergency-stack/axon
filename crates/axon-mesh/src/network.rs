@@ -1,20 +1,44 @@
 use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::sync::{Arc, OnceLock};
+use webergency_stack_core::net::TcpStream;
+use webergency_stack_core::rt::{AsyncRwLock as RwLock, mpsc, spawn, spawn_blocking};
 
-use openraft::BasicNode;
-use openraft::error::{NetworkError, RPCError, RaftError};
-use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
-use openraft::raft::{
+use webergency_stack_core::consensus::BasicNode;
+use webergency_stack_core::consensus::error::{NetworkError, RaftError, RpcError};
+use webergency_stack_core::consensus::network::{RaftNetwork, RaftNetworkFactory, RpcOption};
+use webergency_stack_core::consensus::rpc::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
 };
+use webergency_stack_core::net::lanes::{
+    CURRENT_LANE_RPC_VERSION, ClusterMtlsConfig, LANE_RPC_MAGIC_V1, LANE_RPC_MAGIC_V2,
+    LANE_RPC_MAGIC_V3, MultiLanePool, decode_rpc_payload, encode_rpc_binary,
+};
+use webergency_stack_core::net::tls::TrafficCipher;
 
 use crate::types::MeshTypeConfig;
 
-#[derive(Clone, Default)]
+pub const RAFT_TCP_MAGIC: u32 = LANE_RPC_MAGIC_V1;
+pub const RAFT_TCP_MAGIC_V2: u32 = LANE_RPC_MAGIC_V2;
+pub const RAFT_TCP_MAGIC_V3: u32 = LANE_RPC_MAGIC_V3;
+pub const CURRENT_CLUSTER_RPC_VERSION: u8 = CURRENT_LANE_RPC_VERSION;
+
+fn global_lane_pool() -> &'static MultiLanePool {
+    static POOL: OnceLock<MultiLanePool> = OnceLock::new();
+    POOL.get_or_init(MultiLanePool::default)
+}
+
+#[derive(Clone)]
 pub struct MeshNetworkHub {
-    nodes: Arc<RwLock<HashMap<u64, openraft::Raft<MeshTypeConfig>>>>,
+    nodes: Arc<RwLock<HashMap<u64, webergency_stack_core::consensus::Raft<MeshTypeConfig>>>>,
+}
+
+impl Default for MeshNetworkHub {
+    fn default() -> Self {
+        Self {
+            nodes: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
 }
 
 impl std::fmt::Debug for MeshNetworkHub {
@@ -28,7 +52,11 @@ impl MeshNetworkHub {
         Self::default()
     }
 
-    pub async fn register(&self, node_id: u64, raft: openraft::Raft<MeshTypeConfig>) {
+    pub async fn register(
+        &self,
+        node_id: u64,
+        raft: webergency_stack_core::consensus::Raft<MeshTypeConfig>,
+    ) {
         let mut nodes = self.nodes.write().await;
         nodes.insert(node_id, raft);
     }
@@ -38,7 +66,10 @@ impl MeshNetworkHub {
         nodes.remove(&node_id);
     }
 
-    pub async fn get(&self, node_id: u64) -> Option<openraft::Raft<MeshTypeConfig>> {
+    pub async fn get(
+        &self,
+        node_id: u64,
+    ) -> Option<webergency_stack_core::consensus::Raft<MeshTypeConfig>> {
         let nodes = self.nodes.read().await;
         nodes.get(&node_id).cloned()
     }
@@ -48,6 +79,8 @@ impl MeshNetworkHub {
 pub struct MeshNetworkFactory {
     hub: MeshNetworkHub,
     cluster_secret: String,
+    lane_pool: MultiLanePool,
+    shard_id: u16,
 }
 
 impl MeshNetworkFactory {
@@ -55,7 +88,19 @@ impl MeshNetworkFactory {
         Self {
             hub,
             cluster_secret: cluster_secret.into(),
+            lane_pool: global_lane_pool().clone(),
+            shard_id: 0,
         }
+    }
+
+    pub fn with_shard_id(mut self, shard_id: u16) -> Self {
+        self.shard_id = shard_id;
+        self
+    }
+
+    pub fn with_mtls_config(self, mtls: Option<ClusterMtlsConfig>) -> Self {
+        self.lane_pool.set_mtls_config(mtls);
+        self
     }
 
     pub fn cluster_secret(&self) -> &str {
@@ -63,145 +108,326 @@ impl MeshNetworkFactory {
     }
 }
 
+/// Configures the global cluster lane pool's mTLS configuration.
+pub fn set_global_cluster_mtls_config(mtls: Option<ClusterMtlsConfig>) {
+    global_lane_pool().set_mtls_config(mtls);
+}
+
 pub struct MeshNetwork {
     target: u64,
     target_node: BasicNode,
     hub: MeshNetworkHub,
     cluster_secret: String,
+    lane_pool: MultiLanePool,
+    shard_id: u16,
 }
 
-pub const RAFT_TCP_MAGIC: u32 = 0xAA01_A801;
-pub const RAFT_TCP_MAGIC_V2: u32 = 0xAA02_A801;
-pub const CURRENT_CLUSTER_RPC_VERSION: u8 = 2;
-
 async fn send_raft_tcp_rpc(
+    pool: &MultiLanePool,
     addr: &str,
     secret: &str,
+    shard_id: u16,
     rpc_type: u8,
     payload: &[u8],
 ) -> Result<Vec<u8>, std::io::Error> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
-
-    let mut stream = TcpStream::connect(addr).await?;
-    let _ = stream.set_nodelay(true);
-
-    let sec_bytes = secret.as_bytes();
-    let mut header = Vec::with_capacity(4 + 1 + 2 + sec_bytes.len() + 1 + 4);
-    header.extend_from_slice(&RAFT_TCP_MAGIC_V2.to_be_bytes());
-    header.push(CURRENT_CLUSTER_RPC_VERSION);
-    header.extend_from_slice(&(sec_bytes.len() as u16).to_be_bytes());
-    header.extend_from_slice(sec_bytes);
-    header.push(rpc_type);
-    header.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-
-    stream.write_all(&header).await?;
-    stream.write_all(payload).await?;
-    stream.flush().await?;
-
-    let mut status_buf = [0u8; 1];
-    stream.read_exact(&mut status_buf).await?;
-    let status = status_buf[0];
-
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let resp_len = u32::from_be_bytes(len_buf) as usize;
-
-    let mut resp_data = vec![0u8; resp_len];
-    stream.read_exact(&mut resp_data).await?;
-
-    if status != 0 {
-        let err_msg = String::from_utf8_lossy(&resp_data).to_string();
-        return Err(std::io::Error::other(err_msg));
-    }
-
-    Ok(resp_data)
+    pool.send_rpc(addr, secret, shard_id, rpc_type, payload)
+        .await
 }
 
-pub async fn handle_raft_tcp_connection(
-    mut stream: tokio::net::TcpStream,
-    expected_secret: String,
-    raft: openraft::Raft<MeshTypeConfig>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    let mut magic_buf = [0u8; 4];
-    stream.read_exact(&mut magic_buf).await?;
-    let magic = u32::from_be_bytes(magic_buf);
-
-    let _cluster_version = if magic == RAFT_TCP_MAGIC_V2 {
-        let mut ver_buf = [0u8; 1];
-        stream.read_exact(&mut ver_buf).await?;
-        ver_buf[0]
-    } else if magic == RAFT_TCP_MAGIC {
-        1u8 // Legacy V1 node RPC
-    } else {
-        return Err("Invalid Raft TCP magic".into());
-    };
-
-    let mut sec_len_buf = [0u8; 2];
-    stream.read_exact(&mut sec_len_buf).await?;
-    let sec_len = u16::from_be_bytes(sec_len_buf) as usize;
-
-    let mut sec_buf = vec![0u8; sec_len];
-    stream.read_exact(&mut sec_buf).await?;
-    if sec_buf != expected_secret.as_bytes() {
-        let err_msg = b"Unauthorized: invalid cluster secret";
-        stream.write_all(&[1]).await?;
-        stream
-            .write_all(&(err_msg.len() as u32).to_be_bytes())
-            .await?;
-        stream.write_all(err_msg).await?;
-        return Ok(());
-    }
-
-    let mut rpc_type_buf = [0u8; 1];
-    stream.read_exact(&mut rpc_type_buf).await?;
-    let rpc_type = rpc_type_buf[0];
-
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let payload_len = u32::from_be_bytes(len_buf) as usize;
-
-    let mut payload = vec![0u8; payload_len];
-    stream.read_exact(&mut payload).await?;
-
-    let resp_bytes = match rpc_type {
+async fn execute_raft_rpc(
+    raft: &webergency_stack_core::consensus::Raft<MeshTypeConfig>,
+    rpc_type: u8,
+    payload: &[u8],
+) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    match rpc_type {
         1 => {
-            let req: AppendEntriesRequest<MeshTypeConfig> = serde_json::from_slice(&payload)?;
+            let req: AppendEntriesRequest<MeshTypeConfig> = decode_rpc_payload(payload)?;
             let res = raft.append_entries(req).await;
-            serde_json::to_vec(&res)?
+            Ok(encode_rpc_binary(&res))
         }
         2 => {
-            let req: InstallSnapshotRequest<MeshTypeConfig> = serde_json::from_slice(&payload)?;
+            let req: InstallSnapshotRequest<MeshTypeConfig> = decode_rpc_payload(payload)?;
             let res = raft.install_snapshot(req).await;
-            serde_json::to_vec(&res)?
+            Ok(encode_rpc_binary(&res))
         }
         3 => {
-            let req: VoteRequest<u64> = serde_json::from_slice(&payload)?;
+            let req: VoteRequest<u64> = decode_rpc_payload(payload)?;
             let res = raft.vote(req).await;
-            serde_json::to_vec(&res)?
+            Ok(encode_rpc_binary(&res))
         }
         4 => {
-            let cmd: crate::types::MeshCommand = serde_json::from_slice(&payload)?;
+            let cmd: crate::types::MeshCommand = axon_protocol::json::from_slice(payload)?;
             let res = raft
                 .client_write(cmd)
                 .await
                 .map(|r| r.data)
                 .map_err(|e| e.to_string());
-            serde_json::to_vec(&res)?
+            Ok(axon_protocol::json::to_vec(&res)?)
         }
-        _ => return Err(format!("Unknown Raft RPC type: {}", rpc_type).into()),
-    };
+        _ => Err(format!("Unknown Raft RPC type: {}", rpc_type).into()),
+    }
+}
 
-    stream.write_all(&[0]).await?;
-    stream
-        .write_all(&(resp_bytes.len() as u32).to_be_bytes())
-        .await?;
-    stream.write_all(&resp_bytes).await?;
-    stream.flush().await?;
+async fn read_tls_exact(
+    reader: &mut TcpStream,
+    cipher: &mut TrafficCipher,
+    plain_buf: &mut Vec<u8>,
+    plain_pos: &mut usize,
+    out: &mut [u8],
+) -> std::io::Result<()> {
+    let mut filled = 0;
+    while filled < out.len() {
+        if *plain_pos < plain_buf.len() {
+            let avail = plain_buf.len() - *plain_pos;
+            let take = (out.len() - filled).min(avail);
+            out[filled..filled + take].copy_from_slice(&plain_buf[*plain_pos..*plain_pos + take]);
+            *plain_pos += take;
+            filled += take;
+            if *plain_pos == plain_buf.len() {
+                plain_buf.clear();
+                *plain_pos = 0;
+            }
+            continue;
+        }
+
+        let mut hdr = [0u8; 5];
+        reader.read_exact(&mut hdr).await?;
+        let rec_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+        if rec_len > 16384 + 256 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "TLS 1.3 record exceeds maximum allowed size",
+            ));
+        }
+        let mut body = vec![0u8; rec_len];
+        reader.read_exact(&mut body).await?;
+
+        let (inner_type, plain) = cipher
+            .decrypt_record(&hdr, &body)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+
+        match inner_type {
+            0x17 => {
+                *plain_buf = plain;
+                *plain_pos = 0;
+            }
+            0x15 => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "TLS close_notify or alert received on cluster lane",
+                ));
+            }
+            _ => continue,
+        }
+    }
 
     Ok(())
+}
+
+async fn write_tls_all(
+    writer: &mut TcpStream,
+    cipher: &mut TrafficCipher,
+    rec_buf: &mut Vec<u8>,
+    mut data: &[u8],
+) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let chunk_len = data.len().min(16384);
+        cipher.encrypt_record_into(0x17, &data[..chunk_len], rec_buf);
+        writer.write_all(rec_buf).await?;
+        data = &data[chunk_len..];
+    }
+    writer.flush().await
+}
+
+pub async fn handle_raft_tcp_connection(
+    stream: TcpStream,
+    expected_secret: String,
+    raft: webergency_stack_core::consensus::Raft<MeshTypeConfig>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mtls = ClusterMtlsConfig::from_cluster_secret(&expected_secret);
+    handle_raft_tcp_connection_with_mtls(stream, expected_secret, raft, mtls).await
+}
+
+pub async fn handle_raft_tcp_connection_with_mtls(
+    stream: TcpStream,
+    expected_secret: String,
+    raft: webergency_stack_core::consensus::Raft<MeshTypeConfig>,
+    mtls: ClusterMtlsConfig,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let _ = stream.set_nodelay(true);
+
+    // 1. Enforce mandatory mutual TLS 1.3 (mTLS) handshake with client certificate verification
+    let std_stream = stream.try_clone_std()?;
+    drop(stream);
+    std_stream.set_nonblocking(false)?;
+    let (std_stream, mut read_cipher, mut write_cipher, _suite, peer_cert) =
+        spawn_blocking(move || mtls.accept_stream(std_stream))
+            .await
+            .map_err(std::io::Error::other)??;
+
+    if peer_cert.is_none() {
+        return Err("Cluster mTLS client certificate is required".into());
+    }
+
+    std_stream.set_nonblocking(true)?;
+    let mut read_half = TcpStream::from_std(std_stream)?;
+    let mut write_half = read_half.try_clone()?;
+
+    let mut plain_buf = Vec::new();
+    let mut plain_pos = 0usize;
+    let mut write_rec_buf = Vec::with_capacity(16384 + 32);
+
+    let mut magic_buf = [0u8; 4];
+    read_tls_exact(
+        &mut read_half,
+        &mut read_cipher,
+        &mut plain_buf,
+        &mut plain_pos,
+        &mut magic_buf,
+    )
+    .await?;
+    let magic = u32::from_be_bytes(magic_buf);
+
+    if magic == RAFT_TCP_MAGIC_V3 {
+        let mut ver_buf = [0u8; 1];
+        read_tls_exact(
+            &mut read_half,
+            &mut read_cipher,
+            &mut plain_buf,
+            &mut plain_pos,
+            &mut ver_buf,
+        )
+        .await?;
+
+        let mut sec_len_buf = [0u8; 2];
+        read_tls_exact(
+            &mut read_half,
+            &mut read_cipher,
+            &mut plain_buf,
+            &mut plain_pos,
+            &mut sec_len_buf,
+        )
+        .await?;
+        let sec_len = u16::from_be_bytes(sec_len_buf) as usize;
+
+        let mut sec_buf = vec![0u8; sec_len];
+        read_tls_exact(
+            &mut read_half,
+            &mut read_cipher,
+            &mut plain_buf,
+            &mut plain_pos,
+            &mut sec_buf,
+        )
+        .await?;
+
+        if sec_buf != expected_secret.as_bytes() {
+            let err_msg = b"Unauthorized: invalid cluster secret";
+            let mut err_frame = Vec::with_capacity(13 + err_msg.len());
+            err_frame.extend_from_slice(&0u64.to_be_bytes());
+            err_frame.push(1u8);
+            err_frame.extend_from_slice(&(err_msg.len() as u32).to_be_bytes());
+            err_frame.extend_from_slice(err_msg);
+            let _ = write_tls_all(
+                &mut write_half,
+                &mut write_cipher,
+                &mut write_rec_buf,
+                &err_frame,
+            )
+            .await;
+            return Ok(());
+        }
+
+        // Spawn Coalescing Encrypted Response Writer Task for concurrent pipelined RPCs
+        let (resp_tx, mut resp_rx) = mpsc::channel::<Vec<u8>>(512);
+        let writer_handle = spawn(async move {
+            let mut batch_buf = Vec::with_capacity(16384);
+            while let Some(first_resp) = resp_rx.recv().await {
+                batch_buf.clear();
+                batch_buf.extend_from_slice(&first_resp);
+
+                for _ in 0..64 {
+                    if batch_buf.len() >= 16384 {
+                        break;
+                    }
+                    match resp_rx.try_recv() {
+                        Some(next_resp) => batch_buf.extend_from_slice(&next_resp),
+                        None => break,
+                    }
+                }
+
+                if write_tls_all(
+                    &mut write_half,
+                    &mut write_cipher,
+                    &mut write_rec_buf,
+                    &batch_buf,
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        // Persistent V3 pipelined frame reader loop — dispatches each RPC concurrently!
+        loop {
+            let mut req_hdr = [0u8; 15];
+            if read_tls_exact(
+                &mut read_half,
+                &mut read_cipher,
+                &mut plain_buf,
+                &mut plain_pos,
+                &mut req_hdr,
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+            let req_id = u64::from_be_bytes(req_hdr[0..8].try_into().unwrap());
+            let _shard_id = u16::from_be_bytes([req_hdr[8], req_hdr[9]]);
+            let rpc_type = req_hdr[10];
+            let payload_len = u32::from_be_bytes(req_hdr[11..15].try_into().unwrap()) as usize;
+
+            let mut payload = vec![0u8; payload_len];
+            if payload_len > 0
+                && read_tls_exact(
+                    &mut read_half,
+                    &mut read_cipher,
+                    &mut plain_buf,
+                    &mut plain_pos,
+                    &mut payload,
+                )
+                .await
+                .is_err()
+            {
+                break;
+            }
+
+            let raft_clone = raft.clone();
+            let resp_tx_clone = resp_tx.clone();
+            spawn(async move {
+                let (status, body) = match execute_raft_rpc(&raft_clone, rpc_type, &payload).await {
+                    Ok(resp_bytes) => (0u8, resp_bytes),
+                    Err(e) => (1u8, e.to_string().into_bytes()),
+                };
+
+                let mut out = Vec::with_capacity(13 + body.len());
+                out.extend_from_slice(&req_id.to_be_bytes());
+                out.push(status);
+                out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                out.extend_from_slice(&body);
+                let _ = resp_tx_clone.send(out).await;
+            });
+        }
+
+        drop(resp_tx);
+        let _ = writer_handle.await;
+
+        return Ok(());
+    }
+
+    Err("Unsupported legacy Raft TCP magic on mTLS cluster lane".into())
 }
 
 pub async fn forward_raft_client_write_tcp(
@@ -209,12 +435,12 @@ pub async fn forward_raft_client_write_tcp(
     secret: &str,
     cmd: crate::types::MeshCommand,
 ) -> Result<crate::types::MeshResponse, String> {
-    let payload = serde_json::to_vec(&cmd).map_err(|e| e.to_string())?;
-    let resp_bytes = send_raft_tcp_rpc(addr, secret, 4, &payload)
+    let payload = axon_protocol::json::to_vec(&cmd)?;
+    let resp_bytes = send_raft_tcp_rpc(global_lane_pool(), addr, secret, 0, 4, &payload)
         .await
         .map_err(|e| e.to_string())?;
     let res: Result<crate::types::MeshResponse, String> =
-        serde_json::from_slice(&resp_bytes).map_err(|e| e.to_string())?;
+        axon_protocol::json::from_slice(&resp_bytes)?;
     res
 }
 
@@ -227,6 +453,8 @@ impl RaftNetworkFactory<MeshTypeConfig> for MeshNetworkFactory {
             target_node: node.clone(),
             hub: self.hub.clone(),
             cluster_secret: self.cluster_secret.clone(),
+            lane_pool: self.lane_pool.clone(),
+            shard_id: self.shard_id,
         }
     }
 }
@@ -235,107 +463,138 @@ impl RaftNetwork<MeshTypeConfig> for MeshNetwork {
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<MeshTypeConfig>,
-        _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+        _option: RpcOption,
+    ) -> Result<AppendEntriesResponse<u64>, RpcError<u64, BasicNode, RaftError<u64>>> {
         if let Some(raft) = self.hub.get(self.target).await {
             return raft.append_entries(rpc).await.map_err(|e| {
-                RPCError::RemoteError(openraft::error::RemoteError::new(self.target, e))
+                RpcError::RemoteError(webergency_stack_core::consensus::error::RemoteError::new(
+                    self.target,
+                    e,
+                ))
             });
         }
 
-        let payload = serde_json::to_vec(&rpc).map_err(|e| {
-            RPCError::Network(NetworkError::new(&std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                e,
-            )))
-        })?;
+        let payload = encode_rpc_binary(&rpc);
 
-        let resp_bytes =
-            send_raft_tcp_rpc(&self.target_node.addr, &self.cluster_secret, 1, &payload)
-                .await
-                .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+        let resp_bytes = send_raft_tcp_rpc(
+            &self.lane_pool,
+            &self.target_node.addr,
+            &self.cluster_secret,
+            self.shard_id,
+            1,
+            &payload,
+        )
+        .await
+        .map_err(|e| RpcError::Network(NetworkError::new(&e)))?;
 
         let res: Result<AppendEntriesResponse<u64>, RaftError<u64>> =
-            serde_json::from_slice(&resp_bytes).map_err(|e| {
-                RPCError::Network(NetworkError::new(&std::io::Error::new(
+            decode_rpc_payload(&resp_bytes).map_err(|e| {
+                RpcError::Network(NetworkError::new(&std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     e,
                 )))
             })?;
 
-        res.map_err(|e| RPCError::RemoteError(openraft::error::RemoteError::new(self.target, e)))
+        res.map_err(|e| {
+            RpcError::RemoteError(webergency_stack_core::consensus::error::RemoteError::new(
+                self.target,
+                e,
+            ))
+        })
     }
 
     async fn install_snapshot(
         &mut self,
         rpc: InstallSnapshotRequest<MeshTypeConfig>,
-        _option: RPCOption,
+        _option: RpcOption,
     ) -> Result<
         InstallSnapshotResponse<u64>,
-        RPCError<u64, BasicNode, RaftError<u64, openraft::error::InstallSnapshotError>>,
+        RpcError<
+            u64,
+            BasicNode,
+            RaftError<u64, webergency_stack_core::consensus::error::InstallSnapshotError>,
+        >,
     > {
         if let Some(raft) = self.hub.get(self.target).await {
             return raft.install_snapshot(rpc).await.map_err(|e| {
-                RPCError::RemoteError(openraft::error::RemoteError::new(self.target, e))
+                RpcError::RemoteError(webergency_stack_core::consensus::error::RemoteError::new(
+                    self.target,
+                    e,
+                ))
             });
         }
 
-        let payload = serde_json::to_vec(&rpc).map_err(|e| {
-            RPCError::Network(NetworkError::new(&std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                e,
-            )))
-        })?;
+        let payload = encode_rpc_binary(&rpc);
 
-        let resp_bytes =
-            send_raft_tcp_rpc(&self.target_node.addr, &self.cluster_secret, 2, &payload)
-                .await
-                .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+        let resp_bytes = send_raft_tcp_rpc(
+            &self.lane_pool,
+            &self.target_node.addr,
+            &self.cluster_secret,
+            self.shard_id,
+            2,
+            &payload,
+        )
+        .await
+        .map_err(|e| RpcError::Network(NetworkError::new(&e)))?;
 
         let res: Result<
             InstallSnapshotResponse<u64>,
-            RaftError<u64, openraft::error::InstallSnapshotError>,
-        > = serde_json::from_slice(&resp_bytes).map_err(|e| {
-            RPCError::Network(NetworkError::new(&std::io::Error::new(
+            RaftError<u64, webergency_stack_core::consensus::error::InstallSnapshotError>,
+        > = decode_rpc_payload(&resp_bytes).map_err(|e| {
+            RpcError::Network(NetworkError::new(&std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 e,
             )))
         })?;
 
-        res.map_err(|e| RPCError::RemoteError(openraft::error::RemoteError::new(self.target, e)))
+        res.map_err(|e| {
+            RpcError::RemoteError(webergency_stack_core::consensus::error::RemoteError::new(
+                self.target,
+                e,
+            ))
+        })
     }
 
     async fn vote(
         &mut self,
         rpc: VoteRequest<u64>,
-        _option: RPCOption,
-    ) -> Result<VoteResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+        _option: RpcOption,
+    ) -> Result<VoteResponse<u64>, RpcError<u64, BasicNode, RaftError<u64>>> {
         if let Some(raft) = self.hub.get(self.target).await {
             return raft.vote(rpc).await.map_err(|e| {
-                RPCError::RemoteError(openraft::error::RemoteError::new(self.target, e))
+                RpcError::RemoteError(webergency_stack_core::consensus::error::RemoteError::new(
+                    self.target,
+                    e,
+                ))
             });
         }
 
-        let payload = serde_json::to_vec(&rpc).map_err(|e| {
-            RPCError::Network(NetworkError::new(&std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                e,
-            )))
-        })?;
+        let payload = encode_rpc_binary(&rpc);
 
-        let resp_bytes =
-            send_raft_tcp_rpc(&self.target_node.addr, &self.cluster_secret, 3, &payload)
-                .await
-                .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+        let resp_bytes = send_raft_tcp_rpc(
+            &self.lane_pool,
+            &self.target_node.addr,
+            &self.cluster_secret,
+            self.shard_id,
+            3,
+            &payload,
+        )
+        .await
+        .map_err(|e| RpcError::Network(NetworkError::new(&e)))?;
 
-        let res: Result<VoteResponse<u64>, RaftError<u64>> = serde_json::from_slice(&resp_bytes)
+        let res: Result<VoteResponse<u64>, RaftError<u64>> = decode_rpc_payload(&resp_bytes)
             .map_err(|e| {
-                RPCError::Network(NetworkError::new(&std::io::Error::new(
+                RpcError::Network(NetworkError::new(&std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     e,
                 )))
             })?;
 
-        res.map_err(|e| RPCError::RemoteError(openraft::error::RemoteError::new(self.target, e)))
+        res.map_err(|e| {
+            RpcError::RemoteError(webergency_stack_core::consensus::error::RemoteError::new(
+                self.target,
+                e,
+            ))
+        })
     }
 }

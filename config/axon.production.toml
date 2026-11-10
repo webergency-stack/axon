@@ -43,6 +43,10 @@ max_frame_size = 1048576 # 1 MB
 # Serves Health Checks (/healthz, /readyz), Prometheus (/metrics), and Web Dashboard (/dashboard)
 enabled = true
 listen_addr = "0.0.0.0:8886"
+# Admin token required for sensitive endpoints (/admin/drain, /admin/dlq/*).
+# If unset, /admin/* endpoints are strictly restricted to localhost (127.0.0.1) calls.
+# Can also be set via the AXON_ADMIN_TOKEN environment variable.
+# admin_token = "axon-secret-admin-token-change-me"
 
 [[auth.providers]]
 type = "api_token"

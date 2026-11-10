@@ -1,12 +1,22 @@
+pub mod bytes;
 pub mod codec;
 pub mod error;
 pub mod frame;
+pub mod json;
+pub mod log;
 pub mod opcodes;
+pub mod sync;
 
-pub use codec::AxonFrameCodec;
+pub use bytes::{Buf, BufMut, Bytes, BytesMut};
+pub use codec::{
+    AsyncStream, AxonFrameCodec, DEFAULT_MAX_FRAME_SIZE, Decoder, Encoder, Framed, FramedRead,
+    FramedWrite,
+};
 pub use error::AxonCodecError;
 pub use frame::{AxonFrame, CompactFrame, FrameFlags, StandardFrame};
 pub use opcodes::{
-    CompactOpcode, HandshakeRequest, HandshakeResponse, MAGIC, MAX_PROTOCOL_VERSION,
-    MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, StandardOpcode, capabilities, flags,
+    COMPACT_FRAME_LEN, CompactOpcode, HandshakeRequest, HandshakeResponse, MAGIC,
+    MAX_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, STANDARD_HEADER_LEN,
+    StandardOpcode, capabilities, flags,
 };
+pub use sync::CancellationToken;

@@ -1,5 +1,5 @@
+use crate::bytes::Bytes;
 use crate::opcodes::{CompactOpcode, StandardOpcode, flags};
-use bytes::Bytes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FrameFlags {

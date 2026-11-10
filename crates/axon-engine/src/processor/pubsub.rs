@@ -1,12 +1,35 @@
-use bytes::Bytes;
-use serde::{Deserialize, Serialize};
+use axon_protocol::bytes::Bytes;
+use axon_protocol::json::{CodecError, FromJson, ToJson, Value};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverflowPolicy {
     RejectPublish,
     DropOldest,
     DropNewest,
+}
+
+impl ToJson for OverflowPolicy {
+    fn to_json(&self) -> Value {
+        let s = match self {
+            Self::RejectPublish => "RejectPublish",
+            Self::DropOldest => "DropOldest",
+            Self::DropNewest => "DropNewest",
+        };
+        Value::String(s.to_string())
+    }
+}
+
+impl FromJson for OverflowPolicy {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        let s = String::from_json(val)?;
+        match s.as_str() {
+            "RejectPublish" => Ok(Self::RejectPublish),
+            "DropOldest" => Ok(Self::DropOldest),
+            "DropNewest" => Ok(Self::DropNewest),
+            other => Err(CodecError::message(format!("Unknown OverflowPolicy: {other}"))),
+        }
+    }
 }
 
 #[derive(Debug, Default)]

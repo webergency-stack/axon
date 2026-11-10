@@ -146,7 +146,12 @@ tail -n +$PAYLOAD_LINE "$0" | tar -xz -C "$TEMP_DIR"
 if command -v systemctl &> /dev/null; then
     if systemctl is-active --quiet axon 2>/dev/null; then
         echo "--> Draining active clients gracefully before upgrade..."
-        curl -s -X POST http://127.0.0.1:8886/admin/drain 2>/dev/null || true
+        ADMIN_TOKEN=$(grep -E '^[[:space:]]*admin_token[[:space:]]*=' /etc/axon/axon.toml 2>/dev/null | sed -E 's/.*=[[:space:]]*["'"'"']?([^"'"'"']*)["'"'"']?.*/\1/' || true)
+        if [ -n "$ADMIN_TOKEN" ]; then
+            curl -s -X POST -H "X-Axon-Admin-Token: $ADMIN_TOKEN" http://127.0.0.1:8886/admin/drain 2>/dev/null || true
+        else
+            curl -s -X POST http://127.0.0.1:8886/admin/drain 2>/dev/null || true
+        fi
         systemctl stop axon 2>/dev/null || true
     fi
 fi
@@ -271,7 +276,6 @@ Type=simple
 User=axon
 Group=axon
 ExecStart=/usr/local/lib/axon/axon-server /etc/axon/axon.toml
-ExecStopPost=/bin/sh -c 'curl -s -X POST http://127.0.0.1:8886/admin/drain 2>/dev/null || true'
 Restart=always
 RestartSec=5
 TimeoutStopSec=30

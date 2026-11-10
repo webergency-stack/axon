@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::time::{Duration, sleep};
+use std::time::Duration;
+use webergency_stack_core::rt::{sleep, spawn};
 
 use crate::types::{MeshCommand, MeshTypeConfig};
 
@@ -15,11 +16,11 @@ impl LeaderTimerLoop {
         }
     }
 
-    pub fn start(&self, raft: openraft::Raft<MeshTypeConfig>, interval_ms: u64) {
+    pub fn start(&self, raft: webergency_stack_core::consensus::Raft<MeshTypeConfig>, interval_ms: u64) {
         let running = self.running.clone();
         running.store(true, Ordering::SeqCst);
 
-        tokio::spawn(async move {
+        spawn(async move {
             while running.load(Ordering::SeqCst) {
                 sleep(Duration::from_millis(interval_ms)).await;
 

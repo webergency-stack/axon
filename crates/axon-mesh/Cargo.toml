@@ -9,15 +9,6 @@ license.workspace = true
 axon-protocol.workspace = true
 axon-storage.workspace = true
 axon-engine.workspace = true
-bytes.workspace = true
-openraft.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
-tokio.workspace = true
-tracing.workspace = true
-crc32fast.workspace = true
+webergency-stack-core.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-tempfile = "3.17"

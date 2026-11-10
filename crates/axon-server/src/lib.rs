@@ -6,9 +6,6 @@ pub mod tls;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::net::TcpListener;
-use tokio::sync::{RwLock, broadcast};
-use tokio_util::sync::CancellationToken;
 
 use axon_engine::processor::pubsub::OverflowPolicy;
 use axon_engine::{
@@ -19,8 +16,12 @@ use axon_mesh::leader_timers::LeaderTimerLoop;
 use axon_mesh::network::{MeshNetworkFactory, MeshNetworkHub};
 use axon_mesh::state_machine::AxonStateMachine;
 use axon_mesh::types::MeshTypeConfig;
-use axon_storage::RaftLogStore;
-use openraft::{BasicNode, Config, Raft};
+use axon_protocol::log;
+use axon_protocol::sync::CancellationToken;
+use webergency_stack_core::consensus::storage::FileRaftLogStore;
+use webergency_stack_core::consensus::{BasicNode, Config, Raft};
+use webergency_stack_core::net::TcpListener;
+use webergency_stack_core::rt::{AsyncRwLock as RwLock, JoinHandle, broadcast, select, spawn};
 
 use crate::config::ServerConfig;
 use crate::connector::connection::{BrokerEvent, ConnectionContext, ConnectionHandler};
@@ -37,13 +38,15 @@ pub struct AxonServer {
     pub ht_addr: Option<SocketAddr>,
     pub lb_addr: Option<SocketAddr>,
     pub ws_addr: Option<SocketAddr>,
+    pub mqtt_addr: Option<SocketAddr>,
     pub http_addr: Option<SocketAddr>,
     pub cluster_addr: Option<SocketAddr>,
-    ht_handle: Option<tokio::task::JoinHandle<()>>,
-    lb_handle: Option<tokio::task::JoinHandle<()>>,
-    ws_handle: Option<tokio::task::JoinHandle<()>>,
-    http_handle: Option<tokio::task::JoinHandle<()>>,
-    cluster_handle: Option<tokio::task::JoinHandle<()>>,
+    ht_handle: Option<JoinHandle<()>>,
+    lb_handle: Option<JoinHandle<()>>,
+    ws_handle: Option<JoinHandle<()>>,
+    mqtt_handle: Option<JoinHandle<()>>,
+    http_handle: Option<JoinHandle<()>>,
+    cluster_handle: Option<JoinHandle<()>>,
 }
 
 impl AxonServer {
@@ -52,6 +55,37 @@ impl AxonServer {
         hub: Option<MeshNetworkHub>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let node_id = config.node_id;
+
+        // 0. In-process storage verification & automated backward-compatible migration
+        let storage_report = axon_storage::inspect_storage(&config.data_dir)?;
+        if !storage_report.is_compatible() {
+            return Err(format!(
+                "Incompatible on-disk storage format in {}: found {} incompatible segment(s)",
+                config.data_dir, storage_report.incompatible_segments
+            )
+            .into());
+        }
+        if storage_report.needs_migration() {
+            if config.auto_migrate {
+                log::info!(
+                    "Auto-migrating on-disk storage in {} (detected {} legacy segment(s))...",
+                    config.data_dir,
+                    storage_report.legacy_segments
+                );
+                let count = axon_storage::migrate_storage(&config.data_dir)?;
+                log::info!(
+                    "Storage auto-migration completed: upgraded {} segment(s) to V{}",
+                    count,
+                    axon_storage::segment::CURRENT_STORAGE_FORMAT
+                );
+            } else {
+                return Err(format!(
+                    "On-disk storage in {} requires migration ({} legacy segment(s)), but auto_migrate is disabled",
+                    config.data_dir, storage_report.legacy_segments
+                )
+                .into());
+            }
+        }
 
         // 1. Auth Provider setup
         let mut auth_provider = AuthProvider::new();
@@ -75,71 +109,106 @@ impl AxonServer {
         }
         let auth_provider = Arc::new(auth_provider);
 
-        // 2. ACL Engine setup
-        let mut acl_engine = AclEngine::new();
-        for acl in &config.acls {
-            let mut perms = Vec::new();
-            for p_str in &acl.permissions {
-                if let Some(perm) = Permission::from_str_name(p_str) {
-                    perms.push(perm);
+        // 2. State Machine & Persistent Raft Log Store setup + Cold-Restart Recovery
+        let raft_dir = std::path::Path::new(&config.data_dir).join("raft");
+        let mut log_store = FileRaftLogStore::<MeshTypeConfig>::open(&raft_dir).map_err(|e| {
+            format!(
+                "Failed to open persistent Raft log store in {}: {e}",
+                raft_dir.display()
+            )
+        })?;
+
+        let acl_engine = Arc::new(RwLock::new(AclEngine::new()));
+        let router = Arc::new(RwLock::new(QueueRouter::new()));
+        let sessions = Arc::new(RwLock::new(SessionRegistry::new()));
+        let quotas = Arc::new(RwLock::new(axon_engine::quotas::QuotaManager::new()));
+
+        let mut state_machine = AxonStateMachine::new(
+            router.clone(),
+            sessions,
+            acl_engine.clone(),
+            quotas.clone(),
+        )
+        .with_persistence_dir(&raft_dir);
+
+        // Step A: Load persisted snapshot if present
+        let snap_loaded = state_machine.load_snapshot_from_disk().await?;
+
+        // Step B: Ensure static config items (ACLs, queues, tenant quotas) exist without
+        // overwriting any queues/messages already recovered from snapshot
+        {
+            let mut acls_guard = acl_engine.write().await;
+            for acl in &config.acls {
+                let mut perms = Vec::new();
+                for p_str in &acl.permissions {
+                    if let Some(perm) = Permission::from_str_name(p_str) {
+                        perms.push(perm);
+                    }
+                }
+                let tenant = acl.tenant_id.as_deref().unwrap_or("*");
+                let already_exists = acls_guard.rules().iter().any(|r| {
+                    r.tenant_id == tenant
+                        && r.role == acl.role
+                        && r.pattern == acl.pattern
+                        && r.permissions == perms
+                });
+                if !already_exists {
+                    acls_guard.add_rule(AclRule::new_tenant(tenant, &acl.role, perms, &acl.pattern));
                 }
             }
-            let tenant = acl.tenant_id.as_deref().unwrap_or("*");
-            acl_engine.add_rule(AclRule::new_tenant(tenant, &acl.role, perms, &acl.pattern));
         }
-        let acl_engine = Arc::new(RwLock::new(acl_engine));
+        {
+            let mut router_guard = router.write().await;
+            for q in &config.queues {
+                if router_guard.get_queue(&q.name).is_some() {
+                    continue;
+                }
+                let q_type = match q.queue_type.as_str() {
+                    "pubsub" => QueueType::PubSub,
+                    "single_consumer" => QueueType::SingleConsumer,
+                    "multi_consumer" => QueueType::MultiConsumer,
+                    _ => QueueType::PubSub,
+                };
+                let policy = match q.overflow_policy.as_str() {
+                    "drop-oldest" => OverflowPolicy::DropOldest,
+                    "drop-newest" => OverflowPolicy::DropNewest,
+                    _ => OverflowPolicy::RejectPublish,
+                };
 
-        // 3. Queue Router setup
-        let mut router = QueueRouter::new();
-        for q in &config.queues {
-            let q_type = match q.queue_type.as_str() {
-                "pubsub" => QueueType::PubSub,
-                "single_consumer" => QueueType::SingleConsumer,
-                "multi_consumer" => QueueType::MultiConsumer,
-                _ => QueueType::PubSub,
-            };
-            let policy = match q.overflow_policy.as_str() {
-                "drop-oldest" => OverflowPolicy::DropOldest,
-                "drop-newest" => OverflowPolicy::DropNewest,
-                _ => OverflowPolicy::RejectPublish,
-            };
-
-            let mut qc = QueueConfig::new(&q.name, q_type).with_capacity(q.max_messages, policy);
-            qc.max_bytes = q.max_bytes;
-            if let Some(ref dlq) = q.dlq {
-                qc = qc.with_dlq(dlq);
+                let mut qc = QueueConfig::new(&q.name, q_type).with_capacity(q.max_messages, policy);
+                qc.max_bytes = q.max_bytes;
+                if let Some(ref dlq) = q.dlq {
+                    qc = qc.with_dlq(dlq);
+                }
+                let _ = router_guard.create_queue(qc);
             }
-            let _ = router.create_queue(qc);
         }
-        let router = Arc::new(RwLock::new(router));
-
-        // 4. Session Registry & Quota Manager setup
-        let sessions = Arc::new(RwLock::new(SessionRegistry::new()));
-
-        let mut quota_manager = axon_engine::quotas::QuotaManager::new();
-        for t in &config.tenants {
-            let mut q = axon_engine::quotas::TenantQuotas::default();
-            if let Some(mq) = t.max_queues {
-                q.max_queues = mq;
+        {
+            let mut quota_guard = quotas.write().await;
+            for t in &config.tenants {
+                let mut q = quota_guard.get_tenant_quotas(&t.name);
+                if let Some(mq) = t.max_queues {
+                    q.max_queues = mq;
+                }
+                if let Some(ms) = t.max_storage_bytes {
+                    q.max_storage_bytes = ms;
+                }
+                if let Some(mr) = t.max_publish_rate_bytes_per_sec {
+                    q.max_publish_rate_bytes_per_sec = mr;
+                }
+                if let Some(mc) = t.max_connections {
+                    q.max_connections = mc;
+                }
+                if let Some(mi) = t.max_inflight_leases {
+                    q.max_inflight_leases = mi;
+                }
+                quota_guard.set_tenant_quotas(&t.name, q);
             }
-            if let Some(ms) = t.max_storage_bytes {
-                q.max_storage_bytes = ms;
-            }
-            if let Some(mr) = t.max_publish_rate_bytes_per_sec {
-                q.max_publish_rate_bytes_per_sec = mr;
-            }
-            if let Some(mc) = t.max_connections {
-                q.max_connections = mc;
-            }
-            if let Some(mi) = t.max_inflight_leases {
-                q.max_inflight_leases = mi;
-            }
-            quota_manager.set_tenant_quotas(&t.name, q);
         }
-        let quotas = Arc::new(RwLock::new(quota_manager));
 
-        // 5. State Machine setup
-        let state_machine = AxonStateMachine::new(router, sessions, acl_engine, quotas);
+        // Step C: Replay any committed Raft WAL entries newer than the snapshot
+        let wal_replayed = state_machine.replay_wal_from_disk(&mut log_store).await?;
+        let recovered = snap_loaded || wal_replayed;
 
         // 6. Mesh & Raft consensus setup
         let mesh_hub = hub.unwrap_or_default();
@@ -152,7 +221,25 @@ impl AxonServer {
             ..Default::default()
         };
 
-        let log_store = RaftLogStore::<MeshTypeConfig>::new();
+        let cluster_mtls = if let Some(ref tls_cfg) = config.connectors.tls
+            && tls_cfg.enabled
+            && let Some(ref ca_path) = tls_cfg.ca_cert_path
+        {
+            let custom = webergency_stack_core::net::ClusterMtlsConfig::from_pem_files(
+                &tls_cfg.cert_path,
+                &tls_cfg.key_path,
+                ca_path,
+                None,
+            )?;
+            axon_mesh::network::set_global_cluster_mtls_config(Some(custom.clone()));
+            custom
+        } else {
+            axon_mesh::network::set_global_cluster_mtls_config(None);
+            webergency_stack_core::net::ClusterMtlsConfig::from_cluster_secret(
+                &config.cluster.secret,
+            )
+        };
+
         let network = MeshNetworkFactory::new(mesh_hub.clone(), &config.cluster.secret);
 
         let raft = Raft::new(
@@ -166,16 +253,21 @@ impl AxonServer {
 
         mesh_hub.register(node_id, raft.clone()).await;
 
-        // Auto-initialize cluster if no peers defined (standalone bootstrap)
+        // Auto-initialize cluster if no peers defined (standalone bootstrap), or trigger
+        // immediate leader election if recovering an already-initialized standalone node
         if config.cluster.peers.is_empty() {
-            let mut members = BTreeMap::new();
-            members.insert(
-                node_id,
-                BasicNode {
-                    addr: config.cluster.listen_addr.clone(),
-                },
-            );
-            let _ = raft.initialize(members).await;
+            if !recovered {
+                let mut members = BTreeMap::new();
+                members.insert(
+                    node_id,
+                    BasicNode {
+                        addr: config.cluster.listen_addr.clone(),
+                    },
+                );
+                let _ = raft.initialize(members).await;
+            } else {
+                let _ = raft.trigger().elect().await;
+            }
         }
 
         // 7. Leader Timers
@@ -212,7 +304,7 @@ impl AxonServer {
         if let Some(ref ht_cfg) = config.connectors.high_throughput
             && ht_cfg.enabled
         {
-            let listener = TcpListener::bind(&ht_cfg.listen_addr).await?;
+            let listener = TcpListener::bind(&ht_cfg.listen_addr)?;
             let bound_addr = listener.local_addr()?;
             ht_addr = Some(bound_addr);
 
@@ -229,22 +321,23 @@ impl AxonServer {
             let token = cancel_token.clone();
             let max_frame = ht_cfg.max_frame_size;
 
-            let handle = tokio::spawn(async move {
+            let handle = spawn(async move {
                 loop {
-                    tokio::select! {
+                    select! {
                         _ = token.cancelled() => break,
                         accept_res = listener.accept() => {
                             match accept_res {
                                 Ok((stream, _)) => {
                                     let h = ConnectionHandler::new(ctx.clone());
                                     let tls = ht_acceptor.clone();
-                                    tokio::spawn(async move {
+                                    spawn(async move {
+                                        let _ = stream.set_nodelay(true);
                                         if let Some(acceptor) = tls {
                                             if let Ok(tls_stream) = acceptor.accept(stream).await {
                                                 let _ = h.run_stream(tls_stream, max_frame).await;
                                             }
                                         } else {
-                                            let _ = h.run(stream, max_frame, false).await;
+                                            let _ = h.run(stream, max_frame, true).await;
                                         }
                                     });
                                 }
@@ -263,7 +356,7 @@ impl AxonServer {
         if let Some(ref lb_cfg) = config.connectors.low_bandwidth
             && lb_cfg.enabled
         {
-            let listener = TcpListener::bind(&lb_cfg.listen_addr).await?;
+            let listener = TcpListener::bind(&lb_cfg.listen_addr)?;
             let bound_addr = listener.local_addr()?;
             lb_addr = Some(bound_addr);
 
@@ -281,16 +374,16 @@ impl AxonServer {
             let max_frame = lb_cfg.max_frame_size;
             let nodelay = lb_cfg.tcp_nodelay;
 
-            let handle = tokio::spawn(async move {
+            let handle = spawn(async move {
                 loop {
-                    tokio::select! {
+                    select! {
                         _ = token.cancelled() => break,
                         accept_res = listener.accept() => {
                             match accept_res {
                                 Ok((stream, _)) => {
                                     let h = ConnectionHandler::new(ctx.clone());
                                     let tls = lb_acceptor.clone();
-                                    tokio::spawn(async move {
+                                    spawn(async move {
                                         if nodelay {
                                             let _ = stream.set_nodelay(true);
                                         }
@@ -318,7 +411,7 @@ impl AxonServer {
         if let Some(ref ws_cfg) = config.connectors.websocket
             && ws_cfg.enabled
         {
-            let listener = TcpListener::bind(&ws_cfg.listen_addr).await?;
+            let listener = TcpListener::bind(&ws_cfg.listen_addr)?;
             let bound_addr = listener.local_addr()?;
             ws_addr = Some(bound_addr);
 
@@ -335,16 +428,17 @@ impl AxonServer {
             let token = cancel_token.clone();
             let max_frame = ws_cfg.max_frame_size;
 
-            let handle = tokio::spawn(async move {
+            let handle = spawn(async move {
                 loop {
-                    tokio::select! {
+                    select! {
                         _ = token.cancelled() => break,
                         accept_res = listener.accept() => {
                             match accept_res {
                                 Ok((stream, _)) => {
                                     let h = ConnectionHandler::new(ctx.clone());
                                     let tls = ws_acceptor.clone();
-                                    tokio::spawn(async move {
+                                    spawn(async move {
+                                        let _ = stream.set_nodelay(true);
                                         if let Some(acceptor) = tls {
                                             if let Ok(tls_stream) = acceptor.accept(stream).await {
                                                 let _ = h.run_websocket(tls_stream, max_frame).await;
@@ -363,6 +457,72 @@ impl AxonServer {
             ws_handle = Some(handle);
         }
 
+        // 11b. Start MQTT 3.1.1 / 5.0 Listener (if enabled)
+        let mut mqtt_addr = None;
+        let mut mqtt_handle = None;
+        if let Some(ref mqtt_cfg) = config.connectors.mqtt
+            && mqtt_cfg.enabled
+        {
+            let listener = TcpListener::bind(&mqtt_cfg.listen_addr)?;
+            let bound_addr = listener.local_addr()?;
+            mqtt_addr = Some(bound_addr);
+
+            let mqtt_tls = mqtt_cfg.tls.as_ref().or(config.connectors.tls.as_ref());
+            let mqtt_acceptor = if let Some(tls_cfg) = mqtt_tls
+                && tls_cfg.enabled
+            {
+                Some(crate::tls::create_tls_acceptor(tls_cfg)?)
+            } else {
+                None
+            };
+
+            let ctx = context.clone();
+            let token = cancel_token.clone();
+            let max_frame = mqtt_cfg.max_frame_size;
+            let default_q = mqtt_cfg.default_queue.clone();
+
+            let handle = spawn(async move {
+                loop {
+                    select! {
+                        _ = token.cancelled() => break,
+                        accept_res = listener.accept() => {
+                            match accept_res {
+                                Ok((stream, _)) => {
+                                    let conn_ctx = ctx.clone();
+                                    let tls = mqtt_acceptor.clone();
+                                    let def_q = default_q.clone();
+                                    spawn(async move {
+                                        let _ = stream.set_nodelay(true);
+                                        if let Some(acceptor) = tls {
+                                            if let Ok(tls_stream) = acceptor.accept(stream).await {
+                                                let _ = crate::connector::run_mqtt_stream(
+                                                    tls_stream,
+                                                    conn_ctx,
+                                                    def_q,
+                                                    max_frame,
+                                                )
+                                                .await;
+                                            }
+                                        } else {
+                                            let _ = crate::connector::run_mqtt_stream(
+                                                stream,
+                                                conn_ctx,
+                                                def_q,
+                                                max_frame,
+                                            )
+                                            .await;
+                                        }
+                                    });
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            });
+            mqtt_handle = Some(handle);
+        }
+
         // 12. Start HTTP Metrics & Health Server (if enabled)
         let mut http_addr = None;
         let mut http_handle = None;
@@ -374,7 +534,10 @@ impl AxonServer {
                 raft.clone(),
                 state_machine.clone(),
                 is_draining.clone(),
-            );
+                http_cfg.admin_token.clone(),
+            )
+            .with_auth_provider(auth_provider.clone())
+            .with_cancel_token(cancel_token.clone());
             let (addr, handle) = server.run().await?;
             http_addr = Some(addr);
             http_handle = Some(handle);
@@ -384,28 +547,31 @@ impl AxonServer {
         let mut cluster_addr = None;
         let mut cluster_handle = None;
         if !config.cluster.listen_addr.is_empty() {
-            match TcpListener::bind(&config.cluster.listen_addr).await {
+            match TcpListener::bind(&config.cluster.listen_addr) {
                 Ok(listener) => {
                     let bound_addr = listener.local_addr().ok();
                     cluster_addr = bound_addr;
                     let raft_for_listener = raft.clone();
                     let secret_for_listener = config.cluster.secret.clone();
+                    let mtls_for_listener = cluster_mtls.clone();
                     let token = cancel_token.clone();
 
-                    let handle = tokio::spawn(async move {
+                    let handle = spawn(async move {
                         loop {
-                            tokio::select! {
+                            select! {
                                 _ = token.cancelled() => break,
                                 accept_res = listener.accept() => {
                                     match accept_res {
                                         Ok((stream, _)) => {
                                             let raft_clone = raft_for_listener.clone();
                                             let secret_clone = secret_for_listener.clone();
-                                            tokio::spawn(async move {
-                                                let _ = axon_mesh::network::handle_raft_tcp_connection(
+                                            let mtls_clone = mtls_for_listener.clone();
+                                            spawn(async move {
+                                                let _ = axon_mesh::network::handle_raft_tcp_connection_with_mtls(
                                                     stream,
                                                     secret_clone,
                                                     raft_clone,
+                                                    mtls_clone,
                                                 ).await;
                                             });
                                         }
@@ -418,7 +584,7 @@ impl AxonServer {
                     cluster_handle = Some(handle);
                 }
                 Err(e) => {
-                    tracing::debug!(
+                    log::debug!(
                         "Cluster Raft TCP listener not bound on {}: {}",
                         config.cluster.listen_addr,
                         e
@@ -439,11 +605,13 @@ impl AxonServer {
             ht_addr,
             lb_addr,
             ws_addr,
+            mqtt_addr,
             http_addr,
             cluster_addr,
             ht_handle,
             lb_handle,
             ws_handle,
+            mqtt_handle,
             http_handle,
             cluster_handle,
         })
@@ -461,6 +629,10 @@ impl AxonServer {
         self.ws_addr
     }
 
+    pub fn mqtt_addr(&self) -> Option<SocketAddr> {
+        self.mqtt_addr
+    }
+
     pub fn http_addr(&self) -> Option<SocketAddr> {
         self.http_addr
     }
@@ -472,20 +644,26 @@ impl AxonServer {
     pub async fn shutdown(&self) {
         self.cancel_token.cancel();
         self.leader_timers.stop();
-        if let Some(ref h) = self.ht_handle {
-            h.abort();
-        }
-        if let Some(ref h) = self.lb_handle {
-            h.abort();
-        }
-        if let Some(ref h) = self.ws_handle {
-            h.abort();
-        }
-        if let Some(ref h) = self.http_handle {
-            h.abort();
-        }
-        if let Some(ref h) = self.cluster_handle {
-            h.abort();
-        }
+        let _ = self.state_machine.save_snapshot_to_disk().await;
+        let _ = self.raft.shutdown().await;
+        let _ = (
+            &self.ht_handle,
+            &self.lb_handle,
+            &self.ws_handle,
+            &self.mqtt_handle,
+            &self.http_handle,
+            &self.cluster_handle,
+        );
+    }
+}
+
+impl Drop for AxonServer {
+    fn drop(&mut self) {
+        self.cancel_token.cancel();
+        self.leader_timers.stop();
+        let raft = self.raft.clone();
+        std::mem::drop(webergency_stack_core::rt::spawn(async move {
+            let _ = raft.shutdown().await;
+        }));
     }
 }

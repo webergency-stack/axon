@@ -1,27 +1,69 @@
-use bytes::Bytes;
-use crc32fast::Hasher;
-use serde::{Deserialize, Serialize};
+use axon_protocol::bytes::Bytes;
+use axon_protocol::json::{CodecError, FromJson, ToJson, Value, json};
+use webergency_stack_core::codec::crc32::Hasher;
 use std::collections::HashMap;
 
 pub const DEFAULT_STREAM_PARTITIONS: usize = 12;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamRecord {
     pub offset: u64,
     pub payload: Bytes,
-    #[serde(default)]
     pub key: Option<String>,
-    #[serde(default)]
     pub timestamp_ms: u64,
 }
 
+impl ToJson for StreamRecord {
+    fn to_json(&self) -> Value {
+        json!({
+            "offset": self.offset,
+            "payload": self.payload,
+            "key": self.key,
+            "timestamp_ms": self.timestamp_ms,
+        })
+    }
+}
+
+impl FromJson for StreamRecord {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            offset: val.get_as("offset")?,
+            payload: val.get_as("payload")?,
+            key: val.get_as_opt("key")?,
+            timestamp_ms: val.get_or_default("timestamp_ms"),
+        })
+    }
+}
+
 /// A single ordered partition within a multi-consumer stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamPartition {
     pub partition_id: usize,
     pub records: Vec<StreamRecord>,
     pub cursors: HashMap<String, u64>,
     pub next_offset: u64,
+}
+
+impl ToJson for StreamPartition {
+    fn to_json(&self) -> Value {
+        json!({
+            "partition_id": self.partition_id,
+            "records": self.records,
+            "cursors": self.cursors,
+            "next_offset": self.next_offset,
+        })
+    }
+}
+
+impl FromJson for StreamPartition {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            partition_id: val.get_as("partition_id")?,
+            records: val.get_as("records")?,
+            cursors: val.get_as("cursors")?,
+            next_offset: val.get_as("next_offset")?,
+        })
+    }
 }
 
 impl StreamPartition {
@@ -132,7 +174,7 @@ impl StreamPartition {
 
 /// A partitioned multi-consumer stream processor.
 /// Defaults to 12 partitions per stream (configurable on queue creation).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct MultiConsumerProcessor {
     pub partitions: Vec<StreamPartition>,
 }
@@ -371,14 +413,32 @@ impl MultiConsumerProcessor {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct StreamSnapshot {
-    #[serde(default)]
     pub records: Vec<StreamRecord>,
-    #[serde(default)]
     pub cursors: HashMap<String, u64>,
-    #[serde(default)]
     pub next_offset: u64,
-    #[serde(default)]
     pub partitions: Vec<StreamPartition>,
+}
+
+impl ToJson for StreamSnapshot {
+    fn to_json(&self) -> Value {
+        json!({
+            "records": self.records,
+            "cursors": self.cursors,
+            "next_offset": self.next_offset,
+            "partitions": self.partitions,
+        })
+    }
+}
+
+impl FromJson for StreamSnapshot {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            records: val.get_or_default("records"),
+            cursors: val.get_or_default("cursors"),
+            next_offset: val.get_or_default("next_offset"),
+            partitions: val.get_or_default("partitions"),
+        })
+    }
 }

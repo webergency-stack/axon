@@ -1,5 +1,7 @@
-use bytes::{Bytes, BytesMut};
-use tokio_util::codec::{Decoder, Encoder};
+use axon_protocol::bytes::{Bytes, BytesMut};
+use axon_protocol::codec::{Decoder, Encoder};
+use axon_protocol::json;
+use webergency_stack_core::codec::crc32::crc32;
 
 use axon_protocol::{
     AxonCodecError, AxonFrame, AxonFrameCodec, CompactFrame, FrameFlags, MAGIC, PROTOCOL_VERSION,
@@ -93,7 +95,7 @@ fn test_standard_frame_all_opcodes_byte_offsets() {
         assert_eq!(p_len as usize, payload.len());
 
         let header_crc = u16::from_be_bytes([buf[14], buf[15]]);
-        let expected_header_crc = (crc32fast::hash(&buf[0..14]) & 0xFFFF) as u16;
+        let expected_header_crc = (crc32(&buf[0..14]) & 0xFFFF) as u16;
         assert_eq!(header_crc, expected_header_crc);
 
         assert_eq!(&buf[16..16 + payload.len()], payload.as_ref());
@@ -140,7 +142,7 @@ fn test_standard_frame_with_integrity_crc32() {
         buf[16 + payload.len() + 2],
         buf[16 + payload.len() + 3],
     ]);
-    assert_eq!(trailing_crc, crc32fast::hash(&payload));
+    assert_eq!(trailing_crc, crc32(&payload));
 
     let decoded = codec.decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded, AxonFrame::Standard(frame));
@@ -283,7 +285,7 @@ fn test_handshake_frame_codec_roundtrip() {
         capabilities: capabilities::CAP_MICRO_BATCH | capabilities::CAP_BINARY_STREAM,
     };
 
-    let req_payload = serde_json::to_vec(&req).unwrap();
+    let req_payload = json::to_vec(&req).unwrap();
     let frame = StandardFrame {
         opcode: StandardOpcode::Handshake,
         flags: FrameFlags::default(),
@@ -300,8 +302,7 @@ fn test_handshake_frame_codec_roundtrip() {
         AxonFrame::Standard(decoded_frame) => {
             assert_eq!(decoded_frame.opcode, StandardOpcode::Handshake);
             assert_eq!(decoded_frame.correlation_id, 101);
-            let parsed_req: HandshakeRequest =
-                serde_json::from_slice(&decoded_frame.payload).unwrap();
+            let parsed_req: HandshakeRequest = json::from_slice(&decoded_frame.payload).unwrap();
             assert_eq!(parsed_req, req);
         }
         _ => panic!("Expected standard frame"),
@@ -315,7 +316,7 @@ fn test_handshake_frame_codec_roundtrip() {
         capabilities: capabilities::DEFAULT_SERVER_CAPABILITIES,
         deprecation_warnings: vec!["Notice: Opcode 0x99 deprecated".to_string()],
     };
-    let resp_payload = serde_json::to_vec(&resp).unwrap();
+    let resp_payload = json::to_vec(&resp).unwrap();
     let resp_frame = StandardFrame {
         opcode: StandardOpcode::HandshakeOk,
         flags: FrameFlags::default(),
@@ -331,8 +332,7 @@ fn test_handshake_frame_codec_roundtrip() {
     match decoded_resp {
         AxonFrame::Standard(decoded_frame) => {
             assert_eq!(decoded_frame.opcode, StandardOpcode::HandshakeOk);
-            let parsed_resp: HandshakeResponse =
-                serde_json::from_slice(&decoded_frame.payload).unwrap();
+            let parsed_resp: HandshakeResponse = json::from_slice(&decoded_frame.payload).unwrap();
             assert_eq!(parsed_resp, resp);
         }
         _ => panic!("Expected standard frame"),

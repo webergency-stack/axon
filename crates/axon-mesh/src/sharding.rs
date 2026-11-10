@@ -1,22 +1,60 @@
-use crc32fast::Hasher;
-use serde::{Deserialize, Serialize};
+use axon_protocol::json::{CodecError, FromJson, ToJson, Value, json};
+use webergency_stack_core::codec::crc32::Hasher;
 
 pub const DEFAULT_CLUSTER_SHARDS: usize = 360;
 pub const DEFAULT_STREAM_PARTITIONS: usize = 12;
 
 /// Represents the placement and replication assignment of a single consensus shard.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardPlacement {
     pub shard_id: usize,
     pub leader_node_id: u64,
     pub replica_node_ids: Vec<u64>,
 }
 
+impl ToJson for ShardPlacement {
+    fn to_json(&self) -> Value {
+        json!({
+            "shard_id": self.shard_id,
+            "leader_node_id": self.leader_node_id,
+            "replica_node_ids": self.replica_node_ids,
+        })
+    }
+}
+
+impl FromJson for ShardPlacement {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            shard_id: val.get_as("shard_id")?,
+            leader_node_id: val.get_as("leader_node_id")?,
+            replica_node_ids: val.get_as("replica_node_ids")?,
+        })
+    }
+}
+
 /// Shard topology managing the partition shards across cluster membership.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardTopology {
     pub total_shards: usize,
     pub shards: Vec<ShardPlacement>,
+}
+
+impl ToJson for ShardTopology {
+    fn to_json(&self) -> Value {
+        json!({
+            "total_shards": self.total_shards,
+            "shards": self.shards,
+        })
+    }
+}
+
+impl FromJson for ShardTopology {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            total_shards: val.get_as("total_shards")?,
+            shards: val.get_as("shards")?,
+        })
+    }
 }
 
 impl ShardTopology {

@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-Dwarnings"
+
+jobs:
+  lint-and-test:
+    name: Lint, Test & Zero-Dep Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Checkout sibling webergency-stack/core
+        uses: actions/checkout@v4
+        with:
+          repository: webergency-stack/core
+          path: .core-checkout
+
+      - name: Place sibling core at ../core
+        run: |
+          rm -rf ../core
+          mv .core-checkout ../core
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run test suite
+        run: cargo test --all-targets
+
+      - name: Zero-Dependency Audit (zero-dep-audit)
+        run: |
+          set -eu
+          for manifest in Cargo.toml crates/*/Cargo.toml; do
+            bad=$(awk '
+              /^\[(workspace\.)?(dev-|build-)?dependencies\]/ { in_deps=1; next }
+              /^\[/ { in_deps=0 }
+              in_deps && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=/ {
+                dep=$1
+                gsub(/[[:space:]]*=.*/, "", dep)
+                if (dep != "webergency-stack-core" && dep !~ /^axon-/) {
+                  print FILENAME ":" FNR ": " $0
+                }
+              }
+            ' "$manifest")
+            if [ -n "$bad" ]; then
+              echo "ERROR: Unauthorized external dependency found:"
+              echo "$bad"
+              exit 1
+            fi
+          done
+          echo "Verified: Only workspace crates and webergency-stack-core are referenced."

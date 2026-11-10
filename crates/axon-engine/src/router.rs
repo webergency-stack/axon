@@ -1,7 +1,7 @@
-use bytes::Bytes;
-use serde::{Deserialize, Serialize};
+use axon_protocol::bytes::Bytes;
+use axon_protocol::json::{CodecError, FromJson, ToJson, Value, json};
 use std::collections::{HashMap, HashSet};
-use thiserror::Error;
+use std::fmt;
 
 use crate::processor::pubsub::{OverflowPolicy, PubSubProcessor};
 use crate::processor::stream::{MultiConsumerProcessor, StreamRecord, StreamSnapshot};
@@ -9,28 +9,62 @@ use crate::processor::work_queue::{
     NackOutcome, SingleConsumerProcessor, SingleConsumerSnapshot, WorkItem,
 };
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum QueueRouterError {
-    #[error("Queue not found: {0}")]
     QueueNotFound(String),
-    #[error("Queue already exists: {0}")]
     QueueAlreadyExists(String),
-    #[error("Queue capacity reached: max {max}")]
     CapacityReached { max: usize },
-    #[error("Queue type mismatch: expected {expected}, found {found}")]
     TypeMismatch {
         expected: &'static str,
         found: &'static str,
     },
-    #[error("Unauthorized: {0}")]
     Unauthorized(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Display for QueueRouterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::QueueNotFound(name) => write!(f, "Queue not found: {name}"),
+            Self::QueueAlreadyExists(name) => write!(f, "Queue already exists: {name}"),
+            Self::CapacityReached { max } => write!(f, "Queue capacity reached: max {max}"),
+            Self::TypeMismatch { expected, found } => {
+                write!(f, "Queue type mismatch: expected {expected}, found {found}")
+            }
+            Self::Unauthorized(msg) => write!(f, "Unauthorized: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for QueueRouterError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueType {
     PubSub,
     SingleConsumer,
     MultiConsumer,
+}
+
+impl ToJson for QueueType {
+    fn to_json(&self) -> Value {
+        let s = match self {
+            Self::PubSub => "PubSub",
+            Self::SingleConsumer => "SingleConsumer",
+            Self::MultiConsumer => "MultiConsumer",
+        };
+        Value::String(s.to_string())
+    }
+}
+
+impl FromJson for QueueType {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        let s = String::from_json(val)?;
+        match s.as_str() {
+            "PubSub" => Ok(Self::PubSub),
+            "SingleConsumer" => Ok(Self::SingleConsumer),
+            "MultiConsumer" => Ok(Self::MultiConsumer),
+            other => Err(CodecError::message(format!("Unknown QueueType: {other}"))),
+        }
+    }
 }
 
 pub const DEFAULT_STREAM_PARTITIONS: usize = crate::processor::stream::DEFAULT_STREAM_PARTITIONS;
@@ -39,7 +73,7 @@ fn default_stream_partitions() -> usize {
     DEFAULT_STREAM_PARTITIONS
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct QueueConfig {
     pub name: String,
     pub queue_type: QueueType,
@@ -47,8 +81,35 @@ pub struct QueueConfig {
     pub max_bytes: usize,
     pub overflow_policy: OverflowPolicy,
     pub dlq: Option<String>,
-    #[serde(default = "default_stream_partitions")]
     pub partitions: usize,
+}
+
+impl ToJson for QueueConfig {
+    fn to_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "queue_type": self.queue_type,
+            "max_messages": self.max_messages,
+            "max_bytes": self.max_bytes,
+            "overflow_policy": self.overflow_policy,
+            "dlq": self.dlq,
+            "partitions": self.partitions,
+        })
+    }
+}
+
+impl FromJson for QueueConfig {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            name: val.get_as("name")?,
+            queue_type: val.get_as("queue_type")?,
+            max_messages: val.get_as("max_messages")?,
+            max_bytes: val.get_as("max_bytes")?,
+            overflow_policy: val.get_as("overflow_policy")?,
+            dlq: val.get_as_opt("dlq")?,
+            partitions: val.get_as_or("partitions", default_stream_partitions()),
+        })
+    }
 }
 
 impl QueueConfig {
@@ -818,22 +879,91 @@ impl QueueRouter {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub enum QueueDataSnapshot {
     PubSub { retained: HashMap<String, Bytes> },
     SingleConsumer(SingleConsumerSnapshot),
     MultiConsumer(StreamSnapshot),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl ToJson for QueueDataSnapshot {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::PubSub { retained } => json!({
+                "type": "PubSub",
+                "retained": retained,
+            }),
+            Self::SingleConsumer(snap) => json!({
+                "type": "SingleConsumer",
+                "data": snap,
+            }),
+            Self::MultiConsumer(snap) => json!({
+                "type": "MultiConsumer",
+                "data": snap,
+            }),
+        }
+    }
+}
+
+impl FromJson for QueueDataSnapshot {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        let t: String = val.get_as("type")?;
+        match t.as_str() {
+            "PubSub" => Ok(Self::PubSub {
+                retained: val.get_as("retained")?,
+            }),
+            "SingleConsumer" => Ok(Self::SingleConsumer(val.get_as("data")?)),
+            "MultiConsumer" => Ok(Self::MultiConsumer(val.get_as("data")?)),
+            other => Err(CodecError::message(format!(
+                "Unknown QueueDataSnapshot type: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct QueueSnapshotEntry {
     pub config: QueueConfig,
     pub data: QueueDataSnapshot,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl ToJson for QueueSnapshotEntry {
+    fn to_json(&self) -> Value {
+        json!({
+            "config": self.config,
+            "data": self.data,
+        })
+    }
+}
+
+impl FromJson for QueueSnapshotEntry {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            config: val.get_as("config")?,
+            data: val.get_as("data")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct QueueRouterSnapshot {
     pub queues: Vec<QueueSnapshotEntry>,
+}
+
+impl ToJson for QueueRouterSnapshot {
+    fn to_json(&self) -> Value {
+        json!({
+            "queues": self.queues,
+        })
+    }
+}
+
+impl FromJson for QueueRouterSnapshot {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            queues: val.get_as("queues")?,
+        })
+    }
 }
 
 impl QueueInstance {

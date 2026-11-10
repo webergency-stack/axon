@@ -1,7 +1,25 @@
-use bytes::Bytes;
+use axon_protocol::bytes::Bytes;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
-use tempfile::tempdir;
+struct TempDir(std::path::PathBuf);
+impl TempDir {
+    fn new() -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("axon-wal-test-{}-{}", std::process::id(), id));
+        let _ = std::fs::create_dir_all(&path);
+        Self(path)
+    }
+    fn path(&self) -> &std::path::Path { &self.0 }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn tempdir() -> std::io::Result<TempDir> {
+    Ok(TempDir::new())
+}
 
 use axon_storage::{AxonStorageError, Record, SegmentWalStore, StorageEngine};
 
@@ -419,4 +437,49 @@ fn test_wal_superblock_and_legacy_backward_compatibility() {
             Bytes::from("legacy-next-1")
         );
     }
+}
+
+#[test]
+fn test_storage_inspection_and_migration() {
+    use axon_storage::{inspect_storage, migrate_storage};
+
+    let dir = tempdir().unwrap();
+
+    // 1. Create a legacy segment (unversioned, starts with WAL1)
+    let legacy_seg = dir.path().join("00000000000000000000.seg");
+    let mut store = SegmentWalStore::open(dir.path(), 8192).unwrap();
+    store
+        .append(Record::new(0, 100, Bytes::from("msg-for-migration")))
+        .unwrap();
+    store.flush().unwrap();
+    drop(store);
+
+    // Strip superblock to simulate legacy V0 segment
+    let full_data = std::fs::read(&legacy_seg).unwrap();
+    let legacy_raw = &full_data[64..];
+    assert_eq!(&legacy_raw[0..4], b"WAL1");
+    std::fs::write(&legacy_seg, legacy_raw).unwrap();
+
+    // 2. Run inspect_storage -> should detect 1 legacy segment needing migration
+    let report = inspect_storage(dir.path()).unwrap();
+    assert_eq!(report.total_segments, 1);
+    assert_eq!(report.legacy_segments, 1);
+    assert_eq!(report.incompatible_segments, 0);
+    assert!(report.needs_migration());
+    assert!(report.is_compatible());
+
+    // 3. Run migrate_storage -> should migrate 1 segment to V1
+    let migrated = migrate_storage(dir.path()).unwrap();
+    assert_eq!(migrated, 1);
+
+    // 4. Re-run inspect_storage -> 0 legacy segments, V1 format
+    let report_after = inspect_storage(dir.path()).unwrap();
+    assert_eq!(report_after.legacy_segments, 0);
+    assert!(!report_after.needs_migration());
+    assert_eq!(*report_after.format_versions.get(&1).unwrap(), 1);
+
+    // 5. Open store with SegmentWalStore and verify data is 100% intact
+    let store_after = SegmentWalStore::open(dir.path(), 8192).unwrap();
+    let rec = store_after.read_at(0).unwrap();
+    assert_eq!(rec.payload, Bytes::from("msg-for-migration"));
 }

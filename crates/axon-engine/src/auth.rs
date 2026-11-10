@@ -1,25 +1,56 @@
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use thiserror::Error;
+use std::fmt;
+use axon_protocol::json::{CodecError, FromJson, ToJson, Value, json};
+use webergency_stack_core::security::auth::jwt::decode_hs256;
+use webergency_stack_core::codec::crc32::crc32;
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum AuthError {
-    #[error("Invalid token")]
     InvalidToken,
-    #[error("Token expired")]
     TokenExpired,
-    #[error("JWT error: {0}")]
     Jwt(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Display for AuthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidToken => write!(f, "Invalid token"),
+            Self::TokenExpired => write!(f, "Token expired"),
+            Self::Jwt(msg) => write!(f, "JWT error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for AuthError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthIdentity {
     pub subject: String,
     pub role: String,
-    #[serde(default = "default_tenant_id")]
     pub tenant_id: String,
-    #[serde(default)]
     pub roles: Vec<String>,
+}
+
+impl ToJson for AuthIdentity {
+    fn to_json(&self) -> Value {
+        json!({
+            "subject": self.subject,
+            "role": self.role,
+            "tenant_id": self.tenant_id,
+            "roles": self.roles,
+        })
+    }
+}
+
+impl FromJson for AuthIdentity {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            subject: val.get_as("subject")?,
+            role: val.get_as("role")?,
+            tenant_id: val.get_as_or("tenant_id", default_tenant_id()),
+            roles: val.get_or_default("roles"),
+        })
+    }
 }
 
 pub fn default_tenant_id() -> String {
@@ -60,17 +91,40 @@ impl AuthIdentity {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Claims {
     pub sub: String,
-    #[serde(default)]
     pub role: Option<String>,
-    #[serde(default)]
     pub roles: Option<Vec<String>>,
-    #[serde(default)]
     pub tenant_id: Option<String>,
     pub exp: Option<usize>,
     pub iss: Option<String>,
+}
+
+impl ToJson for Claims {
+    fn to_json(&self) -> Value {
+        json!({
+            "sub": self.sub,
+            "role": self.role,
+            "roles": self.roles,
+            "tenant_id": self.tenant_id,
+            "exp": self.exp,
+            "iss": self.iss,
+        })
+    }
+}
+
+impl FromJson for Claims {
+    fn from_json(val: &Value) -> Result<Self, CodecError> {
+        Ok(Self {
+            sub: val.get_as("sub")?,
+            role: val.get_as_opt("role")?,
+            roles: val.get_as_opt("roles")?,
+            tenant_id: val.get_as_opt("tenant_id")?,
+            exp: val.get_as_opt("exp")?,
+            iss: val.get_as_opt("iss")?,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -91,7 +145,7 @@ impl AuthProvider {
     }
 
     pub fn add_static_token(&mut self, token: &str, identity: AuthIdentity) {
-        let digest = hex::encode(crc32fast::hash(token.as_bytes()).to_be_bytes()); // or sha256
+        let digest = hex::encode(crc32(token.as_bytes()).to_be_bytes()); // or sha256
         self.static_tokens.insert(digest, identity);
     }
 
@@ -100,7 +154,7 @@ impl AuthProvider {
     }
 
     pub fn authenticate_token(&self, token: &str) -> Result<AuthIdentity, AuthError> {
-        let digest = hex::encode(crc32fast::hash(token.as_bytes()).to_be_bytes());
+        let digest = hex::encode(crc32(token.as_bytes()).to_be_bytes());
         if let Some(id) = self.static_tokens.get(&digest) {
             return Ok(id.clone());
         }
@@ -109,20 +163,28 @@ impl AuthProvider {
 
     pub fn authenticate_jwt(&self, token: &str) -> Result<AuthIdentity, AuthError> {
         let secret = self.jwt_secret.as_ref().ok_or(AuthError::InvalidToken)?;
-        let key = jsonwebtoken::DecodingKey::from_secret(secret);
-        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
-        validation.validate_exp = true;
 
-        let token_data = jsonwebtoken::decode::<Claims>(token, &key, &validation)
+        let payload_str = decode_hs256(token, secret)
             .map_err(|e| AuthError::Jwt(e.to_string()))?;
 
-        let tenant_id = token_data
-            .claims
+        let claims: Claims = axon_protocol::json::from_str(&payload_str)
+            .map_err(|e| AuthError::Jwt(format!("Invalid JSON payload: {}", e)))?;
+
+        if let Some(exp) = claims.exp {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as usize)
+                .unwrap_or(0);
+            if exp < now {
+                return Err(AuthError::Jwt("Token expired".to_string()));
+            }
+        }
+
+        let tenant_id = claims
             .tenant_id
             .unwrap_or_else(default_tenant_id);
-        let roles = token_data.claims.roles.unwrap_or_else(|| {
-            token_data
-                .claims
+        let roles = claims.roles.unwrap_or_else(|| {
+            claims
                 .role
                 .clone()
                 .map(|r| vec![r])
@@ -131,11 +193,11 @@ impl AuthProvider {
         let primary_role = roles
             .first()
             .cloned()
-            .or(token_data.claims.role)
+            .or(claims.role)
             .unwrap_or_else(|| "anon".to_string());
 
         Ok(AuthIdentity {
-            subject: token_data.claims.sub,
+            subject: claims.sub,
             role: primary_role,
             tenant_id,
             roles,

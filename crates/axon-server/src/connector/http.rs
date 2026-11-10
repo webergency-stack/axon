@@ -1,11 +1,54 @@
-use openraft::Raft;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Instant;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use webergency_stack_core::consensus::Raft;
+use webergency_stack_core::net::{TcpListener, TcpStream};
+use webergency_stack_core::rt::{JoinHandle, select, spawn};
 
+use axon_engine::{AclEngine, AuthProvider, Permission};
 use axon_mesh::state_machine::AxonStateMachine;
 use axon_mesh::types::MeshTypeConfig;
+use axon_protocol::sync::CancellationToken;
+use axon_protocol::{json, log};
+
+#[derive(Debug, Clone)]
+struct HttpCaller {
+    tenant_id: String,
+    roles: Vec<String>,
+}
+
+impl HttpCaller {
+    fn is_super_admin(&self) -> bool {
+        AclEngine::has_super_admin_role(&self.roles)
+    }
+
+    fn is_super_reader(&self) -> bool {
+        AclEngine::has_super_read_role(&self.roles)
+    }
+
+    fn can_view_all_tenants(&self) -> bool {
+        self.tenant_id == "*" || self.is_super_reader()
+    }
+
+    fn scoped_queue(&self, raw_queue: &str) -> String {
+        if self.can_view_all_tenants() || self.tenant_id == "default" || raw_queue.contains('/') {
+            raw_queue.to_string()
+        } else {
+            format!("{}/{}", self.tenant_id, raw_queue)
+        }
+    }
+
+    fn owns_queue(&self, q_name: &str) -> bool {
+        if self.can_view_all_tenants() {
+            return true;
+        }
+        if let Some((q_tenant, _)) = q_name.split_once('/') {
+            q_tenant == self.tenant_id
+        } else {
+            self.tenant_id == "default"
+        }
+    }
+}
 
 pub struct HttpServer {
     listen_addr: String,
@@ -13,6 +56,9 @@ pub struct HttpServer {
     state_machine: AxonStateMachine,
     start_time: Instant,
     is_draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    admin_token: Option<String>,
+    auth_provider: Option<Arc<AuthProvider>>,
+    cancel_token: Option<CancellationToken>,
 }
 
 impl HttpServer {
@@ -21,6 +67,7 @@ impl HttpServer {
         raft: Raft<MeshTypeConfig>,
         state_machine: AxonStateMachine,
         is_draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        admin_token: Option<String>,
     ) -> Self {
         Self {
             listen_addr,
@@ -28,16 +75,28 @@ impl HttpServer {
             state_machine,
             start_time: Instant::now(),
             is_draining,
+            admin_token,
+            auth_provider: None,
+            cancel_token: None,
         }
+    }
+
+    pub fn with_auth_provider(mut self, auth_provider: Arc<AuthProvider>) -> Self {
+        self.auth_provider = Some(auth_provider);
+        self
+    }
+
+    pub fn with_cancel_token(mut self, token: CancellationToken) -> Self {
+        self.cancel_token = Some(token);
+        self
     }
 
     pub async fn run(
         self,
-    ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), Box<dyn std::error::Error + Send + Sync>>
-    {
-        let listener = TcpListener::bind(&self.listen_addr).await?;
+    ) -> Result<(SocketAddr, JoinHandle<()>), Box<dyn std::error::Error + Send + Sync>> {
+        let listener = TcpListener::bind(&self.listen_addr)?;
         let local_addr = listener.local_addr()?;
-        tracing::info!(
+        log::info!(
             "HTTP Metrics & Dashboard server listening on http://{}",
             local_addr
         );
@@ -46,10 +105,17 @@ impl HttpServer {
         let sm = self.state_machine.clone();
         let start_time = self.start_time;
         let is_draining = self.is_draining.clone();
+        let admin_token = self.admin_token.clone();
+        let auth_provider = self.auth_provider.clone();
+        let token = self.cancel_token.unwrap_or_default();
 
-        let handle = tokio::spawn(async move {
+        let handle = spawn(async move {
             loop {
-                let (mut socket, _) = match listener.accept().await {
+                let accept_res = select! {
+                    _ = token.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let (mut socket, peer_addr) = match accept_res {
                     Ok(res) => res,
                     Err(_) => break,
                 };
@@ -57,12 +123,16 @@ impl HttpServer {
                 let raft = raft.clone();
                 let sm = sm.clone();
                 let is_draining = is_draining.clone();
+                let admin_token = admin_token.clone();
+                let auth_provider = auth_provider.clone();
 
-                tokio::spawn(async move {
+                spawn(async move {
+                    let _ = socket.set_nodelay(true);
                     let mut buf = Vec::with_capacity(4096);
-                    let mut temp = [0u8; 2048];
+                    let mut temp = [0u8; 4096];
                     let mut header_end = None;
                     let mut content_length = 0;
+                    let mut scan_pos: usize = 0;
 
                     loop {
                         let n = match socket.read(&mut temp).await {
@@ -71,17 +141,24 @@ impl HttpServer {
                         };
                         buf.extend_from_slice(&temp[..n]);
 
-                        if header_end.is_none()
-                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-                        {
-                            header_end = Some(pos + 4);
-                            let header_str = std::str::from_utf8(&buf[..pos]).unwrap_or_default();
-                            for line in header_str.lines() {
-                                if let Some(val) =
-                                    line.to_ascii_lowercase().strip_prefix("content-length:")
-                                {
-                                    content_length = val.trim().parse::<usize>().unwrap_or(0);
+                        if header_end.is_none() {
+                            let search_start = scan_pos.saturating_sub(3);
+                            if let Some(rel) =
+                                buf[search_start..].windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let pos = search_start + rel;
+                                header_end = Some(pos + 4);
+                                let header_str =
+                                    std::str::from_utf8(&buf[..pos]).unwrap_or_default();
+                                for line in header_str.lines() {
+                                    if let Some(val) =
+                                        line.to_ascii_lowercase().strip_prefix("content-length:")
+                                    {
+                                        content_length = val.trim().parse::<usize>().unwrap_or(0);
+                                    }
                                 }
+                            } else {
+                                scan_pos = buf.len();
                             }
                         }
 
@@ -106,14 +183,123 @@ impl HttpServer {
                     let first_line = lines.next().unwrap_or("");
                     let mut parts = first_line.split_whitespace();
                     let method = parts.next().unwrap_or("GET");
-                    let path = parts.next().unwrap_or("/");
+                    let raw_path = parts.next().unwrap_or("/");
+                    let (path, query_str) = raw_path.split_once('?').unwrap_or((raw_path, ""));
                     let body = &buf[h_end..h_end + content_length];
 
                     if method == "OPTIONS" {
-                        let resp = b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n";
+                        let resp = b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Axon-Admin-Token\r\nConnection: close\r\n\r\n";
                         let _ = socket.write_all(resp).await;
                         return;
                     }
+
+                    // Extract token and optional X-Axon-Tenant header (preserving token case)
+                    let mut provided_token: Option<String> = None;
+                    let mut header_tenant: Option<String> = None;
+                    for line in header_str.lines() {
+                        if let Some((name, val)) = line.split_once(':') {
+                            let name_lower = name.trim().to_ascii_lowercase();
+                            let val_trimmed = val.trim();
+                            if name_lower == "authorization" {
+                                if val_trimmed.len() > 7
+                                    && val_trimmed[..7].eq_ignore_ascii_case("bearer ")
+                                {
+                                    provided_token = Some(val_trimmed[7..].trim().to_string());
+                                }
+                            } else if name_lower == "x-axon-admin-token" {
+                                provided_token = Some(val_trimmed.to_string());
+                            } else if name_lower == "x-axon-tenant" && !val_trimmed.is_empty() {
+                                header_tenant = Some(val_trimmed.to_string());
+                            }
+                        }
+                    }
+
+                    let env_token = std::env::var("AXON_ADMIN_TOKEN").ok();
+                    let configured_token = admin_token.as_deref().or(env_token.as_deref());
+
+                    let requires_explicit_auth = path.starts_with("/admin")
+                        || (path.starts_with("/api") && method != "GET" && method != "OPTIONS");
+
+                    let caller = if let Some(ref tok) = provided_token {
+                        if let Some(expected) = configured_token
+                            && tok == expected
+                        {
+                            HttpCaller {
+                                tenant_id: header_tenant.unwrap_or_else(|| "*".to_string()),
+                                roles: vec!["super_admin".to_string()],
+                            }
+                        } else {
+                            let from_provider = auth_provider.as_ref().and_then(|ap| {
+                                ap.authenticate_token(tok)
+                                    .or_else(|_| ap.authenticate_jwt(tok))
+                                    .ok()
+                            });
+                            let resolved = match from_provider {
+                                Some(id) => Some(id),
+                                None => sm.acls().read().await.authenticate_dynamic(tok, None),
+                            };
+                            match resolved {
+                                Some(id) => {
+                                    let eff_tenant = if id.tenant_id != "*"
+                                        && id.tenant_id != "default"
+                                    {
+                                        if let Some(ref ht) = header_tenant
+                                            && ht != &id.tenant_id
+                                        {
+                                            write_forbidden(
+                                                &mut socket,
+                                                "FORBIDDEN: Token is scoped to another tenant",
+                                            )
+                                            .await;
+                                            return;
+                                        }
+                                        id.tenant_id.clone()
+                                    } else {
+                                        header_tenant.unwrap_or_else(|| id.tenant_id.clone())
+                                    };
+                                    HttpCaller {
+                                        tenant_id: eff_tenant,
+                                        roles: id.get_roles(),
+                                    }
+                                }
+                                None => {
+                                    write_unauthorized(
+                                        &mut socket,
+                                        "UNAUTHORIZED: Invalid token or API key",
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            }
+                        }
+                    } else if requires_explicit_auth {
+                        if configured_token.is_some() {
+                            write_unauthorized(
+                                &mut socket,
+                                "UNAUTHORIZED: Valid token or API key required",
+                            )
+                            .await;
+                            return;
+                        } else if !peer_addr.ip().is_loopback() {
+                            write_forbidden(
+                                &mut socket,
+                                "FORBIDDEN: Admin endpoints are restricted to localhost (127.0.0.1). Configure admin_token to allow remote access.",
+                            )
+                            .await;
+                            return;
+                        } else {
+                            HttpCaller {
+                                tenant_id: header_tenant.unwrap_or_else(|| "*".to_string()),
+                                roles: vec!["super_admin".to_string()],
+                            }
+                        }
+                    } else {
+                        // Unauthenticated GET on read endpoints (e.g. local dashboard or Prometheus scraper when no token header sent)
+                        HttpCaller {
+                            tenant_id: header_tenant.unwrap_or_else(|| "*".to_string()),
+                            roles: vec!["super_reader".to_string()],
+                        }
+                    };
 
                     match (method, path) {
                         ("GET", "/healthz" | "/livez") => {
@@ -137,13 +323,50 @@ impl HttpServer {
                                 let _ = socket.write_all(resp).await;
                             }
                         }
-                        ("GET" | "POST", "/admin/drain") => {
+                        ("POST", "/admin/drain") => {
+                            if !caller.is_super_admin() {
+                                write_forbidden(
+                                    &mut socket,
+                                    "FORBIDDEN: SuperAdmin permission required for node drain",
+                                )
+                                .await;
+                                return;
+                            }
                             is_draining.store(true, std::sync::atomic::Ordering::SeqCst);
                             let _ = socket
                                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 17\r\nConnection: close\r\n\r\nDRAINING_STARTED\n")
                                 .await;
                         }
+                        ("GET", "/admin/drain") => {
+                            if !caller.is_super_admin() {
+                                write_forbidden(
+                                    &mut socket,
+                                    "FORBIDDEN: SuperAdmin permission required",
+                                )
+                                .await;
+                                return;
+                            }
+                            let _ = socket
+                                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nContent-Type: text/plain\r\nContent-Length: 19\r\nConnection: close\r\n\r\nMETHOD_NOT_ALLOWED\n")
+                                .await;
+                        }
                         ("GET", "/metrics") => {
+                            {
+                                let acls = sm.acls().read().await;
+                                if !acls.is_authorized_tenant(
+                                    &caller.tenant_id,
+                                    &caller.roles,
+                                    Permission::MetricsRead,
+                                    "*",
+                                ) {
+                                    write_forbidden(
+                                        &mut socket,
+                                        "FORBIDDEN: metrics:read permission required",
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            }
                             use std::fmt::Write;
                             let uptime = start_time.elapsed().as_secs();
                             let (node_id, term, is_leader) = {
@@ -175,6 +398,9 @@ impl HttpServer {
                             {
                                 let router = sm.router().read().await;
                                 for q_name in router.queue_names() {
+                                    if !caller.owns_queue(q_name) {
+                                        continue;
+                                    }
                                     if let Some(q_inst) = router.get_queue(q_name) {
                                         let msg_count = match q_inst {
                                             axon_engine::QueueInstance::PubSub {
@@ -216,30 +442,60 @@ impl HttpServer {
                             let _ = socket.write_all(resp.as_bytes()).await;
                         }
                         ("GET", "/api/cluster") => {
+                            {
+                                let acls = sm.acls().read().await;
+                                if !acls.is_authorized_tenant(
+                                    &caller.tenant_id,
+                                    &caller.roles,
+                                    Permission::StateRead,
+                                    "*",
+                                ) {
+                                    write_forbidden(
+                                        &mut socket,
+                                        "FORBIDDEN: state:read permission required",
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            }
                             let res = crate::admin::handle_admin_request(
                                 &raft,
                                 crate::admin::AdminRequest::ClusterStatus,
                             )
                             .await;
                             let json_bytes =
-                                serde_json::to_vec(&res.unwrap_or(crate::admin::AdminResponse {
+                                json::to_vec(&res.unwrap_or(crate::admin::AdminResponse {
                                     status: "error".to_string(),
                                     message: Some("Cluster status error".to_string()),
-                                    cluster_info: None,
+                                    ..Default::default()
                                 }))
                                 .unwrap_or_default();
 
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                json_bytes.len()
-                            );
-                            let _ = socket.write_all(resp.as_bytes()).await;
-                            let _ = socket.write_all(&json_bytes).await;
+                            write_json_ok(&mut socket, &json_bytes).await;
                         }
                         ("GET", "/api/queues") => {
+                            {
+                                let acls = sm.acls().read().await;
+                                if !acls.is_authorized_tenant(
+                                    &caller.tenant_id,
+                                    &caller.roles,
+                                    Permission::StateRead,
+                                    "*",
+                                ) {
+                                    write_forbidden(
+                                        &mut socket,
+                                        "FORBIDDEN: state:read permission required",
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            }
                             let router = sm.router().read().await;
                             let mut queues = Vec::new();
                             for q_name in router.queue_names() {
+                                if !caller.owns_queue(q_name) {
+                                    continue;
+                                }
                                 if let Some(inst) = router.get_queue(q_name) {
                                     let (q_type, msg_count, partitions) = match inst {
                                         axon_engine::QueueInstance::PubSub {
@@ -260,7 +516,7 @@ impl HttpServer {
                                         ),
                                     };
                                     let cfg = inst.config();
-                                    queues.push(serde_json::json!({
+                                    queues.push(json::json!({
                                         "name": q_name,
                                         "type": q_type,
                                         "messages": msg_count,
@@ -270,17 +526,490 @@ impl HttpServer {
                                     }));
                                 }
                             }
-                            let json_bytes = serde_json::to_vec(&queues).unwrap_or_default();
-                            let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                json_bytes.len()
-                            );
-                            let _ = socket.write_all(resp.as_bytes()).await;
-                            let _ = socket.write_all(&json_bytes).await;
+                            let json_bytes = json::to_vec(&queues).unwrap_or_default();
+                            write_json_ok(&mut socket, &json_bytes).await;
+                        }
+                        ("POST", "/admin/action" | "/api/action") => {
+                            match json::from_slice::<crate::admin::AdminRequest>(body) {
+                                Ok(admin_req) => {
+                                    match authorize_and_scope_http_admin(&sm, &caller, admin_req).await {
+                                        Ok(scoped_req) => {
+                                            reply_admin(&mut socket, &raft, scoped_req).await;
+                                        }
+                                        Err(msg) => {
+                                            write_forbidden(&mut socket, &msg).await;
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    let resp_bytes = json::to_vec(&json::json!({
+                                        "status": "error",
+                                        "message": format!("Invalid AdminRequest payload: {err}")
+                                    }))
+                                    .unwrap_or_default();
+                                    let resp = format!(
+                                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        resp_bytes.len()
+                                    );
+                                    let _ = socket.write_all(resp.as_bytes()).await;
+                                    let _ = socket.write_all(&resp_bytes).await;
+                                }
+                            }
+                        }
+                        ("POST", "/admin/queues" | "/api/queues") => {
+                            let parsed: json::Value =
+                                json::from_slice(body).unwrap_or(json::Value::Null);
+                            let name = parsed["name"].as_str().unwrap_or("").to_string();
+                            let queue_type = parsed["queue_type"]
+                                .as_str()
+                                .or_else(|| parsed["type"].as_str())
+                                .unwrap_or("work_queue")
+                                .to_string();
+                            let max_messages =
+                                parsed["max_messages"].as_u64().unwrap_or(50000) as usize;
+                            let max_bytes =
+                                parsed["max_bytes"].as_u64().unwrap_or(64 * 1024 * 1024) as usize;
+                            let overflow_policy = parsed["overflow_policy"]
+                                .as_str()
+                                .or_else(|| parsed["overflow"].as_str())
+                                .unwrap_or("reject-publish")
+                                .to_string();
+                            let dlq = parsed["dlq"].as_str().map(|s| s.to_string());
+                            let storage_tier =
+                                parsed["storage_tier"].as_str().map(|s| s.to_string());
+                            let partitions = parsed["partitions"].as_u64().map(|n| n as usize);
+
+                            let admin_req = crate::admin::AdminRequest::CreateQueue {
+                                name,
+                                queue_type,
+                                max_messages,
+                                max_bytes,
+                                overflow_policy,
+                                dlq,
+                                storage_tier,
+                                partitions,
+                            };
+                            match authorize_and_scope_http_admin(&sm, &caller, admin_req).await {
+                                Ok(scoped_req) => reply_admin(&mut socket, &raft, scoped_req).await,
+                                Err(msg) => write_forbidden(&mut socket, &msg).await,
+                            }
+                        }
+                        ("DELETE", "/admin/queues" | "/api/queues") => {
+                            let parsed: json::Value =
+                                json::from_slice(body).unwrap_or(json::Value::Null);
+                            let name_from_body =
+                                parsed["name"].as_str().or_else(|| parsed["queue"].as_str());
+                            let name_from_query = query_str.split('&').find_map(|pair| {
+                                let (k, v) = pair.split_once('=')?;
+                                if k == "name" || k == "queue" {
+                                    Some(v)
+                                } else {
+                                    None
+                                }
+                            });
+                            let name = name_from_body.or(name_from_query).unwrap_or("").to_string();
+
+                            let admin_req = crate::admin::AdminRequest::DeleteQueue { name };
+                            match authorize_and_scope_http_admin(&sm, &caller, admin_req).await {
+                                Ok(scoped_req) => reply_admin(&mut socket, &raft, scoped_req).await,
+                                Err(msg) => write_forbidden(&mut socket, &msg).await,
+                            }
+                        }
+                        ("POST", "/admin/tenants" | "/admin/tenants/quotas" | "/api/tenants") => {
+                            let parsed: json::Value =
+                                json::from_slice(body).unwrap_or(json::Value::Null);
+                            let tenant_id = parsed["tenant_id"]
+                                .as_str()
+                                .or_else(|| parsed["tenant"].as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let mut quotas: axon_engine::quotas::TenantQuotas =
+                                if parsed.get("quotas").is_some() {
+                                    json::from_value(parsed["quotas"].clone())
+                                        .unwrap_or_default()
+                                } else {
+                                    json::from_value(parsed.clone()).unwrap_or_default()
+                                };
+                            if let Some(rate) = parsed["max_publish_rate"]
+                                .as_u64()
+                                .or_else(|| parsed["quotas"]["max_publish_rate"].as_u64())
+                            {
+                                quotas.max_publish_rate_bytes_per_sec = rate;
+                            }
+                            let admin_req =
+                                crate::admin::AdminRequest::SetTenantQuotas { tenant_id, quotas };
+                            match authorize_and_scope_http_admin(&sm, &caller, admin_req).await {
+                                Ok(scoped_req) => reply_admin(&mut socket, &raft, scoped_req).await,
+                                Err(msg) => write_forbidden(&mut socket, &msg).await,
+                            }
+                        }
+                        ("GET", "/admin/tenants" | "/api/tenants") => {
+                            {
+                                let acls = sm.acls().read().await;
+                                if !acls.is_authorized_tenant(
+                                    &caller.tenant_id,
+                                    &caller.roles,
+                                    Permission::StateRead,
+                                    "*",
+                                ) {
+                                    write_forbidden(
+                                        &mut socket,
+                                        "FORBIDDEN: state:read permission required",
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            }
+                            let mut snapshot = sm.quotas().read().await.export_snapshot();
+                            if !caller.can_view_all_tenants() {
+                                snapshot
+                                    .quotas
+                                    .retain(|(k, _)| k == &caller.tenant_id);
+                            }
+                            let json_bytes = json::to_vec(&snapshot).unwrap_or_default();
+                            write_json_ok(&mut socket, &json_bytes).await;
+                        }
+                        ("POST", "/admin/acls" | "/admin/roles" | "/api/roles") => {
+                            let parsed: json::Value =
+                                json::from_slice(body).unwrap_or(json::Value::Null);
+                            let tenant_id = parsed["tenant_id"]
+                                .as_str()
+                                .or_else(|| parsed["tenant"].as_str())
+                                .unwrap_or("*")
+                                .to_string();
+                            let role = parsed["role"].as_str().unwrap_or("").to_string();
+                            let pattern = parsed["pattern"].as_str().unwrap_or("*").to_string();
+                            let permissions: Vec<String> = parsed["permissions"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                        .collect()
+                                })
+                                .unwrap_or_else(|| {
+                                    parsed["permission"]
+                                        .as_str()
+                                        .map(|p| vec![p.to_string()])
+                                        .unwrap_or_default()
+                                });
+
+                            let admin_req = crate::admin::AdminRequest::SetAcl {
+                                tenant_id,
+                                role,
+                                permissions,
+                                pattern,
+                            };
+                            match authorize_and_scope_http_admin(&sm, &caller, admin_req).await {
+                                Ok(scoped_req) => reply_admin(&mut socket, &raft, scoped_req).await,
+                                Err(msg) => write_forbidden(&mut socket, &msg).await,
+                            }
+                        }
+                        ("DELETE", "/admin/acls" | "/admin/roles" | "/api/roles") => {
+                            let parsed: json::Value =
+                                json::from_slice(body).unwrap_or(json::Value::Null);
+                            let role_from_body = parsed["role"].as_str();
+                            let tenant_from_body = parsed["tenant_id"]
+                                .as_str()
+                                .or_else(|| parsed["tenant"].as_str());
+
+                            let role_from_query = query_str.split('&').find_map(|pair| {
+                                let (k, v) = pair.split_once('=')?;
+                                if k == "role" { Some(v) } else { None }
+                            });
+                            let tenant_from_query = query_str.split('&').find_map(|pair| {
+                                let (k, v) = pair.split_once('=')?;
+                                if k == "tenant_id" || k == "tenant" {
+                                    Some(v)
+                                } else {
+                                    None
+                                }
+                            });
+
+                            let admin_req = if let Some(tenant_id) =
+                                tenant_from_body.or(tenant_from_query)
+                            {
+                                crate::admin::AdminRequest::DeleteTenantAcl {
+                                    tenant_id: tenant_id.to_string(),
+                                }
+                            } else {
+                                let role =
+                                    role_from_body.or(role_from_query).unwrap_or("").to_string();
+                                crate::admin::AdminRequest::DeleteAcl { role }
+                            };
+                            match authorize_and_scope_http_admin(&sm, &caller, admin_req).await {
+                                Ok(scoped_req) => reply_admin(&mut socket, &raft, scoped_req).await,
+                                Err(msg) => write_forbidden(&mut socket, &msg).await,
+                            }
+                        }
+                        ("GET", "/admin/acls" | "/admin/roles" | "/api/roles" | "/api/acls") => {
+                            {
+                                let acls = sm.acls().read().await;
+                                if !acls.is_authorized_tenant(
+                                    &caller.tenant_id,
+                                    &caller.roles,
+                                    Permission::StateRead,
+                                    "*",
+                                ) {
+                                    write_forbidden(
+                                        &mut socket,
+                                        "FORBIDDEN: state:read permission required",
+                                    )
+                                    .await;
+                                    return;
+                                }
+                            }
+                            let mut snapshot = sm.acls().read().await.export_snapshot();
+                            if !caller.can_view_all_tenants() {
+                                snapshot.rules.retain(|r| r.tenant_id == caller.tenant_id);
+                                snapshot
+                                    .api_keys
+                                    .retain(|k| k.tenant_id == caller.tenant_id);
+                                snapshot.users.retain(|u| u.tenant_id == caller.tenant_id);
+                            }
+                            let json_bytes = json::to_vec(&snapshot).unwrap_or_default();
+                            write_json_ok(&mut socket, &json_bytes).await;
+                        }
+                        ("GET", "/admin/apikeys" | "/api/apikeys") => {
+                            let acls = sm.acls().read().await;
+                            let allowed = caller.can_view_all_tenants()
+                                || acls.is_authorized_tenant(
+                                    &caller.tenant_id,
+                                    &caller.roles,
+                                    Permission::UserManage,
+                                    "*",
+                                )
+                                || acls.is_authorized_tenant(
+                                    &caller.tenant_id,
+                                    &caller.roles,
+                                    Permission::TenantAdmin,
+                                    "*",
+                                );
+                            if !allowed {
+                                write_forbidden(
+                                    &mut socket,
+                                    "FORBIDDEN: user:manage permission required",
+                                )
+                                .await;
+                                return;
+                            }
+                            let tenant_filter = if caller.can_view_all_tenants() {
+                                query_str.split('&').find_map(|pair| {
+                                    let (k, v) = pair.split_once('=')?;
+                                    if k == "tenant" || k == "tenant_id" {
+                                        Some(v)
+                                    } else {
+                                        None
+                                    }
+                                })
+                            } else {
+                                Some(caller.tenant_id.as_str())
+                            };
+                            let keys: Vec<json::Value> = acls
+                                .list_api_keys(tenant_filter)
+                                .into_iter()
+                                .map(|k| {
+                                    json::json!({
+                                        "id": k.id,
+                                        "name": k.name,
+                                        "tenant_id": k.tenant_id,
+                                        "role": k.role,
+                                        "permissions": k.permissions.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+                                        "created_at_ms": k.created_at_ms,
+                                    })
+                                })
+                                .collect();
+                            drop(acls);
+                            let json_bytes = json::to_vec(&keys).unwrap_or_default();
+                            write_json_ok(&mut socket, &json_bytes).await;
+                        }
+                        ("POST", "/admin/apikeys" | "/api/apikeys") => {
+                            let parsed: json::Value =
+                                json::from_slice(body).unwrap_or(json::Value::Null);
+                            let name = parsed["name"].as_str().unwrap_or("").to_string();
+                            let tenant_id = parsed["tenant_id"]
+                                .as_str()
+                                .or_else(|| parsed["tenant"].as_str())
+                                .unwrap_or("*")
+                                .to_string();
+                            let role = parsed["role"]
+                                .as_str()
+                                .unwrap_or("readonly")
+                                .to_string();
+                            let permissions: Vec<String> = parsed["permissions"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+
+                            let admin_req = crate::admin::AdminRequest::CreateApiKey {
+                                name,
+                                tenant_id,
+                                role,
+                                permissions,
+                            };
+                            match authorize_and_scope_http_admin(&sm, &caller, admin_req).await {
+                                Ok(scoped_req) => reply_admin(&mut socket, &raft, scoped_req).await,
+                                Err(msg) => write_forbidden(&mut socket, &msg).await,
+                            }
+                        }
+                        ("DELETE", "/admin/apikeys" | "/api/apikeys")
+                        | ("POST", "/admin/apikeys/revoke" | "/api/apikeys/revoke") => {
+                            let parsed: json::Value =
+                                json::from_slice(body).unwrap_or(json::Value::Null);
+                            let id_from_body = parsed["id_or_name"]
+                                .as_str()
+                                .or_else(|| parsed["id"].as_str())
+                                .or_else(|| parsed["name"].as_str());
+                            let id_from_query = query_str.split('&').find_map(|pair| {
+                                let (k, v) = pair.split_once('=')?;
+                                if k == "id" || k == "name" || k == "id_or_name" {
+                                    Some(v)
+                                } else {
+                                    None
+                                }
+                            });
+                            let id_or_name =
+                                id_from_body.or(id_from_query).unwrap_or("").to_string();
+                            let tenant_id = parsed["tenant_id"]
+                                .as_str()
+                                .or_else(|| parsed["tenant"].as_str())
+                                .map(|s| s.to_string());
+
+                            let admin_req = crate::admin::AdminRequest::RevokeApiKey {
+                                id_or_name,
+                                tenant_id,
+                            };
+                            match authorize_and_scope_http_admin(&sm, &caller, admin_req).await {
+                                Ok(scoped_req) => reply_admin(&mut socket, &raft, scoped_req).await,
+                                Err(msg) => write_forbidden(&mut socket, &msg).await,
+                            }
+                        }
+                        ("GET", "/admin/users" | "/api/users") => {
+                            let acls = sm.acls().read().await;
+                            let allowed = caller.can_view_all_tenants()
+                                || acls.is_authorized_tenant(
+                                    &caller.tenant_id,
+                                    &caller.roles,
+                                    Permission::UserManage,
+                                    "*",
+                                )
+                                || acls.is_authorized_tenant(
+                                    &caller.tenant_id,
+                                    &caller.roles,
+                                    Permission::TenantAdmin,
+                                    "*",
+                                );
+                            if !allowed {
+                                write_forbidden(
+                                    &mut socket,
+                                    "FORBIDDEN: user:manage permission required",
+                                )
+                                .await;
+                                return;
+                            }
+                            let tenant_filter = if caller.can_view_all_tenants() {
+                                query_str.split('&').find_map(|pair| {
+                                    let (k, v) = pair.split_once('=')?;
+                                    if k == "tenant" || k == "tenant_id" {
+                                        Some(v)
+                                    } else {
+                                        None
+                                    }
+                                })
+                            } else {
+                                Some(caller.tenant_id.as_str())
+                            };
+                            let users: Vec<json::Value> = acls
+                                .list_users(tenant_filter)
+                                .into_iter()
+                                .map(|u| {
+                                    json::json!({
+                                        "name": u.name,
+                                        "tenant_id": u.tenant_id,
+                                        "role": u.role,
+                                        "permissions": u.permissions.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+                                        "created_at_ms": u.created_at_ms,
+                                    })
+                                })
+                                .collect();
+                            drop(acls);
+                            let json_bytes = json::to_vec(&users).unwrap_or_default();
+                            write_json_ok(&mut socket, &json_bytes).await;
+                        }
+                        ("POST", "/admin/users" | "/api/users") => {
+                            let parsed: json::Value =
+                                json::from_slice(body).unwrap_or(json::Value::Null);
+                            let name = parsed["name"]
+                                .as_str()
+                                .or_else(|| parsed["username"].as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let password = parsed["password"].as_str().unwrap_or("").to_string();
+                            let tenant_id = parsed["tenant_id"]
+                                .as_str()
+                                .or_else(|| parsed["tenant"].as_str())
+                                .unwrap_or("*")
+                                .to_string();
+                            let role = parsed["role"]
+                                .as_str()
+                                .unwrap_or("readonly")
+                                .to_string();
+                            let permissions: Vec<String> = parsed["permissions"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+
+                            let admin_req = crate::admin::AdminRequest::CreateUser {
+                                name,
+                                password,
+                                tenant_id,
+                                role,
+                                permissions,
+                            };
+                            match authorize_and_scope_http_admin(&sm, &caller, admin_req).await {
+                                Ok(scoped_req) => reply_admin(&mut socket, &raft, scoped_req).await,
+                                Err(msg) => write_forbidden(&mut socket, &msg).await,
+                            }
+                        }
+                        ("DELETE", "/admin/users" | "/api/users") => {
+                            let parsed: json::Value =
+                                json::from_slice(body).unwrap_or(json::Value::Null);
+                            let name_from_body = parsed["name"]
+                                .as_str()
+                                .or_else(|| parsed["username"].as_str());
+                            let name_from_query = query_str.split('&').find_map(|pair| {
+                                let (k, v) = pair.split_once('=')?;
+                                if k == "name" || k == "username" {
+                                    Some(v)
+                                } else {
+                                    None
+                                }
+                            });
+                            let name = name_from_body.or(name_from_query).unwrap_or("").to_string();
+                            let tenant_id = parsed["tenant_id"]
+                                .as_str()
+                                .or_else(|| parsed["tenant"].as_str())
+                                .map(|s| s.to_string());
+
+                            let admin_req = crate::admin::AdminRequest::RemoveUser {
+                                name,
+                                tenant_id,
+                            };
+                            match authorize_and_scope_http_admin(&sm, &caller, admin_req).await {
+                                Ok(scoped_req) => reply_admin(&mut socket, &raft, scoped_req).await,
+                                Err(msg) => write_forbidden(&mut socket, &msg).await,
+                            }
                         }
                         ("POST", "/admin/dlq/replay") => {
-                            let parsed: serde_json::Value =
-                                serde_json::from_slice(body).unwrap_or_default();
+                            let parsed: json::Value =
+                                json::from_slice(body).unwrap_or(json::Value::Null);
                             let dlq_name = parsed["dlq_name"].as_str().unwrap_or("").to_string();
                             let target_queue =
                                 parsed["target_queue"].as_str().unwrap_or("").to_string();
@@ -291,32 +1020,14 @@ impl HttpServer {
                                 target_queue,
                                 limit,
                             };
-                            let (code, resp_bytes) = match crate::admin::handle_admin_request(
-                                &raft, admin_req,
-                            )
-                            .await
-                            {
-                                Ok(res) => ("200 OK", serde_json::to_vec(&res).unwrap_or_default()),
-                                Err(err) => (
-                                    "400 Bad Request",
-                                    serde_json::to_vec(
-                                        &serde_json::json!({ "status": "error", "message": err }),
-                                    )
-                                    .unwrap_or_default(),
-                                ),
-                            };
-
-                            let resp = format!(
-                                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                code,
-                                resp_bytes.len()
-                            );
-                            let _ = socket.write_all(resp.as_bytes()).await;
-                            let _ = socket.write_all(&resp_bytes).await;
+                            match authorize_and_scope_http_admin(&sm, &caller, admin_req).await {
+                                Ok(scoped_req) => reply_admin(&mut socket, &raft, scoped_req).await,
+                                Err(msg) => write_forbidden(&mut socket, &msg).await,
+                            }
                         }
                         ("POST", "/admin/dlq/purge") => {
-                            let parsed: serde_json::Value =
-                                serde_json::from_slice(body).unwrap_or_default();
+                            let parsed: json::Value =
+                                json::from_slice(body).unwrap_or(json::Value::Null);
                             let name = parsed["name"]
                                 .as_str()
                                 .or_else(|| parsed["queue"].as_str())
@@ -324,87 +1035,33 @@ impl HttpServer {
                                 .to_string();
 
                             let admin_req = crate::admin::AdminRequest::PurgeQueue { name };
-                            let (code, resp_bytes) = match crate::admin::handle_admin_request(
-                                &raft, admin_req,
-                            )
-                            .await
-                            {
-                                Ok(res) => ("200 OK", serde_json::to_vec(&res).unwrap_or_default()),
-                                Err(err) => (
-                                    "400 Bad Request",
-                                    serde_json::to_vec(
-                                        &serde_json::json!({ "status": "error", "message": err }),
-                                    )
-                                    .unwrap_or_default(),
-                                ),
-                            };
-
-                            let resp = format!(
-                                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                code,
-                                resp_bytes.len()
-                            );
-                            let _ = socket.write_all(resp.as_bytes()).await;
-                            let _ = socket.write_all(&resp_bytes).await;
+                            match authorize_and_scope_http_admin(&sm, &caller, admin_req).await {
+                                Ok(scoped_req) => reply_admin(&mut socket, &raft, scoped_req).await,
+                                Err(msg) => write_forbidden(&mut socket, &msg).await,
+                            }
                         }
                         ("POST", "/admin/nodes/add") => {
-                            let parsed: serde_json::Value =
-                                serde_json::from_slice(body).unwrap_or_default();
+                            let parsed: json::Value =
+                                json::from_slice(body).unwrap_or(json::Value::Null);
                             let node_id = parsed["node_id"].as_u64().unwrap_or(0);
                             let addr = parsed["addr"].as_str().unwrap_or("").to_string();
 
                             let admin_req = crate::admin::AdminRequest::AddNode { node_id, addr };
-                            let (code, resp_bytes) = match crate::admin::handle_admin_request(
-                                &raft, admin_req,
-                            )
-                            .await
-                            {
-                                Ok(res) => ("200 OK", serde_json::to_vec(&res).unwrap_or_default()),
-                                Err(err) => (
-                                    "400 Bad Request",
-                                    serde_json::to_vec(
-                                        &serde_json::json!({ "status": "error", "message": err }),
-                                    )
-                                    .unwrap_or_default(),
-                                ),
-                            };
-
-                            let resp = format!(
-                                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                code,
-                                resp_bytes.len()
-                            );
-                            let _ = socket.write_all(resp.as_bytes()).await;
-                            let _ = socket.write_all(&resp_bytes).await;
+                            match authorize_and_scope_http_admin(&sm, &caller, admin_req).await {
+                                Ok(scoped_req) => reply_admin(&mut socket, &raft, scoped_req).await,
+                                Err(msg) => write_forbidden(&mut socket, &msg).await,
+                            }
                         }
                         ("POST", "/admin/nodes/remove") => {
-                            let parsed: serde_json::Value =
-                                serde_json::from_slice(body).unwrap_or_default();
+                            let parsed: json::Value =
+                                json::from_slice(body).unwrap_or(json::Value::Null);
                             let node_id = parsed["node_id"].as_u64().unwrap_or(0);
 
                             let admin_req = crate::admin::AdminRequest::RemoveNode { node_id };
-                            let (code, resp_bytes) = match crate::admin::handle_admin_request(
-                                &raft, admin_req,
-                            )
-                            .await
-                            {
-                                Ok(res) => ("200 OK", serde_json::to_vec(&res).unwrap_or_default()),
-                                Err(err) => (
-                                    "400 Bad Request",
-                                    serde_json::to_vec(
-                                        &serde_json::json!({ "status": "error", "message": err }),
-                                    )
-                                    .unwrap_or_default(),
-                                ),
-                            };
-
-                            let resp = format!(
-                                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                code,
-                                resp_bytes.len()
-                            );
-                            let _ = socket.write_all(resp.as_bytes()).await;
-                            let _ = socket.write_all(&resp_bytes).await;
+                            match authorize_and_scope_http_admin(&sm, &caller, admin_req).await {
+                                Ok(scoped_req) => reply_admin(&mut socket, &raft, scoped_req).await,
+                                Err(msg) => write_forbidden(&mut socket, &msg).await,
+                            }
                         }
                         _ => {
                             let _ = socket
@@ -418,6 +1075,399 @@ impl HttpServer {
 
         Ok((local_addr, handle))
     }
+}
+
+async fn authorize_and_scope_http_admin(
+    sm: &AxonStateMachine,
+    caller: &HttpCaller,
+    req: crate::admin::AdminRequest,
+) -> Result<crate::admin::AdminRequest, String> {
+    use crate::admin::AdminRequest;
+    let is_super = caller.is_super_admin();
+
+    match req {
+        AdminRequest::CreateQueue {
+            name,
+            queue_type,
+            max_messages,
+            max_bytes,
+            overflow_policy,
+            dlq,
+            storage_tier,
+            partitions,
+        } => {
+            let scoped_name = caller.scoped_queue(&name);
+            if !is_super {
+                if !caller.owns_queue(&scoped_name) {
+                    return Err("FORBIDDEN: Cannot create queue for another tenant".to_string());
+                }
+                let acls = sm.acls().read().await;
+                if !acls.is_authorized_tenant(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    Permission::QueueCreate,
+                    &scoped_name,
+                ) && !acls.is_authorized_tenant(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    Permission::TenantAdmin,
+                    "*",
+                ) {
+                    return Err("FORBIDDEN: topic:create permission required".to_string());
+                }
+            }
+            Ok(AdminRequest::CreateQueue {
+                name: scoped_name,
+                queue_type,
+                max_messages,
+                max_bytes,
+                overflow_policy,
+                dlq,
+                storage_tier,
+                partitions,
+            })
+        }
+        AdminRequest::DeleteQueue { name } => {
+            let scoped_name = caller.scoped_queue(&name);
+            if !is_super {
+                if !caller.owns_queue(&scoped_name) {
+                    return Err("FORBIDDEN: Cannot delete queue for another tenant".to_string());
+                }
+                let acls = sm.acls().read().await;
+                if !acls.is_authorized_tenant(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    Permission::QueueDelete,
+                    &scoped_name,
+                ) && !acls.is_authorized_tenant(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    Permission::TenantAdmin,
+                    "*",
+                ) {
+                    return Err("FORBIDDEN: topic:delete permission required".to_string());
+                }
+            }
+            Ok(AdminRequest::DeleteQueue { name: scoped_name })
+        }
+        AdminRequest::PurgeQueue { name } => {
+            let scoped_name = caller.scoped_queue(&name);
+            if !is_super {
+                if !caller.owns_queue(&scoped_name) {
+                    return Err("FORBIDDEN: Cannot purge queue for another tenant".to_string());
+                }
+                let acls = sm.acls().read().await;
+                if !acls.is_authorized_tenant(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    Permission::QueuePurge,
+                    &scoped_name,
+                ) && !acls.is_authorized_tenant(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    Permission::QueueDelete,
+                    &scoped_name,
+                ) && !acls.is_authorized_tenant(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    Permission::TenantAdmin,
+                    "*",
+                ) {
+                    return Err("FORBIDDEN: queue:purge permission required".to_string());
+                }
+            }
+            Ok(AdminRequest::PurgeQueue { name: scoped_name })
+        }
+        AdminRequest::ReplayDlq {
+            dlq_name,
+            target_queue,
+            limit,
+        } => {
+            let scoped_dlq = caller.scoped_queue(&dlq_name);
+            let scoped_target = caller.scoped_queue(&target_queue);
+            if !is_super {
+                if !caller.owns_queue(&scoped_dlq) || !caller.owns_queue(&scoped_target) {
+                    return Err("FORBIDDEN: Cannot replay DLQ across tenants".to_string());
+                }
+                let acls = sm.acls().read().await;
+                if !acls.is_authorized_tenant(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    Permission::DlqReplay,
+                    &scoped_dlq,
+                ) && !acls.is_authorized_tenant(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    Permission::TenantAdmin,
+                    "*",
+                ) {
+                    return Err("FORBIDDEN: dlq:replay permission required".to_string());
+                }
+            }
+            Ok(AdminRequest::ReplayDlq {
+                dlq_name: scoped_dlq,
+                target_queue: scoped_target,
+                limit,
+            })
+        }
+        AdminRequest::SetAcl {
+            tenant_id,
+            role,
+            permissions,
+            pattern,
+        } => {
+            let eff_tenant = if !is_super && tenant_id == "*" && caller.tenant_id != "*" {
+                caller.tenant_id.clone()
+            } else {
+                tenant_id
+            };
+            if !is_super {
+                let acls = sm.acls().read().await;
+                if !acls.can_manage_identity(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    &eff_tenant,
+                    &role,
+                    &permissions,
+                ) {
+                    return Err(
+                        "FORBIDDEN: Insufficient permissions to manage ACL for target tenant/role"
+                            .to_string(),
+                    );
+                }
+            }
+            Ok(AdminRequest::SetAcl {
+                tenant_id: eff_tenant,
+                role,
+                permissions,
+                pattern,
+            })
+        }
+        AdminRequest::DeleteTenantAcl { tenant_id } => {
+            if !is_super {
+                if tenant_id != caller.tenant_id {
+                    return Err("FORBIDDEN: Cannot delete ACL for another tenant".to_string());
+                }
+                let acls = sm.acls().read().await;
+                if !acls.is_authorized_tenant(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    Permission::TenantAdmin,
+                    "*",
+                ) && !acls.is_authorized_tenant(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    Permission::UserManage,
+                    "*",
+                ) {
+                    return Err("FORBIDDEN: tenant:admin permission required".to_string());
+                }
+            }
+            Ok(AdminRequest::DeleteTenantAcl { tenant_id })
+        }
+        AdminRequest::CreateApiKey {
+            name,
+            tenant_id,
+            role,
+            permissions,
+        } => {
+            let eff_tenant = if !is_super && tenant_id == "*" && caller.tenant_id != "*" {
+                caller.tenant_id.clone()
+            } else {
+                tenant_id
+            };
+            if !is_super {
+                let acls = sm.acls().read().await;
+                if !acls.can_manage_identity(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    &eff_tenant,
+                    &role,
+                    &permissions,
+                ) {
+                    return Err(
+                        "FORBIDDEN: Insufficient permissions to create API key for target tenant/role"
+                            .to_string(),
+                    );
+                }
+            }
+            Ok(AdminRequest::CreateApiKey {
+                name,
+                tenant_id: eff_tenant,
+                role,
+                permissions,
+            })
+        }
+        AdminRequest::RevokeApiKey {
+            id_or_name,
+            tenant_id,
+        } => {
+            let eff_tenant = if is_super {
+                tenant_id
+            } else {
+                if let Some(ref req_t) = tenant_id
+                    && req_t != &caller.tenant_id
+                {
+                    return Err("FORBIDDEN: Cannot revoke API key for another tenant".to_string());
+                }
+                let acls = sm.acls().read().await;
+                if !acls.is_authorized_tenant(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    Permission::UserManage,
+                    "*",
+                ) && !acls.is_authorized_tenant(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    Permission::TenantAdmin,
+                    "*",
+                ) {
+                    return Err("FORBIDDEN: user:manage permission required".to_string());
+                }
+                Some(caller.tenant_id.clone())
+            };
+            Ok(AdminRequest::RevokeApiKey {
+                id_or_name,
+                tenant_id: eff_tenant,
+            })
+        }
+        AdminRequest::CreateUser {
+            name,
+            password,
+            tenant_id,
+            role,
+            permissions,
+        } => {
+            let eff_tenant = if !is_super && tenant_id == "*" && caller.tenant_id != "*" {
+                caller.tenant_id.clone()
+            } else {
+                tenant_id
+            };
+            if !is_super {
+                let acls = sm.acls().read().await;
+                if !acls.can_manage_identity(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    &eff_tenant,
+                    &role,
+                    &permissions,
+                ) {
+                    return Err(
+                        "FORBIDDEN: Insufficient permissions to create user for target tenant/role"
+                            .to_string(),
+                    );
+                }
+            }
+            Ok(AdminRequest::CreateUser {
+                name,
+                password,
+                tenant_id: eff_tenant,
+                role,
+                permissions,
+            })
+        }
+        AdminRequest::RemoveUser { name, tenant_id } => {
+            let eff_tenant = if is_super {
+                tenant_id
+            } else {
+                if let Some(ref req_t) = tenant_id
+                    && req_t != &caller.tenant_id
+                {
+                    return Err("FORBIDDEN: Cannot remove user from another tenant".to_string());
+                }
+                let acls = sm.acls().read().await;
+                if !acls.is_authorized_tenant(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    Permission::UserManage,
+                    "*",
+                ) && !acls.is_authorized_tenant(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    Permission::TenantAdmin,
+                    "*",
+                ) {
+                    return Err("FORBIDDEN: user:manage permission required".to_string());
+                }
+                Some(caller.tenant_id.clone())
+            };
+            Ok(AdminRequest::RemoveUser {
+                name,
+                tenant_id: eff_tenant,
+            })
+        }
+        AdminRequest::ClusterStatus => {
+            if !is_super {
+                let acls = sm.acls().read().await;
+                if !acls.is_authorized_tenant(
+                    &caller.tenant_id,
+                    &caller.roles,
+                    Permission::StateRead,
+                    "*",
+                ) {
+                    return Err("FORBIDDEN: state:read permission required".to_string());
+                }
+            }
+            Ok(AdminRequest::ClusterStatus)
+        }
+        other => {
+            if !is_super {
+                return Err("FORBIDDEN: SuperAdmin permission required".to_string());
+            }
+            Ok(other)
+        }
+    }
+}
+
+async fn write_unauthorized(socket: &mut TcpStream, msg: &str) {
+    let body = format!("{msg}\n");
+    let resp = format!(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = socket.write_all(resp.as_bytes()).await;
+}
+
+async fn write_forbidden(socket: &mut TcpStream, msg: &str) {
+    let body = format!("{msg}\n");
+    let resp = format!(
+        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = socket.write_all(resp.as_bytes()).await;
+}
+
+async fn write_json_ok(socket: &mut TcpStream, json_bytes: &[u8]) {
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        json_bytes.len()
+    );
+    let _ = socket.write_all(resp.as_bytes()).await;
+    let _ = socket.write_all(json_bytes).await;
+}
+
+async fn reply_admin(
+    socket: &mut TcpStream,
+    raft: &Raft<MeshTypeConfig>,
+    req: crate::admin::AdminRequest,
+) {
+    let (code, resp_bytes) = match crate::admin::handle_admin_request(raft, req).await {
+        Ok(res) => ("200 OK", json::to_vec(&res).unwrap_or_default()),
+        Err(err) => (
+            "400 Bad Request",
+            json::to_vec(&json::json!({ "status": "error", "message": err })).unwrap_or_default(),
+        ),
+    };
+
+    let resp = format!(
+        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        code,
+        resp_bytes.len()
+    );
+    let _ = socket.write_all(resp.as_bytes()).await;
+    let _ = socket.write_all(&resp_bytes).await;
 }
 
 pub const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>

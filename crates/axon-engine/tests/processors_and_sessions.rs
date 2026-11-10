@@ -1,4 +1,4 @@
-use bytes::Bytes;
+use axon_protocol::bytes::Bytes;
 
 use axon_engine::processor::pubsub::OverflowPolicy;
 use axon_engine::processor::work_queue::NackOutcome;
@@ -272,12 +272,10 @@ fn test_jwt_authentication_valid_and_expired() {
         exp: Some(2500000000), // Far in future
         iss: Some("axon-auth".to_string()),
     };
-    let token = jsonwebtoken::encode(
-        &jsonwebtoken::Header::default(),
-        &claims,
-        &jsonwebtoken::EncodingKey::from_secret(secret),
-    )
-    .unwrap();
+    let token = webergency_stack_core::security::auth::jwt::encode_hs256(
+        &axon_protocol::json::to_string(&claims).unwrap(),
+        secret,
+    );
 
     let id = auth.authenticate_jwt(&token).unwrap();
     assert_eq!(id.subject, "device-9");
@@ -292,12 +290,10 @@ fn test_jwt_authentication_valid_and_expired() {
         exp: Some(1000000000), // Far in past
         iss: Some("axon-auth".to_string()),
     };
-    let expired_token = jsonwebtoken::encode(
-        &jsonwebtoken::Header::default(),
-        &expired_claims,
-        &jsonwebtoken::EncodingKey::from_secret(secret),
-    )
-    .unwrap();
+    let expired_token = webergency_stack_core::security::auth::jwt::encode_hs256(
+        &axon_protocol::json::to_string(&expired_claims).unwrap(),
+        secret,
+    );
 
     let err = auth.authenticate_jwt(&expired_token).unwrap_err();
     assert!(matches!(err, axon_engine::AuthError::Jwt(_)));
@@ -610,7 +606,7 @@ fn test_quota_manager_enforcement() {
 #[test]
 fn test_stream_key_compaction_and_materialized_view() {
     use axon_engine::MultiConsumerProcessor;
-    use bytes::Bytes;
+    use axon_protocol::bytes::Bytes;
 
     let mut stream = MultiConsumerProcessor::new();
 
@@ -657,7 +653,7 @@ fn test_stream_key_compaction_and_materialized_view() {
 #[test]
 fn test_work_queue_job_dag_flows_and_recurring_schedule() {
     use axon_engine::SingleConsumerProcessor;
-    use bytes::Bytes;
+    use axon_protocol::bytes::Bytes;
 
     let mut q = SingleConsumerProcessor::new();
 

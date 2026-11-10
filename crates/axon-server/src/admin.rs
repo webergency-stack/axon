@@ -1,23 +1,20 @@
-use openraft::Raft;
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
+use webergency_stack_core::consensus::Raft;
+use webergency_stack_core::error::CodecError;
 
 use axon_mesh::types::{MeshCommand, MeshResponse, MeshTypeConfig};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
+#[derive(Debug, Clone)]
 pub enum AdminRequest {
     CreateQueue {
         name: String,
         queue_type: String,
-        #[serde(default = "default_admin_max_messages")]
         max_messages: usize,
-        #[serde(default = "default_admin_max_bytes")]
         max_bytes: usize,
-        #[serde(default = "default_admin_overflow")]
         overflow_policy: String,
         dlq: Option<String>,
         storage_tier: Option<String>,
-        #[serde(default)]
         partitions: Option<usize>,
     },
     DeleteQueue {
@@ -26,7 +23,6 @@ pub enum AdminRequest {
     ReplayDlq {
         dlq_name: String,
         target_queue: String,
-        #[serde(default)]
         limit: Option<usize>,
     },
     PurgeQueue {
@@ -40,7 +36,6 @@ pub enum AdminRequest {
         node_id: u64,
     },
     SetAcl {
-        #[serde(default = "default_all_tenants")]
         tenant_id: String,
         role: String,
         permissions: Vec<String>,
@@ -56,11 +51,36 @@ pub enum AdminRequest {
         tenant_id: String,
         quotas: axon_engine::quotas::TenantQuotas,
     },
+    CreateApiKey {
+        name: String,
+        tenant_id: String,
+        role: String,
+        permissions: Vec<String>,
+    },
+    RevokeApiKey {
+        id_or_name: String,
+        tenant_id: Option<String>,
+    },
+    CreateUser {
+        name: String,
+        password: String,
+        tenant_id: String,
+        role: String,
+        permissions: Vec<String>,
+    },
+    RemoveUser {
+        name: String,
+        tenant_id: Option<String>,
+    },
     ClusterStatus,
 }
 
 fn default_all_tenants() -> String {
     "*".to_string()
+}
+
+fn default_readonly_role() -> String {
+    "readonly".to_string()
 }
 
 fn default_admin_max_messages() -> usize {
@@ -75,28 +95,436 @@ fn default_admin_overflow() -> String {
     "reject-publish".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AdminResponse {
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cluster_info: Option<ClusterInfo>,
+impl ToJson for AdminRequest {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = BTreeMap::new();
+        match self {
+            AdminRequest::CreateQueue {
+                name,
+                queue_type,
+                max_messages,
+                max_bytes,
+                overflow_policy,
+                dlq,
+                storage_tier,
+                partitions,
+            } => {
+                map.insert("action".to_string(), "create_queue".to_json());
+                map.insert("name".to_string(), name.to_json());
+                map.insert("queue_type".to_string(), queue_type.to_json());
+                map.insert("max_messages".to_string(), max_messages.to_json());
+                map.insert("max_bytes".to_string(), max_bytes.to_json());
+                map.insert("overflow_policy".to_string(), overflow_policy.to_json());
+                map.insert("dlq".to_string(), dlq.to_json());
+                map.insert("storage_tier".to_string(), storage_tier.to_json());
+                map.insert("partitions".to_string(), partitions.to_json());
+            }
+            AdminRequest::DeleteQueue { name } => {
+                map.insert("action".to_string(), "delete_queue".to_json());
+                map.insert("name".to_string(), name.to_json());
+            }
+            AdminRequest::ReplayDlq {
+                dlq_name,
+                target_queue,
+                limit,
+            } => {
+                map.insert("action".to_string(), "replay_dlq".to_json());
+                map.insert("dlq_name".to_string(), dlq_name.to_json());
+                map.insert("target_queue".to_string(), target_queue.to_json());
+                map.insert("limit".to_string(), limit.to_json());
+            }
+            AdminRequest::PurgeQueue { name } => {
+                map.insert("action".to_string(), "purge_queue".to_json());
+                map.insert("name".to_string(), name.to_json());
+            }
+            AdminRequest::AddNode { node_id, addr } => {
+                map.insert("action".to_string(), "add_node".to_json());
+                map.insert("node_id".to_string(), node_id.to_json());
+                map.insert("addr".to_string(), addr.to_json());
+            }
+            AdminRequest::RemoveNode { node_id } => {
+                map.insert("action".to_string(), "remove_node".to_json());
+                map.insert("node_id".to_string(), node_id.to_json());
+            }
+            AdminRequest::SetAcl {
+                tenant_id,
+                role,
+                permissions,
+                pattern,
+            } => {
+                map.insert("action".to_string(), "set_acl".to_json());
+                map.insert("tenant_id".to_string(), tenant_id.to_json());
+                map.insert("role".to_string(), role.to_json());
+                map.insert("permissions".to_string(), permissions.to_json());
+                map.insert("pattern".to_string(), pattern.to_json());
+            }
+            AdminRequest::DeleteAcl { role } => {
+                map.insert("action".to_string(), "delete_acl".to_json());
+                map.insert("role".to_string(), role.to_json());
+            }
+            AdminRequest::DeleteTenantAcl { tenant_id } => {
+                map.insert("action".to_string(), "delete_tenant_acl".to_json());
+                map.insert("tenant_id".to_string(), tenant_id.to_json());
+            }
+            AdminRequest::SetTenantQuotas { tenant_id, quotas } => {
+                map.insert("action".to_string(), "set_tenant_quotas".to_json());
+                map.insert("tenant_id".to_string(), tenant_id.to_json());
+                map.insert("quotas".to_string(), quotas.to_json());
+            }
+            AdminRequest::CreateApiKey {
+                name,
+                tenant_id,
+                role,
+                permissions,
+            } => {
+                map.insert("action".to_string(), "create_api_key".to_json());
+                map.insert("name".to_string(), name.to_json());
+                map.insert("tenant_id".to_string(), tenant_id.to_json());
+                map.insert("role".to_string(), role.to_json());
+                map.insert("permissions".to_string(), permissions.to_json());
+            }
+            AdminRequest::RevokeApiKey {
+                id_or_name,
+                tenant_id,
+            } => {
+                map.insert("action".to_string(), "revoke_api_key".to_json());
+                map.insert("id_or_name".to_string(), id_or_name.to_json());
+                map.insert("tenant_id".to_string(), tenant_id.to_json());
+            }
+            AdminRequest::CreateUser {
+                name,
+                password,
+                tenant_id,
+                role,
+                permissions,
+            } => {
+                map.insert("action".to_string(), "create_user".to_json());
+                map.insert("name".to_string(), name.to_json());
+                map.insert("password".to_string(), password.to_json());
+                map.insert("tenant_id".to_string(), tenant_id.to_json());
+                map.insert("role".to_string(), role.to_json());
+                map.insert("permissions".to_string(), permissions.to_json());
+            }
+            AdminRequest::RemoveUser { name, tenant_id } => {
+                map.insert("action".to_string(), "remove_user".to_json());
+                map.insert("name".to_string(), name.to_json());
+                map.insert("tenant_id".to_string(), tenant_id.to_json());
+            }
+            AdminRequest::ClusterStatus => {
+                map.insert("action".to_string(), "cluster_status".to_json());
+            }
+        }
+        ConfigValue::Object(map)
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl FromJson for AdminRequest {
+    fn from_json(val: &ConfigValue) -> Result<Self, CodecError> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| CodecError::message("Expected object for AdminRequest"))?;
+        let action = obj
+            .get("action")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| CodecError::message("Missing action in AdminRequest"))?;
+        match action {
+            "create_queue" => Ok(AdminRequest::CreateQueue {
+                name: obj
+                    .get("name")
+                    .ok_or_else(|| CodecError::message("Missing name"))
+                    .and_then(String::from_json)?,
+                queue_type: obj
+                    .get("queue_type")
+                    .ok_or_else(|| CodecError::message("Missing queue_type"))
+                    .and_then(String::from_json)?,
+                max_messages: match obj.get("max_messages") {
+                    Some(v) if !v.is_null() => usize::from_json(v)?,
+                    _ => default_admin_max_messages(),
+                },
+                max_bytes: match obj.get("max_bytes") {
+                    Some(v) if !v.is_null() => usize::from_json(v)?,
+                    _ => default_admin_max_bytes(),
+                },
+                overflow_policy: match obj.get("overflow_policy") {
+                    Some(v) if !v.is_null() => String::from_json(v)?,
+                    _ => default_admin_overflow(),
+                },
+                dlq: match obj.get("dlq") {
+                    Some(v) => Option::<String>::from_json(v)?,
+                    None => None,
+                },
+                storage_tier: match obj.get("storage_tier") {
+                    Some(v) => Option::<String>::from_json(v)?,
+                    None => None,
+                },
+                partitions: match obj.get("partitions") {
+                    Some(v) => Option::<usize>::from_json(v)?,
+                    None => None,
+                },
+            }),
+            "delete_queue" => Ok(AdminRequest::DeleteQueue {
+                name: obj
+                    .get("name")
+                    .ok_or_else(|| CodecError::message("Missing name"))
+                    .and_then(String::from_json)?,
+            }),
+            "replay_dlq" => Ok(AdminRequest::ReplayDlq {
+                dlq_name: obj
+                    .get("dlq_name")
+                    .ok_or_else(|| CodecError::message("Missing dlq_name"))
+                    .and_then(String::from_json)?,
+                target_queue: obj
+                    .get("target_queue")
+                    .ok_or_else(|| CodecError::message("Missing target_queue"))
+                    .and_then(String::from_json)?,
+                limit: match obj.get("limit") {
+                    Some(v) => Option::<usize>::from_json(v)?,
+                    None => None,
+                },
+            }),
+            "purge_queue" => Ok(AdminRequest::PurgeQueue {
+                name: obj
+                    .get("name")
+                    .ok_or_else(|| CodecError::message("Missing name"))
+                    .and_then(String::from_json)?,
+            }),
+            "add_node" => Ok(AdminRequest::AddNode {
+                node_id: obj
+                    .get("node_id")
+                    .ok_or_else(|| CodecError::message("Missing node_id"))
+                    .and_then(u64::from_json)?,
+                addr: obj
+                    .get("addr")
+                    .ok_or_else(|| CodecError::message("Missing addr"))
+                    .and_then(String::from_json)?,
+            }),
+            "remove_node" => Ok(AdminRequest::RemoveNode {
+                node_id: obj
+                    .get("node_id")
+                    .ok_or_else(|| CodecError::message("Missing node_id"))
+                    .and_then(u64::from_json)?,
+            }),
+            "set_acl" => Ok(AdminRequest::SetAcl {
+                tenant_id: match obj.get("tenant_id") {
+                    Some(v) if !v.is_null() => String::from_json(v)?,
+                    _ => default_all_tenants(),
+                },
+                role: obj
+                    .get("role")
+                    .ok_or_else(|| CodecError::message("Missing role"))
+                    .and_then(String::from_json)?,
+                permissions: obj
+                    .get("permissions")
+                    .ok_or_else(|| CodecError::message("Missing permissions"))
+                    .and_then(Vec::<String>::from_json)?,
+                pattern: obj
+                    .get("pattern")
+                    .ok_or_else(|| CodecError::message("Missing pattern"))
+                    .and_then(String::from_json)?,
+            }),
+            "delete_acl" => Ok(AdminRequest::DeleteAcl {
+                role: obj
+                    .get("role")
+                    .ok_or_else(|| CodecError::message("Missing role"))
+                    .and_then(String::from_json)?,
+            }),
+            "delete_tenant_acl" => Ok(AdminRequest::DeleteTenantAcl {
+                tenant_id: obj
+                    .get("tenant_id")
+                    .ok_or_else(|| CodecError::message("Missing tenant_id"))
+                    .and_then(String::from_json)?,
+            }),
+            "set_tenant_quotas" => Ok(AdminRequest::SetTenantQuotas {
+                tenant_id: obj
+                    .get("tenant_id")
+                    .ok_or_else(|| CodecError::message("Missing tenant_id"))
+                    .and_then(String::from_json)?,
+                quotas: obj
+                    .get("quotas")
+                    .ok_or_else(|| CodecError::message("Missing quotas"))
+                    .and_then(axon_engine::quotas::TenantQuotas::from_json)?,
+            }),
+            "create_api_key" => Ok(AdminRequest::CreateApiKey {
+                name: obj
+                    .get("name")
+                    .ok_or_else(|| CodecError::message("Missing name"))
+                    .and_then(String::from_json)?,
+                tenant_id: match obj.get("tenant_id") {
+                    Some(v) if !v.is_null() => String::from_json(v)?,
+                    _ => default_all_tenants(),
+                },
+                role: match obj.get("role") {
+                    Some(v) if !v.is_null() => String::from_json(v)?,
+                    _ => default_readonly_role(),
+                },
+                permissions: match obj.get("permissions") {
+                    Some(v) if !v.is_null() => Vec::<String>::from_json(v)?,
+                    _ => Vec::new(),
+                },
+            }),
+            "revoke_api_key" => Ok(AdminRequest::RevokeApiKey {
+                id_or_name: obj
+                    .get("id_or_name")
+                    .ok_or_else(|| CodecError::message("Missing id_or_name"))
+                    .and_then(String::from_json)?,
+                tenant_id: match obj.get("tenant_id") {
+                    Some(v) => Option::<String>::from_json(v)?,
+                    None => None,
+                },
+            }),
+            "create_user" => Ok(AdminRequest::CreateUser {
+                name: obj
+                    .get("name")
+                    .ok_or_else(|| CodecError::message("Missing name"))
+                    .and_then(String::from_json)?,
+                password: obj
+                    .get("password")
+                    .ok_or_else(|| CodecError::message("Missing password"))
+                    .and_then(String::from_json)?,
+                tenant_id: match obj.get("tenant_id") {
+                    Some(v) if !v.is_null() => String::from_json(v)?,
+                    _ => default_all_tenants(),
+                },
+                role: match obj.get("role") {
+                    Some(v) if !v.is_null() => String::from_json(v)?,
+                    _ => default_readonly_role(),
+                },
+                permissions: match obj.get("permissions") {
+                    Some(v) if !v.is_null() => Vec::<String>::from_json(v)?,
+                    _ => Vec::new(),
+                },
+            }),
+            "remove_user" => Ok(AdminRequest::RemoveUser {
+                name: obj
+                    .get("name")
+                    .ok_or_else(|| CodecError::message("Missing name"))
+                    .and_then(String::from_json)?,
+                tenant_id: match obj.get("tenant_id") {
+                    Some(v) => Option::<String>::from_json(v)?,
+                    None => None,
+                },
+            }),
+            "cluster_status" => Ok(AdminRequest::ClusterStatus),
+            other => Err(CodecError::message(format!(
+                "Unknown AdminRequest action: {}",
+                other
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AdminResponse {
+    pub status: String,
+    pub message: Option<String>,
+    pub cluster_info: Option<ClusterInfo>,
+    pub api_key: Option<String>,
+    pub key_id: Option<String>,
+}
+
+impl ToJson for AdminResponse {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = BTreeMap::new();
+        map.insert("status".to_string(), self.status.to_json());
+        if let Some(ref msg) = self.message {
+            map.insert("message".to_string(), msg.to_json());
+        }
+        if let Some(ref info) = self.cluster_info {
+            map.insert("cluster_info".to_string(), info.to_json());
+        }
+        if let Some(ref key) = self.api_key {
+            map.insert("api_key".to_string(), key.to_json());
+        }
+        if let Some(ref kid) = self.key_id {
+            map.insert("key_id".to_string(), kid.to_json());
+        }
+        ConfigValue::Object(map)
+    }
+}
+
+impl FromJson for AdminResponse {
+    fn from_json(val: &ConfigValue) -> Result<Self, CodecError> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| CodecError::message("Expected object for AdminResponse"))?;
+        Ok(Self {
+            status: obj
+                .get("status")
+                .ok_or_else(|| CodecError::message("Missing status"))
+                .and_then(String::from_json)?,
+            message: match obj.get("message") {
+                Some(v) => Option::<String>::from_json(v)?,
+                None => None,
+            },
+            cluster_info: match obj.get("cluster_info") {
+                Some(v) => Option::<ClusterInfo>::from_json(v)?,
+                None => None,
+            },
+            api_key: match obj.get("api_key") {
+                Some(v) => Option::<String>::from_json(v)?,
+                None => None,
+            },
+            key_id: match obj.get("key_id") {
+                Some(v) => Option::<String>::from_json(v)?,
+                None => None,
+            },
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ClusterInfo {
     pub node_id: u64,
     pub leader: Option<u64>,
     pub membership: Vec<u64>,
-    #[serde(default = "default_total_shards")]
     pub total_shards: usize,
-    #[serde(default)]
     pub shards: Vec<axon_mesh::ShardPlacement>,
 }
 
 fn default_total_shards() -> usize {
     axon_mesh::DEFAULT_CLUSTER_SHARDS
+}
+
+impl ToJson for ClusterInfo {
+    fn to_json(&self) -> ConfigValue {
+        let mut map = BTreeMap::new();
+        map.insert("node_id".to_string(), self.node_id.to_json());
+        map.insert("leader".to_string(), self.leader.to_json());
+        map.insert("membership".to_string(), self.membership.to_json());
+        map.insert("total_shards".to_string(), self.total_shards.to_json());
+        map.insert("shards".to_string(), self.shards.to_json());
+        ConfigValue::Object(map)
+    }
+}
+
+impl FromJson for ClusterInfo {
+    fn from_json(val: &ConfigValue) -> Result<Self, CodecError> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| CodecError::message("Expected object for ClusterInfo"))?;
+        Ok(Self {
+            node_id: obj
+                .get("node_id")
+                .ok_or_else(|| CodecError::message("Missing node_id"))
+                .and_then(u64::from_json)?,
+            leader: match obj.get("leader") {
+                Some(v) => Option::<u64>::from_json(v)?,
+                None => None,
+            },
+            membership: obj
+                .get("membership")
+                .ok_or_else(|| CodecError::message("Missing membership"))
+                .and_then(Vec::<u64>::from_json)?,
+            total_shards: match obj.get("total_shards") {
+                Some(v) if !v.is_null() => usize::from_json(v)?,
+                _ => default_total_shards(),
+            },
+            shards: match obj.get("shards") {
+                Some(v) if !v.is_null() => Vec::<axon_mesh::ShardPlacement>::from_json(v)?,
+                _ => Vec::new(),
+            },
+        })
+    }
 }
 
 pub async fn handle_admin_request(
@@ -128,13 +556,12 @@ pub async fn handle_admin_request(
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some("Queue created/updated successfully".to_string()),
-                    cluster_info: None,
+                    ..Default::default()
                 }),
                 MeshResponse::Error(err) => Err(err.clone()),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
-                    message: None,
-                    cluster_info: None,
+                    ..Default::default()
                 }),
             }
         }
@@ -145,13 +572,12 @@ pub async fn handle_admin_request(
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some("Queue deleted successfully".to_string()),
-                    cluster_info: None,
+                    ..Default::default()
                 }),
                 MeshResponse::Error(err) => Err(err.clone()),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
-                    message: None,
-                    cluster_info: None,
+                    ..Default::default()
                 }),
             }
         }
@@ -173,13 +599,12 @@ pub async fn handle_admin_request(
                         "Replayed {} messages from {} to {}",
                         count, dlq_name, target_queue
                     )),
-                    cluster_info: None,
+                    ..Default::default()
                 }),
                 MeshResponse::Error(err) => Err(err.clone()),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
-                    message: None,
-                    cluster_info: None,
+                    ..Default::default()
                 }),
             }
         }
@@ -192,18 +617,17 @@ pub async fn handle_admin_request(
                 MeshResponse::Purged { count } => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some(format!("Purged {} messages from queue {}", count, name)),
-                    cluster_info: None,
+                    ..Default::default()
                 }),
                 MeshResponse::Error(err) => Err(err.clone()),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
-                    message: None,
-                    cluster_info: None,
+                    ..Default::default()
                 }),
             }
         }
         AdminRequest::AddNode { node_id, addr } => {
-            let node = openraft::BasicNode { addr: addr.clone() };
+            let node = webergency_stack_core::consensus::BasicNode { addr: addr.clone() };
             let _ = raft
                 .add_learner(node_id, node, true)
                 .await
@@ -243,6 +667,7 @@ pub async fn handle_admin_request(
                     total_shards: topology.total_shards,
                     shards: topology.shards,
                 }),
+                ..Default::default()
             })
         }
         AdminRequest::RemoveNode { node_id } => {
@@ -281,6 +706,7 @@ pub async fn handle_admin_request(
                     total_shards: topology.total_shards,
                     shards: topology.shards,
                 }),
+                ..Default::default()
             })
         }
         AdminRequest::SetAcl {
@@ -300,13 +726,12 @@ pub async fn handle_admin_request(
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some("ACL updated successfully".to_string()),
-                    cluster_info: None,
+                    ..Default::default()
                 }),
                 MeshResponse::Error(err) => Err(err.clone()),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
-                    message: None,
-                    cluster_info: None,
+                    ..Default::default()
                 }),
             }
         }
@@ -317,13 +742,12 @@ pub async fn handle_admin_request(
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some("ACL deleted successfully".to_string()),
-                    cluster_info: None,
+                    ..Default::default()
                 }),
                 MeshResponse::Error(err) => Err(err.clone()),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
-                    message: None,
-                    cluster_info: None,
+                    ..Default::default()
                 }),
             }
         }
@@ -334,13 +758,12 @@ pub async fn handle_admin_request(
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some("Tenant ACL deleted successfully".to_string()),
-                    cluster_info: None,
+                    ..Default::default()
                 }),
                 MeshResponse::Error(err) => Err(err.clone()),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
-                    message: None,
-                    cluster_info: None,
+                    ..Default::default()
                 }),
             }
         }
@@ -351,13 +774,136 @@ pub async fn handle_admin_request(
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some("Tenant quotas updated successfully".to_string()),
-                    cluster_info: None,
+                    ..Default::default()
                 }),
                 MeshResponse::Error(err) => Err(err.clone()),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
-                    message: None,
-                    cluster_info: None,
+                    ..Default::default()
+                }),
+            }
+        }
+        AdminRequest::CreateApiKey {
+            name,
+            tenant_id,
+            role,
+            permissions,
+        } => {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let (raw_token, record) =
+                webergency_stack_core::security::auth::rbac::ApiKeyRecord::generate(
+                    &name,
+                    &tenant_id,
+                    &role,
+                    Vec::new(),
+                    "axon-admin",
+                    now_ms,
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+            let token_hash = axon_engine::hash_secret_hex(&raw_token);
+            let cmd = MeshCommand::UpsertApiKey {
+                id: record.id.clone(),
+                name: name.clone(),
+                tenant_id,
+                role,
+                permissions,
+                token_hash,
+                created_at_ms: now_ms,
+            };
+            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            match resp.response() {
+                MeshResponse::Ok => Ok(AdminResponse {
+                    status: "ok".to_string(),
+                    message: Some(format!("API key '{}' created successfully", name)),
+                    api_key: Some(raw_token),
+                    key_id: Some(record.id),
+                    ..Default::default()
+                }),
+                MeshResponse::Error(err) => Err(err.clone()),
+                _ => Ok(AdminResponse {
+                    status: "ok".to_string(),
+                    api_key: Some(raw_token),
+                    key_id: Some(record.id),
+                    ..Default::default()
+                }),
+            }
+        }
+        AdminRequest::RevokeApiKey {
+            id_or_name,
+            tenant_id,
+        } => {
+            let cmd = MeshCommand::RevokeApiKey {
+                id_or_name: id_or_name.clone(),
+                tenant_id,
+            };
+            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            match resp.response() {
+                MeshResponse::Ok => Ok(AdminResponse {
+                    status: "ok".to_string(),
+                    message: Some(format!("API key '{}' revoked", id_or_name)),
+                    ..Default::default()
+                }),
+                MeshResponse::Error(err) => Err(err.clone()),
+                _ => Ok(AdminResponse {
+                    status: "ok".to_string(),
+                    ..Default::default()
+                }),
+            }
+        }
+        AdminRequest::CreateUser {
+            name,
+            password,
+            tenant_id,
+            role,
+            permissions,
+        } => {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let password_hash = axon_engine::hash_secret_hex(&password);
+            let cmd = MeshCommand::UpsertUser {
+                name: name.clone(),
+                tenant_id,
+                role,
+                permissions,
+                password_hash,
+                created_at_ms: now_ms,
+            };
+            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            match resp.response() {
+                MeshResponse::Ok => Ok(AdminResponse {
+                    status: "ok".to_string(),
+                    message: Some(format!("User '{}' created/updated successfully", name)),
+                    ..Default::default()
+                }),
+                MeshResponse::Error(err) => Err(err.clone()),
+                _ => Ok(AdminResponse {
+                    status: "ok".to_string(),
+                    ..Default::default()
+                }),
+            }
+        }
+        AdminRequest::RemoveUser { name, tenant_id } => {
+            let cmd = MeshCommand::RemoveUser {
+                name: name.clone(),
+                tenant_id,
+            };
+            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            match resp.response() {
+                MeshResponse::Ok => Ok(AdminResponse {
+                    status: "ok".to_string(),
+                    message: Some(format!("User '{}' removed", name)),
+                    ..Default::default()
+                }),
+                MeshResponse::Error(err) => Err(err.clone()),
+                _ => Ok(AdminResponse {
+                    status: "ok".to_string(),
+                    ..Default::default()
                 }),
             }
         }
@@ -384,6 +930,7 @@ pub async fn handle_admin_request(
                     total_shards: topology.total_shards,
                     shards: topology.shards,
                 }),
+                ..Default::default()
             })
         }
     }
