@@ -6,4 +6,5 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
+axon-protocol = { workspace = true }
 webergency-stack-core = { workspace = true, features = ["cli", "tui", "storage", "sys"] }

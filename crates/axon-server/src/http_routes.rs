@@ -32,7 +32,7 @@ pub struct AxonHttpState {
     pub state_machine: AxonStateMachine,
     pub start_time: Instant,
     pub is_draining: Arc<AtomicBool>,
-    pub admin_token: Option<String>,
+    pub admin_token: Option<Arc<str>>,
     pub auth_provider: Option<Arc<AuthProvider>>,
 }
 
@@ -181,14 +181,7 @@ async fn auth_middleware(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let env_token = std::env::var("AXON_ADMIN_TOKEN")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let configured_token = state
-        .admin_token
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or(env_token.as_deref());
+    let configured_token = state.admin_token.as_deref();
 
     let path = req.uri().path();
     let method = req.method();
@@ -277,7 +270,14 @@ async fn auth_middleware(
     resp
 }
 
-pub fn build_http_router(state: AxonHttpState) -> Router<()> {
+pub fn build_http_router(mut state: AxonHttpState) -> Router<()> {
+    state.admin_token = state.admin_token.filter(|s| !s.is_empty()).or_else(|| {
+        std::env::var("AXON_ADMIN_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(Arc::from)
+    });
+
     Router::<AxonHttpState>::new()
         .route("/healthz", routing::get(handle_healthz))
         .route("/livez", routing::get(handle_healthz))
@@ -512,14 +512,106 @@ async fn handle_metrics(State(state): State<AxonHttpState>, req: Request) -> Res
     }
 }
 
+async fn require_state_read(state: &AxonHttpState, caller: &HttpCaller) -> Result<(), Response> {
+    let acls = state.state_machine.acls().read().await;
+    if !acls.is_authorized_tenant(&caller.tenant_id, &caller.roles, Permission::StateRead, "*") {
+        return Err(forbidden_text("FORBIDDEN: state:read permission required"));
+    }
+    Ok(())
+}
+
+fn authorize_identity_list_filter<'a>(
+    acls: &AclEngine,
+    caller: &'a HttpCaller,
+    query_str: &'a str,
+) -> Result<Option<&'a str>, Response> {
+    let allowed = caller.can_view_all_tenants()
+        || acls.is_authorized_tenant(
+            &caller.tenant_id,
+            &caller.roles,
+            Permission::UserManage,
+            "*",
+        )
+        || acls.is_authorized_tenant(
+            &caller.tenant_id,
+            &caller.roles,
+            Permission::TenantAdmin,
+            "*",
+        );
+    if !allowed {
+        return Err(forbidden_text("FORBIDDEN: user:manage permission required"));
+    }
+    let tenant_filter = if caller.can_view_all_tenants() {
+        query_param(query_str, &["tenant", "tenant_id"])
+    } else {
+        Some(caller.tenant_id.as_str())
+    };
+    Ok(tenant_filter)
+}
+
+fn scope_and_authorize_identity_create(
+    acls: &AclEngine,
+    caller: &HttpCaller,
+    is_super: bool,
+    tenant_id: String,
+    role: &str,
+    permissions: &[String],
+    denied_msg: &str,
+) -> Result<String, String> {
+    let effective_tenant = if !is_super && tenant_id == "*" && caller.tenant_id != "*" {
+        caller.tenant_id.clone()
+    } else {
+        tenant_id
+    };
+    if !is_super
+        && !acls.can_manage_identity(
+            &caller.tenant_id,
+            &caller.roles,
+            &effective_tenant,
+            role,
+            permissions,
+        )
+    {
+        return Err(denied_msg.to_string());
+    }
+    Ok(effective_tenant)
+}
+
+fn scope_and_authorize_identity_remove(
+    acls: &AclEngine,
+    caller: &HttpCaller,
+    is_super: bool,
+    tenant_id: Option<String>,
+    cross_tenant_msg: &str,
+) -> Result<Option<String>, String> {
+    if is_super {
+        return Ok(tenant_id);
+    }
+    if let Some(ref req_t) = tenant_id
+        && req_t != &caller.tenant_id
+    {
+        return Err(cross_tenant_msg.to_string());
+    }
+    if !acls.is_authorized_tenant(
+        &caller.tenant_id,
+        &caller.roles,
+        Permission::UserManage,
+        "*",
+    ) && !acls.is_authorized_tenant(
+        &caller.tenant_id,
+        &caller.roles,
+        Permission::TenantAdmin,
+        "*",
+    ) {
+        return Err("FORBIDDEN: user:manage permission required".to_string());
+    }
+    Ok(Some(caller.tenant_id.clone()))
+}
+
 async fn handle_get_cluster(State(state): State<AxonHttpState>, req: Request) -> Response {
     let caller = caller_from_req(&req);
-    {
-        let acls = state.state_machine.acls().read().await;
-        if !acls.is_authorized_tenant(&caller.tenant_id, &caller.roles, Permission::StateRead, "*")
-        {
-            return forbidden_text("FORBIDDEN: state:read permission required");
-        }
+    if let Err(resp) = require_state_read(&state, &caller).await {
+        return resp;
     }
     let res = handle_admin_request(&state.raft, AdminRequest::ClusterStatus).await;
     let json_bytes = json::to_vec(&res.unwrap_or(AdminResponse {
@@ -533,12 +625,8 @@ async fn handle_get_cluster(State(state): State<AxonHttpState>, req: Request) ->
 
 async fn handle_get_queues(State(state): State<AxonHttpState>, req: Request) -> Response {
     let caller = caller_from_req(&req);
-    {
-        let acls = state.state_machine.acls().read().await;
-        if !acls.is_authorized_tenant(&caller.tenant_id, &caller.roles, Permission::StateRead, "*")
-        {
-            return forbidden_text("FORBIDDEN: state:read permission required");
-        }
+    if let Err(resp) = require_state_read(&state, &caller).await {
+        return resp;
     }
     let router = state.state_machine.router().read().await;
     let mut queues = Vec::new();
@@ -670,12 +758,8 @@ async fn handle_post_tenants(State(state): State<AxonHttpState>, req: Request) -
 
 async fn handle_get_tenants(State(state): State<AxonHttpState>, req: Request) -> Response {
     let caller = caller_from_req(&req);
-    {
-        let acls = state.state_machine.acls().read().await;
-        if !acls.is_authorized_tenant(&caller.tenant_id, &caller.roles, Permission::StateRead, "*")
-        {
-            return forbidden_text("FORBIDDEN: state:read permission required");
-        }
+    if let Err(resp) = require_state_read(&state, &caller).await {
+        return resp;
     }
     let mut snapshot = state.state_machine.quotas().read().await.export_snapshot();
     if !caller.can_view_all_tenants() {
@@ -740,14 +824,14 @@ async fn handle_delete_acls(State(state): State<AxonHttpState>, req: Request) ->
 
 async fn handle_get_acls(State(state): State<AxonHttpState>, req: Request) -> Response {
     let caller = caller_from_req(&req);
-    {
+    let mut snapshot = {
         let acls = state.state_machine.acls().read().await;
         if !acls.is_authorized_tenant(&caller.tenant_id, &caller.roles, Permission::StateRead, "*")
         {
             return forbidden_text("FORBIDDEN: state:read permission required");
         }
-    }
-    let mut snapshot = state.state_machine.acls().read().await.export_snapshot();
+        acls.export_snapshot()
+    };
     if !caller.can_view_all_tenants() {
         snapshot.rules.retain(|r| r.tenant_id == caller.tenant_id);
         snapshot
@@ -762,26 +846,9 @@ async fn handle_get_apikeys(State(state): State<AxonHttpState>, req: Request) ->
     let caller = caller_from_req(&req);
     let query_str = req.uri().query().unwrap_or("");
     let acls = state.state_machine.acls().read().await;
-    let allowed = caller.can_view_all_tenants()
-        || acls.is_authorized_tenant(
-            &caller.tenant_id,
-            &caller.roles,
-            Permission::UserManage,
-            "*",
-        )
-        || acls.is_authorized_tenant(
-            &caller.tenant_id,
-            &caller.roles,
-            Permission::TenantAdmin,
-            "*",
-        );
-    if !allowed {
-        return forbidden_text("FORBIDDEN: user:manage permission required");
-    }
-    let tenant_filter = if caller.can_view_all_tenants() {
-        query_param(query_str, &["tenant", "tenant_id"])
-    } else {
-        Some(caller.tenant_id.as_str())
+    let tenant_filter = match authorize_identity_list_filter(&acls, &caller, query_str) {
+        Ok(filter) => filter,
+        Err(resp) => return resp,
     };
     let keys: Vec<json::Value> = acls
         .list_api_keys(tenant_filter)
@@ -857,26 +924,9 @@ async fn handle_get_users(State(state): State<AxonHttpState>, req: Request) -> R
     let caller = caller_from_req(&req);
     let query_str = req.uri().query().unwrap_or("");
     let acls = state.state_machine.acls().read().await;
-    let allowed = caller.can_view_all_tenants()
-        || acls.is_authorized_tenant(
-            &caller.tenant_id,
-            &caller.roles,
-            Permission::UserManage,
-            "*",
-        )
-        || acls.is_authorized_tenant(
-            &caller.tenant_id,
-            &caller.roles,
-            Permission::TenantAdmin,
-            "*",
-        );
-    if !allowed {
-        return forbidden_text("FORBIDDEN: user:manage permission required");
-    }
-    let tenant_filter = if caller.can_view_all_tenants() {
-        query_param(query_str, &["tenant", "tenant_id"])
-    } else {
-        Some(caller.tenant_id.as_str())
+    let tenant_filter = match authorize_identity_list_filter(&acls, &caller, query_str) {
+        Ok(filter) => filter,
+        Err(resp) => return resp,
     };
     let users: Vec<json::Value> = acls
         .list_users(tenant_filter)
@@ -998,11 +1048,9 @@ async fn authorize_and_scope_http_admin(
     caller: &HttpCaller,
     admin_req: AdminRequest,
 ) -> Result<AdminRequest, String> {
-    let is_super = {
-        let acls = state_machine.acls().read().await;
-        caller.is_super_admin()
-            || acls.is_authorized_tenant(&caller.tenant_id, &caller.roles, Permission::Admin, "*")
-    };
+    let acls = state_machine.acls().read().await;
+    let is_super = caller.is_super_admin()
+        || acls.is_authorized_tenant(&caller.tenant_id, &caller.roles, Permission::Admin, "*");
 
     match admin_req {
         AdminRequest::CreateQueue {
@@ -1026,7 +1074,6 @@ async fn authorize_and_scope_http_admin(
                 {
                     return Err("FORBIDDEN: Cross-tenant DLQ binding denied".to_string());
                 }
-                let acls = state_machine.acls().read().await;
                 if !acls.is_authorized_tenant(
                     &caller.tenant_id,
                     &caller.roles,
@@ -1075,7 +1122,6 @@ async fn authorize_and_scope_http_admin(
                 if !caller.owns_queue(&scoped_name) {
                     return Err("FORBIDDEN: Cross-tenant queue deletion denied".to_string());
                 }
-                let acls = state_machine.acls().read().await;
                 if !acls.is_authorized_tenant(
                     &caller.tenant_id,
                     &caller.roles,
@@ -1098,7 +1144,6 @@ async fn authorize_and_scope_http_admin(
                 if !caller.owns_queue(&scoped_name) {
                     return Err("FORBIDDEN: Cross-tenant queue purge denied".to_string());
                 }
-                let acls = state_machine.acls().read().await;
                 if !acls.is_authorized_tenant(
                     &caller.tenant_id,
                     &caller.roles,
@@ -1131,7 +1176,6 @@ async fn authorize_and_scope_http_admin(
                 if !caller.owns_queue(&scoped_dlq) || !caller.owns_queue(&scoped_target) {
                     return Err("FORBIDDEN: Cross-tenant DLQ replay denied".to_string());
                 }
-                let acls = state_machine.acls().read().await;
                 if !acls.is_authorized_tenant(
                     &caller.tenant_id,
                     &caller.roles,
@@ -1158,26 +1202,15 @@ async fn authorize_and_scope_http_admin(
             permissions,
             pattern,
         } => {
-            let effective_tenant = if !is_super && tenant_id == "*" && caller.tenant_id != "*" {
-                caller.tenant_id.clone()
-            } else {
-                tenant_id
-            };
-            if !is_super {
-                let acls = state_machine.acls().read().await;
-                if !acls.can_manage_identity(
-                    &caller.tenant_id,
-                    &caller.roles,
-                    &effective_tenant,
-                    &role,
-                    &permissions,
-                ) {
-                    return Err(
-                        "FORBIDDEN: Insufficient permissions to manage ACL for tenant/role"
-                            .to_string(),
-                    );
-                }
-            }
+            let effective_tenant = scope_and_authorize_identity_create(
+                &acls,
+                caller,
+                is_super,
+                tenant_id,
+                &role,
+                &permissions,
+                "FORBIDDEN: Insufficient permissions to manage ACL for tenant/role",
+            )?;
             Ok(AdminRequest::SetAcl {
                 tenant_id: effective_tenant,
                 role,
@@ -1190,7 +1223,6 @@ async fn authorize_and_scope_http_admin(
                 if tenant_id != caller.tenant_id {
                     return Err("FORBIDDEN: Cannot delete ACL for another tenant".to_string());
                 }
-                let acls = state_machine.acls().read().await;
                 if !acls.is_authorized_tenant(
                     &caller.tenant_id,
                     &caller.roles,
@@ -1213,26 +1245,15 @@ async fn authorize_and_scope_http_admin(
             role,
             permissions,
         } => {
-            let effective_tenant = if !is_super && tenant_id == "*" && caller.tenant_id != "*" {
-                caller.tenant_id.clone()
-            } else {
-                tenant_id
-            };
-            if !is_super {
-                let acls = state_machine.acls().read().await;
-                if !acls.can_manage_identity(
-                    &caller.tenant_id,
-                    &caller.roles,
-                    &effective_tenant,
-                    &role,
-                    &permissions,
-                ) {
-                    return Err(
-                        "FORBIDDEN: Insufficient permissions to create API key for target tenant/role"
-                            .to_string(),
-                    );
-                }
-            }
+            let effective_tenant = scope_and_authorize_identity_create(
+                &acls,
+                caller,
+                is_super,
+                tenant_id,
+                &role,
+                &permissions,
+                "FORBIDDEN: Insufficient permissions to create API key for target tenant/role",
+            )?;
             Ok(AdminRequest::CreateApiKey {
                 name,
                 tenant_id: effective_tenant,
@@ -1244,30 +1265,13 @@ async fn authorize_and_scope_http_admin(
             id_or_name,
             tenant_id,
         } => {
-            let effective_filter = if is_super {
-                tenant_id
-            } else {
-                if let Some(ref req_t) = tenant_id
-                    && req_t != &caller.tenant_id
-                {
-                    return Err("FORBIDDEN: Cannot revoke API key for another tenant".to_string());
-                }
-                let acls = state_machine.acls().read().await;
-                if !acls.is_authorized_tenant(
-                    &caller.tenant_id,
-                    &caller.roles,
-                    Permission::UserManage,
-                    "*",
-                ) && !acls.is_authorized_tenant(
-                    &caller.tenant_id,
-                    &caller.roles,
-                    Permission::TenantAdmin,
-                    "*",
-                ) {
-                    return Err("FORBIDDEN: user:manage permission required".to_string());
-                }
-                Some(caller.tenant_id.clone())
-            };
+            let effective_filter = scope_and_authorize_identity_remove(
+                &acls,
+                caller,
+                is_super,
+                tenant_id,
+                "FORBIDDEN: Cannot revoke API key for another tenant",
+            )?;
             Ok(AdminRequest::RevokeApiKey {
                 id_or_name,
                 tenant_id: effective_filter,
@@ -1280,26 +1284,15 @@ async fn authorize_and_scope_http_admin(
             role,
             permissions,
         } => {
-            let effective_tenant = if !is_super && tenant_id == "*" && caller.tenant_id != "*" {
-                caller.tenant_id.clone()
-            } else {
-                tenant_id
-            };
-            if !is_super {
-                let acls = state_machine.acls().read().await;
-                if !acls.can_manage_identity(
-                    &caller.tenant_id,
-                    &caller.roles,
-                    &effective_tenant,
-                    &role,
-                    &permissions,
-                ) {
-                    return Err(
-                        "FORBIDDEN: Insufficient permissions to create user for target tenant/role"
-                            .to_string(),
-                    );
-                }
-            }
+            let effective_tenant = scope_and_authorize_identity_create(
+                &acls,
+                caller,
+                is_super,
+                tenant_id,
+                &role,
+                &permissions,
+                "FORBIDDEN: Insufficient permissions to create user for target tenant/role",
+            )?;
             Ok(AdminRequest::CreateUser {
                 name,
                 password,
@@ -1309,51 +1302,34 @@ async fn authorize_and_scope_http_admin(
             })
         }
         AdminRequest::RemoveUser { name, tenant_id } => {
-            let effective_filter = if is_super {
-                tenant_id
-            } else {
-                if let Some(ref req_t) = tenant_id
-                    && req_t != &caller.tenant_id
-                {
-                    return Err("FORBIDDEN: Cannot remove user from another tenant".to_string());
-                }
-                let acls = state_machine.acls().read().await;
-                if !acls.is_authorized_tenant(
-                    &caller.tenant_id,
-                    &caller.roles,
-                    Permission::UserManage,
-                    "*",
-                ) && !acls.is_authorized_tenant(
-                    &caller.tenant_id,
-                    &caller.roles,
-                    Permission::TenantAdmin,
-                    "*",
-                ) {
-                    return Err("FORBIDDEN: user:manage permission required".to_string());
-                }
-                Some(caller.tenant_id.clone())
-            };
+            let effective_filter = scope_and_authorize_identity_remove(
+                &acls,
+                caller,
+                is_super,
+                tenant_id,
+                "FORBIDDEN: Cannot remove user from another tenant",
+            )?;
             Ok(AdminRequest::RemoveUser {
                 name,
                 tenant_id: effective_filter,
             })
         }
         AdminRequest::ClusterStatus => {
-            if !is_super {
-                let acls = state_machine.acls().read().await;
-                if !acls.is_authorized_tenant(
+            if !is_super
+                && !acls.is_authorized_tenant(
                     &caller.tenant_id,
                     &caller.roles,
                     Permission::TenantAdmin,
                     "*",
-                ) && !acls.is_authorized_tenant(
+                )
+                && !acls.is_authorized_tenant(
                     &caller.tenant_id,
                     &caller.roles,
                     Permission::StateRead,
                     "*",
-                ) {
-                    return Err("FORBIDDEN: state:read permission required".to_string());
-                }
+                )
+            {
+                return Err("FORBIDDEN: state:read permission required".to_string());
             }
             Ok(AdminRequest::ClusterStatus)
         }

@@ -542,7 +542,11 @@ impl AxonServer {
                 state_machine: state_machine.clone(),
                 start_time: Instant::now(),
                 is_draining: is_draining.clone(),
-                admin_token: http_cfg.admin_token.clone(),
+                admin_token: http_cfg
+                    .admin_token
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(Arc::from),
                 auth_provider: Some(auth_provider.clone()),
             };
             let (addr, handle) =

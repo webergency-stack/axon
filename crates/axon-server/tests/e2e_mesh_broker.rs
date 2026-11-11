@@ -3287,7 +3287,7 @@ fn test_ae17_cold_restart_preserves_queues_messages_streams_and_rbac() {
 }
 
 #[test]
-fn test_u9_pid_file_lock_multi_node_isolation_and_duplicate_data_dir_rejection() {
+fn test_pid_file_lock_multi_node_isolation_and_duplicate_data_dir_rejection() {
     Runtime::new().unwrap().block_on(async {
         let dir1 = TempDir::new();
         let dir2 = TempDir::new();
@@ -3381,7 +3381,7 @@ fn test_u9_pid_file_lock_multi_node_isolation_and_duplicate_data_dir_rejection()
 }
 
 #[test]
-fn test_u9_https_management_surface_and_control_plane_client_roundtrip() {
+fn test_https_management_surface_and_control_plane_client_roundtrip() {
     Runtime::new().unwrap().block_on(async {
         use webergency_stack_core::codec::ConfigValue;
         use webergency_stack_core::net::http::ControlPlaneClient;
@@ -3526,7 +3526,7 @@ fn test_u9_https_management_surface_and_control_plane_client_roundtrip() {
 }
 
 #[test]
-fn test_u9_unset_admin_token_connect_info_loopback_and_413_body_limit() {
+fn test_unset_admin_token_connect_info_loopback_and_413_body_limit() {
     Runtime::new().unwrap().block_on(async {
         use axon_server::http_routes::{AxonHttpState, build_http_router};
         use std::net::SocketAddr;

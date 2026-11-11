@@ -2981,6 +2981,36 @@ fn execute_worker_command(
             .map_err(|e| e.to_string())?;
         Ok(resp.payload)
     };
+    let run_admin_mutation = |is_delete: bool,
+                              path: &str,
+                              req_val: &ConfigValue,
+                              ok_msg: String,
+                              err_prefix: &str|
+     -> WorkerEvent {
+        let res = if is_delete {
+            cp.delete_json_with_body::<ConfigValue, ConfigValue>(path, req_val)
+                .map(|_| ())
+        } else {
+            cp.post_json::<ConfigValue, ConfigValue>(path, req_val)
+                .map(|_| ())
+        }
+        .or_else(|_| tcp_admin(req_val).map(|_| ()));
+
+        match res {
+            Ok(()) => WorkerEvent::ActionResult {
+                success: true,
+                message: ok_msg,
+                created_token: None,
+                claimed_task: None,
+            },
+            Err(e) => WorkerEvent::ActionResult {
+                success: false,
+                message: format!("{err_prefix}: {e}"),
+                created_token: None,
+                claimed_task: None,
+            },
+        }
+    };
 
     match cmd {
         WorkerCommand::CreateQueue {
@@ -3004,48 +3034,26 @@ fn execute_worker_command(
             if let Some(p) = partitions {
                 req_val["partitions"] = ConfigValue::Integer(p as i64);
             }
-            let res = cp
-                .post_json::<ConfigValue, ConfigValue>("/api/queues", &req_val)
-                .map(|_| ())
-                .or_else(|_| tcp_admin(&req_val).map(|_| ()));
-            match res {
-                Ok(()) => WorkerEvent::ActionResult {
-                    success: true,
-                    message: format!("Created queue '{}'", name),
-                    created_token: None,
-                    claimed_task: None,
-                },
-                Err(e) => WorkerEvent::ActionResult {
-                    success: false,
-                    message: format!("Failed to create queue: {}", e),
-                    created_token: None,
-                    claimed_task: None,
-                },
-            }
+            run_admin_mutation(
+                false,
+                "/api/queues",
+                &req_val,
+                format!("Created queue '{}'", name),
+                "Failed to create queue",
+            )
         }
         WorkerCommand::DeleteQueue { name } => {
             let req_val = json!({
                 "action": "delete_queue",
                 "name": name.clone()
             });
-            let res = cp
-                .delete_json_with_body::<ConfigValue, ConfigValue>("/api/queues", &req_val)
-                .map(|_| ())
-                .or_else(|_| tcp_admin(&req_val).map(|_| ()));
-            match res {
-                Ok(()) => WorkerEvent::ActionResult {
-                    success: true,
-                    message: format!("Deleted queue '{}'", name),
-                    created_token: None,
-                    claimed_task: None,
-                },
-                Err(e) => WorkerEvent::ActionResult {
-                    success: false,
-                    message: format!("Failed to delete queue: {}", e),
-                    created_token: None,
-                    claimed_task: None,
-                },
-            }
+            run_admin_mutation(
+                true,
+                "/api/queues",
+                &req_val,
+                format!("Deleted queue '{}'", name),
+                "Failed to delete queue",
+            )
         }
         WorkerCommand::PublishMessage {
             queue,
@@ -3199,24 +3207,13 @@ fn execute_worker_command(
                     "max_inflight_leases": 500i64
                 }
             });
-            let res = cp
-                .post_json::<ConfigValue, ConfigValue>("/api/tenants", &req_val)
-                .map(|_| ())
-                .or_else(|_| tcp_admin(&req_val).map(|_| ()));
-            match res {
-                Ok(()) => WorkerEvent::ActionResult {
-                    success: true,
-                    message: format!("Updated quotas for tenant '{}'", tenant_id),
-                    created_token: None,
-                    claimed_task: None,
-                },
-                Err(e) => WorkerEvent::ActionResult {
-                    success: false,
-                    message: format!("Set quota failed: {}", e),
-                    created_token: None,
-                    claimed_task: None,
-                },
-            }
+            run_admin_mutation(
+                false,
+                "/api/tenants",
+                &req_val,
+                format!("Updated quotas for tenant '{}'", tenant_id),
+                "Set quota failed",
+            )
         }
         WorkerCommand::AddAclRule {
             tenant_id,
@@ -3231,48 +3228,26 @@ fn execute_worker_command(
                 "permissions": permissions,
                 "pattern": pattern
             });
-            let res = cp
-                .post_json::<ConfigValue, ConfigValue>("/api/roles", &req_val)
-                .map(|_| ())
-                .or_else(|_| tcp_admin(&req_val).map(|_| ()));
-            match res {
-                Ok(()) => WorkerEvent::ActionResult {
-                    success: true,
-                    message: format!("Added ACL rule for {}/{}", tenant_id, role),
-                    created_token: None,
-                    claimed_task: None,
-                },
-                Err(e) => WorkerEvent::ActionResult {
-                    success: false,
-                    message: format!("Set ACL failed: {}", e),
-                    created_token: None,
-                    claimed_task: None,
-                },
-            }
+            run_admin_mutation(
+                false,
+                "/api/roles",
+                &req_val,
+                format!("Added ACL rule for {}/{}", tenant_id, role),
+                "Set ACL failed",
+            )
         }
         WorkerCommand::DeleteTenantAcl { tenant_id } => {
             let req_val = json!({
                 "action": "delete_tenant_acl",
                 "tenant_id": tenant_id.clone()
             });
-            let res = cp
-                .delete_json_with_body::<ConfigValue, ConfigValue>("/api/roles", &req_val)
-                .map(|_| ())
-                .or_else(|_| tcp_admin(&req_val).map(|_| ()));
-            match res {
-                Ok(()) => WorkerEvent::ActionResult {
-                    success: true,
-                    message: format!("Deleted ACLs for tenant '{}'", tenant_id),
-                    created_token: None,
-                    claimed_task: None,
-                },
-                Err(e) => WorkerEvent::ActionResult {
-                    success: false,
-                    message: format!("Delete ACL failed: {}", e),
-                    created_token: None,
-                    claimed_task: None,
-                },
-            }
+            run_admin_mutation(
+                true,
+                "/api/roles",
+                &req_val,
+                format!("Deleted ACLs for tenant '{}'", tenant_id),
+                "Delete ACL failed",
+            )
         }
         WorkerCommand::CreateApiKey {
             name,
@@ -3317,24 +3292,13 @@ fn execute_worker_command(
                 "action": "revoke_api_key",
                 "id_or_name": id_or_name.clone()
             });
-            let res = cp
-                .delete_json_with_body::<ConfigValue, ConfigValue>("/api/apikeys", &req_val)
-                .map(|_| ())
-                .or_else(|_| tcp_admin(&req_val).map(|_| ()));
-            match res {
-                Ok(()) => WorkerEvent::ActionResult {
-                    success: true,
-                    message: format!("Revoked API key '{}'", id_or_name),
-                    created_token: None,
-                    claimed_task: None,
-                },
-                Err(e) => WorkerEvent::ActionResult {
-                    success: false,
-                    message: format!("Revoke API key failed: {}", e),
-                    created_token: None,
-                    claimed_task: None,
-                },
-            }
+            run_admin_mutation(
+                true,
+                "/api/apikeys",
+                &req_val,
+                format!("Revoked API key '{}'", id_or_name),
+                "Revoke API key failed",
+            )
         }
         WorkerCommand::CreateUser {
             name,
@@ -3351,48 +3315,26 @@ fn execute_worker_command(
                 "role": role,
                 "permissions": permissions
             });
-            let res = cp
-                .post_json::<ConfigValue, ConfigValue>("/api/users", &req_val)
-                .map(|_| ())
-                .or_else(|_| tcp_admin(&req_val).map(|_| ()));
-            match res {
-                Ok(()) => WorkerEvent::ActionResult {
-                    success: true,
-                    message: format!("Created user '{}'", name),
-                    created_token: None,
-                    claimed_task: None,
-                },
-                Err(e) => WorkerEvent::ActionResult {
-                    success: false,
-                    message: format!("Create user failed: {}", e),
-                    created_token: None,
-                    claimed_task: None,
-                },
-            }
+            run_admin_mutation(
+                false,
+                "/api/users",
+                &req_val,
+                format!("Created user '{}'", name),
+                "Create user failed",
+            )
         }
         WorkerCommand::RemoveUser { name } => {
             let req_val = json!({
                 "action": "remove_user",
                 "name": name.clone()
             });
-            let res = cp
-                .delete_json_with_body::<ConfigValue, ConfigValue>("/api/users", &req_val)
-                .map(|_| ())
-                .or_else(|_| tcp_admin(&req_val).map(|_| ()));
-            match res {
-                Ok(()) => WorkerEvent::ActionResult {
-                    success: true,
-                    message: format!("Removed user '{}'", name),
-                    created_token: None,
-                    claimed_task: None,
-                },
-                Err(e) => WorkerEvent::ActionResult {
-                    success: false,
-                    message: format!("Remove user failed: {}", e),
-                    created_token: None,
-                    claimed_task: None,
-                },
-            }
+            run_admin_mutation(
+                true,
+                "/api/users",
+                &req_val,
+                format!("Removed user '{}'", name),
+                "Remove user failed",
+            )
         }
         WorkerCommand::Refresh | WorkerCommand::UpdateConfig { .. } => WorkerEvent::ActionResult {
             success: true,

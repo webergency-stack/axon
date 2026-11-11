@@ -127,24 +127,17 @@ impl TlsConfig {
 
         let mut server_config = TlsServerConfig::new(cert_chain_der, keypair);
 
-        if self.require_client_cert {
-            let ca_path = self
-                .ca_cert_path
-                .as_ref()
-                .ok_or("require_client_cert is true but ca_cert_path is not provided")?;
+        if self.require_client_cert && self.ca_cert_path.is_none() {
+            return Err("require_client_cert is true but ca_cert_path is not provided".into());
+        }
+        if let Some(ref ca_path) = self.ca_cert_path {
             let ca_pem = std::fs::read_to_string(ca_path)?;
             let mut root_store = RootCertStore::new();
             root_store
                 .add_pem_bundle(&ca_pem)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            server_config = server_config.with_client_auth(Arc::new(root_store), true);
-        } else if let Some(ref ca_path) = self.ca_cert_path {
-            let ca_pem = std::fs::read_to_string(ca_path)?;
-            let mut root_store = RootCertStore::new();
-            root_store
-                .add_pem_bundle(&ca_pem)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            server_config = server_config.with_client_auth(Arc::new(root_store), false);
+            server_config =
+                server_config.with_client_auth(Arc::new(root_store), self.require_client_cert);
         }
 
         Ok(TlsAcceptor::new(server_config))

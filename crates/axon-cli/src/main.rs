@@ -14,67 +14,9 @@ use webergency_stack_core::net::http::{ControlPlaneClient, extract_error_message
 use webergency_stack_core::net::tls::TlsClientConfig;
 use webergency_stack_core::security::crypto::x509::RootCertStore;
 
-pub const MAGIC: u16 = 0xA801;
-pub const PROTOCOL_VERSION: u8 = 0x01;
-pub const STANDARD_HEADER_LEN: usize = 16;
-pub const FLAG_INTEGRITY_CRC32: u16 = 0x0020;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum StandardOpcode {
-    Handshake = 0x08,
-    HandshakeOk = 0x09,
-    Auth = 0x10,
-    AuthOk = 0x11,
-    Disconnect = 0x12,
-    Publish = 0x20,
-    PubAck = 0x21,
-    Subscribe = 0x30,
-    Deliver = 0x31,
-    SubAck = 0x32,
-    Ack = 0x40,
-    Nack = 0x41,
-    CmdAck = 0x42,
-    JobProgress = 0x43,
-    FetchOffset = 0x50,
-    CommitOffset = 0x51,
-    FetchResp = 0x52,
-    Admin = 0x60,
-    AdminOk = 0x61,
-    Error = 0x7F,
-}
-
-impl StandardOpcode {
-    pub fn from_u8(val: u8) -> Option<Self> {
-        match val {
-            0x08 => Some(Self::Handshake),
-            0x09 => Some(Self::HandshakeOk),
-            0x10 => Some(Self::Auth),
-            0x11 => Some(Self::AuthOk),
-            0x12 => Some(Self::Disconnect),
-            0x20 => Some(Self::Publish),
-            0x21 => Some(Self::PubAck),
-            0x30 => Some(Self::Subscribe),
-            0x31 => Some(Self::Deliver),
-            0x32 => Some(Self::SubAck),
-            0x40 => Some(Self::Ack),
-            0x41 => Some(Self::Nack),
-            0x42 => Some(Self::CmdAck),
-            0x43 => Some(Self::JobProgress),
-            0x50 => Some(Self::FetchOffset),
-            0x51 => Some(Self::CommitOffset),
-            0x52 => Some(Self::FetchResp),
-            0x60 => Some(Self::Admin),
-            0x61 => Some(Self::AdminOk),
-            0x7F => Some(Self::Error),
-            _ => None,
-        }
-    }
-
-    pub fn as_u8(self) -> u8 {
-        self as u8
-    }
-}
+pub use axon_protocol::opcodes::{
+    MAGIC, PROTOCOL_VERSION, STANDARD_HEADER_LEN, StandardOpcode, flags::FLAG_INTEGRITY_CRC32,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StandardFrame {
@@ -1579,16 +1521,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         tls_insecure,
         ca_cert.as_deref(),
     );
+    let tcp_admin = |req_val: &ConfigValue| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let mut client = SimpleClient::connect(&server, &token, tenant.as_deref())?;
+        let resp = client.request(StandardOpcode::Admin, json_codec::to_vec(req_val))?;
+        Ok(resp.payload)
+    };
+    let admin_post_or_tcp = |path: &str,
+                             req_val: &ConfigValue,
+                             label: &str|
+     -> Result<(), Box<dyn std::error::Error>> {
+        match cp.post_json::<ConfigValue, ConfigValue>(path, req_val) {
+            Ok(res) => println!("{label}: {}", json_codec::to_string(&res)),
+            Err(_) => {
+                let payload = tcp_admin(req_val)?;
+                println!("{label}: {}", String::from_utf8_lossy(&payload));
+            }
+        }
+        Ok(())
+    };
+    let admin_delete_or_tcp = |path: &str,
+                               req_val: &ConfigValue,
+                               label: &str|
+     -> Result<(), Box<dyn std::error::Error>> {
+        match cp.delete_json_with_body::<ConfigValue, ConfigValue>(path, req_val) {
+            Ok(res) => println!("{label}: {}", json_codec::to_string(&res)),
+            Err(_) => {
+                let payload = tcp_admin(req_val)?;
+                println!("{label}: {}", String::from_utf8_lossy(&payload));
+            }
+        }
+        Ok(())
+    };
 
     match cmd {
         "status" => {
             let status: ConfigValue = match cp.get_json("/api/cluster") {
                 Ok(v) => v,
                 Err(_) => {
-                    let mut client = SimpleClient::connect(&server, &token, tenant.as_deref())?;
-                    let req = json_codec::to_vec(&json!({ "action": "cluster_status" }));
-                    let resp = client.request(StandardOpcode::Admin, req)?;
-                    json_codec::from_slice(&resp.payload)?
+                    let payload = tcp_admin(&json!({ "action": "cluster_status" }))?;
+                    json_codec::from_slice(&payload)?
                 }
             };
             print_value_with_format("Axon Cluster Status", &status, out_fmt);
@@ -1601,10 +1572,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "list" => match cp.get_json::<ConfigValue>("/api/queues") {
                     Ok(v) => print_value_with_format("Queues", &v, out_fmt),
                     Err(_) => {
-                        let mut client = SimpleClient::connect(&server, &token, tenant.as_deref())?;
-                        let req = json_codec::to_vec(&json!({ "action": "cluster_status" }));
-                        let resp = client.request(StandardOpcode::Admin, req)?;
-                        let status: ConfigValue = json_codec::from_slice(&resp.payload)?;
+                        let payload = tcp_admin(&json!({ "action": "cluster_status" }))?;
+                        let status: ConfigValue = json_codec::from_slice(&payload)?;
                         print_value_with_format("Queues (via cluster status)", &status, out_fmt);
                     }
                 },
@@ -1636,51 +1605,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(p) = partitions {
                         req_val["partitions"] = ConfigValue::Integer(p as i64);
                     }
-                    match cp.post_json::<ConfigValue, ConfigValue>("/api/queues", &req_val) {
-                        Ok(res) => println!("Queue created: {}", json_codec::to_string(&res)),
-                        Err(_) => {
-                            let mut client =
-                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
-                            let resp = client
-                                .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
-                            println!("Queue created: {}", String::from_utf8_lossy(&resp.payload));
-                        }
-                    }
+                    admin_post_or_tcp("/api/queues", &req_val, "Queue created")?;
                 }
                 "delete" => {
                     let name = args.positional(1).unwrap_or_default();
-                    let body = json!({ "name": name });
-                    match cp.delete_json_with_body::<ConfigValue, ConfigValue>("/api/queues", &body)
-                    {
-                        Ok(res) => println!("Queue deleted: {}", json_codec::to_string(&res)),
-                        Err(_) => {
-                            let mut client =
-                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
-                            let req = json_codec::to_vec(&json!({
-                                "action": "delete_queue",
-                                "name": name
-                            }));
-                            let resp = client.request(StandardOpcode::Admin, req)?;
-                            println!("Queue deleted: {}", String::from_utf8_lossy(&resp.payload));
-                        }
-                    }
+                    let req_val = json!({
+                        "action": "delete_queue",
+                        "name": name
+                    });
+                    admin_delete_or_tcp("/api/queues", &req_val, "Queue deleted")?;
                 }
                 "purge" => {
                     let name = args.positional(1).unwrap_or_default();
-                    let body = json!({ "name": name });
-                    match cp.post_json::<ConfigValue, ConfigValue>("/admin/dlq/purge", &body) {
-                        Ok(res) => println!("Queue purged: {}", json_codec::to_string(&res)),
-                        Err(_) => {
-                            let mut client =
-                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
-                            let req = json_codec::to_vec(&json!({
-                                "action": "purge_queue",
-                                "name": name
-                            }));
-                            let resp = client.request(StandardOpcode::Admin, req)?;
-                            println!("Queue purged: {}", String::from_utf8_lossy(&resp.payload));
-                        }
-                    }
+                    let req_val = json!({
+                        "action": "purge_queue",
+                        "name": name
+                    });
+                    admin_post_or_tcp("/admin/dlq/purge", &req_val, "Queue purged")?;
                 }
                 other => {
                     eprintln!(
@@ -1725,21 +1666,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "max_inflight_leases": 500i64
                         }
                     });
-                    match cp.post_json::<ConfigValue, ConfigValue>("/api/tenants", &req_val) {
-                        Ok(res) => {
-                            println!("Tenant quotas updated: {}", json_codec::to_string(&res))
-                        }
-                        Err(_) => {
-                            let mut client =
-                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
-                            let resp = client
-                                .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
-                            println!(
-                                "Tenant quotas updated: {}",
-                                String::from_utf8_lossy(&resp.payload)
-                            );
-                        }
-                    }
+                    admin_post_or_tcp("/api/tenants", &req_val, "Tenant quotas updated")?;
                 }
                 "set-acl" | "set_acl" => {
                     let tenant_name = args.positional(1).unwrap_or("default");
@@ -1758,19 +1685,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "permissions": permissions,
                         "pattern": pattern
                     });
-                    match cp.post_json::<ConfigValue, ConfigValue>("/api/roles", &req_val) {
-                        Ok(res) => println!("Tenant ACL updated: {}", json_codec::to_string(&res)),
-                        Err(_) => {
-                            let mut client =
-                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
-                            let resp = client
-                                .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
-                            println!(
-                                "Tenant ACL updated: {}",
-                                String::from_utf8_lossy(&resp.payload)
-                            );
-                        }
-                    }
+                    admin_post_or_tcp("/api/roles", &req_val, "Tenant ACL updated")?;
                 }
                 "delete-acl" | "delete_acl" => {
                     let tenant_name = args.positional(1).unwrap_or("default");
@@ -1778,21 +1693,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "action": "delete_tenant_acl",
                         "tenant_id": tenant_name
                     });
-                    match cp
-                        .delete_json_with_body::<ConfigValue, ConfigValue>("/api/roles", &req_val)
-                    {
-                        Ok(res) => println!("Tenant ACL deleted: {}", json_codec::to_string(&res)),
-                        Err(_) => {
-                            let mut client =
-                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
-                            let resp = client
-                                .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
-                            println!(
-                                "Tenant ACL deleted: {}",
-                                String::from_utf8_lossy(&resp.payload)
-                            );
-                        }
-                    }
+                    admin_delete_or_tcp("/api/roles", &req_val, "Tenant ACL deleted")?;
                 }
                 other => {
                     eprintln!("Unknown tenant action: {other}");
@@ -1835,11 +1736,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let v: ConfigValue = match cp.post_json("/api/apikeys", &req_val) {
                         Ok(res) => res,
                         Err(_) => {
-                            let mut client =
-                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
-                            let resp = client
-                                .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
-                            json_codec::from_slice(&resp.payload)?
+                            let payload = tcp_admin(&req_val)?;
+                            json_codec::from_slice(&payload)?
                         }
                     };
                     print_value_with_format("Created API Key", &v, out_fmt);
@@ -1856,21 +1754,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(ref t) = tenant {
                         req_val["tenant_id"] = ConfigValue::String(t.clone());
                     }
-                    match cp
-                        .delete_json_with_body::<ConfigValue, ConfigValue>("/api/apikeys", &req_val)
-                    {
-                        Ok(res) => println!("API key revoked: {}", json_codec::to_string(&res)),
-                        Err(_) => {
-                            let mut client =
-                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
-                            let resp = client
-                                .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
-                            println!(
-                                "API key revoked: {}",
-                                String::from_utf8_lossy(&resp.payload)
-                            );
-                        }
-                    }
+                    admin_delete_or_tcp("/api/apikeys", &req_val, "API key revoked")?;
                 }
                 other => {
                     eprintln!("Unknown apikey action: {other}. Expected: list, create, revoke");
@@ -1915,16 +1799,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "role": role,
                         "permissions": permissions
                     });
-                    match cp.post_json::<ConfigValue, ConfigValue>("/api/users", &req_val) {
-                        Ok(res) => println!("User created: {}", json_codec::to_string(&res)),
-                        Err(_) => {
-                            let mut client =
-                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
-                            let resp = client
-                                .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
-                            println!("User created: {}", String::from_utf8_lossy(&resp.payload));
-                        }
-                    }
+                    admin_post_or_tcp("/api/users", &req_val, "User created")?;
                 }
                 "remove" | "delete" => {
                     let name = args
@@ -1938,18 +1813,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(ref t) = tenant {
                         req_val["tenant_id"] = ConfigValue::String(t.clone());
                     }
-                    match cp
-                        .delete_json_with_body::<ConfigValue, ConfigValue>("/api/users", &req_val)
-                    {
-                        Ok(res) => println!("User removed: {}", json_codec::to_string(&res)),
-                        Err(_) => {
-                            let mut client =
-                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
-                            let resp = client
-                                .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
-                            println!("User removed: {}", String::from_utf8_lossy(&resp.payload));
-                        }
-                    }
+                    admin_delete_or_tcp("/api/users", &req_val, "User removed")?;
                 }
                 other => {
                     eprintln!("Unknown user action: {other}. Expected: list, create, remove");

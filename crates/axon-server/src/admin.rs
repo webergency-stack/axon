@@ -527,21 +527,13 @@ impl FromJson for ClusterInfo {
     }
 }
 
-struct AdminWriteResp(MeshResponse);
-
-impl AdminWriteResp {
-    fn response(&self) -> &MeshResponse {
-        &self.0
-    }
-}
-
 async fn admin_raft_write(
     raft: &Raft<MeshTypeConfig>,
     cmd: MeshCommand,
-) -> Result<AdminWriteResp, String> {
+) -> Result<MeshResponse, String> {
     for attempt in 0..15 {
         match raft.client_write(cmd.clone()).await {
-            Ok(resp) => return Ok(AdminWriteResp(resp.response().clone())),
+            Ok(resp) => return Ok(resp.response().clone()),
             Err(webergency_stack_core::consensus::error::RaftError::APIError(
                 webergency_stack_core::consensus::error::ClientWriteError::ForwardToLeader(f),
             )) => {
@@ -553,7 +545,7 @@ async fn admin_raft_write(
                     )
                     .await
                 {
-                    return Ok(AdminWriteResp(res));
+                    return Ok(res);
                 }
                 if attempt < 14 {
                     webergency_stack_core::rt::sleep(std::time::Duration::from_millis(35)).await;
@@ -592,13 +584,13 @@ pub async fn handle_admin_request(
                 partitions,
             };
             let resp = admin_raft_write(raft, cmd).await?;
-            match resp.response() {
+            match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some("Queue created/updated successfully".to_string()),
                     ..Default::default()
                 }),
-                MeshResponse::Error(err) => Err(err.clone()),
+                MeshResponse::Error(err) => Err(err),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
                     ..Default::default()
@@ -608,13 +600,13 @@ pub async fn handle_admin_request(
         AdminRequest::DeleteQueue { name } => {
             let cmd = MeshCommand::DeleteQueue { name };
             let resp = admin_raft_write(raft, cmd).await?;
-            match resp.response() {
+            match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some("Queue deleted successfully".to_string()),
                     ..Default::default()
                 }),
-                MeshResponse::Error(err) => Err(err.clone()),
+                MeshResponse::Error(err) => Err(err),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
                     ..Default::default()
@@ -632,7 +624,7 @@ pub async fn handle_admin_request(
                 limit: limit.unwrap_or(usize::MAX),
             };
             let resp = admin_raft_write(raft, cmd).await?;
-            match resp.response() {
+            match resp {
                 MeshResponse::Replayed { count } => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some(format!(
@@ -641,7 +633,7 @@ pub async fn handle_admin_request(
                     )),
                     ..Default::default()
                 }),
-                MeshResponse::Error(err) => Err(err.clone()),
+                MeshResponse::Error(err) => Err(err),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
                     ..Default::default()
@@ -653,13 +645,13 @@ pub async fn handle_admin_request(
                 queue_name: name.clone(),
             };
             let resp = admin_raft_write(raft, cmd).await?;
-            match resp.response() {
+            match resp {
                 MeshResponse::Purged { count } => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some(format!("Purged {} messages from queue {}", count, name)),
                     ..Default::default()
                 }),
-                MeshResponse::Error(err) => Err(err.clone()),
+                MeshResponse::Error(err) => Err(err),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
                     ..Default::default()
@@ -762,13 +754,13 @@ pub async fn handle_admin_request(
                 pattern,
             };
             let resp = admin_raft_write(raft, cmd).await?;
-            match resp.response() {
+            match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some("ACL updated successfully".to_string()),
                     ..Default::default()
                 }),
-                MeshResponse::Error(err) => Err(err.clone()),
+                MeshResponse::Error(err) => Err(err),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
                     ..Default::default()
@@ -778,13 +770,13 @@ pub async fn handle_admin_request(
         AdminRequest::DeleteAcl { role } => {
             let cmd = MeshCommand::DeleteAcl { role };
             let resp = admin_raft_write(raft, cmd).await?;
-            match resp.response() {
+            match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some("ACL deleted successfully".to_string()),
                     ..Default::default()
                 }),
-                MeshResponse::Error(err) => Err(err.clone()),
+                MeshResponse::Error(err) => Err(err),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
                     ..Default::default()
@@ -794,13 +786,13 @@ pub async fn handle_admin_request(
         AdminRequest::DeleteTenantAcl { tenant_id } => {
             let cmd = MeshCommand::DeleteTenantAcl { tenant_id };
             let resp = admin_raft_write(raft, cmd).await?;
-            match resp.response() {
+            match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some("Tenant ACL deleted successfully".to_string()),
                     ..Default::default()
                 }),
-                MeshResponse::Error(err) => Err(err.clone()),
+                MeshResponse::Error(err) => Err(err),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
                     ..Default::default()
@@ -810,13 +802,13 @@ pub async fn handle_admin_request(
         AdminRequest::SetTenantQuotas { tenant_id, quotas } => {
             let cmd = MeshCommand::UpsertTenantQuotas { tenant_id, quotas };
             let resp = admin_raft_write(raft, cmd).await?;
-            match resp.response() {
+            match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some("Tenant quotas updated successfully".to_string()),
                     ..Default::default()
                 }),
-                MeshResponse::Error(err) => Err(err.clone()),
+                MeshResponse::Error(err) => Err(err),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
                     ..Default::default()
@@ -855,7 +847,7 @@ pub async fn handle_admin_request(
                 created_at_ms: now_ms,
             };
             let resp = admin_raft_write(raft, cmd).await?;
-            match resp.response() {
+            match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some(format!("API key '{}' created successfully", name)),
@@ -863,7 +855,7 @@ pub async fn handle_admin_request(
                     key_id: Some(record.id),
                     ..Default::default()
                 }),
-                MeshResponse::Error(err) => Err(err.clone()),
+                MeshResponse::Error(err) => Err(err),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
                     api_key: Some(raw_token),
@@ -881,13 +873,13 @@ pub async fn handle_admin_request(
                 tenant_id,
             };
             let resp = admin_raft_write(raft, cmd).await?;
-            match resp.response() {
+            match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some(format!("API key '{}' revoked", id_or_name)),
                     ..Default::default()
                 }),
-                MeshResponse::Error(err) => Err(err.clone()),
+                MeshResponse::Error(err) => Err(err),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
                     ..Default::default()
@@ -915,13 +907,13 @@ pub async fn handle_admin_request(
                 created_at_ms: now_ms,
             };
             let resp = admin_raft_write(raft, cmd).await?;
-            match resp.response() {
+            match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some(format!("User '{}' created/updated successfully", name)),
                     ..Default::default()
                 }),
-                MeshResponse::Error(err) => Err(err.clone()),
+                MeshResponse::Error(err) => Err(err),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
                     ..Default::default()
@@ -934,13 +926,13 @@ pub async fn handle_admin_request(
                 tenant_id,
             };
             let resp = admin_raft_write(raft, cmd).await?;
-            match resp.response() {
+            match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
                     message: Some(format!("User '{}' removed", name)),
                     ..Default::default()
                 }),
-                MeshResponse::Error(err) => Err(err.clone()),
+                MeshResponse::Error(err) => Err(err),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
                     ..Default::default()
