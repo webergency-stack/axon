@@ -52,22 +52,74 @@ jobs:
       - name: Zero-Dependency Audit (zero-dep-audit)
         run: |
           set -eu
-          for manifest in Cargo.toml crates/*/Cargo.toml; do
+          for manifest in $(find . -name Cargo.toml -not -path './target/*' -not -path './.git/*'); do
             bad=$(awk '
-              /^\[(workspace\.)?(dev-|build-)?dependencies\]/ { in_deps=1; next }
-              /^\[/ { in_deps=0 }
-              in_deps && /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=/ {
-                dep=$1
-                gsub(/[[:space:]]*=.*/, "", dep)
+              /^[[:space:]]*\[((workspace\.)|(target\..+\.))?(dev[-_]|build[-_])?dependencies\][[:space:]]*(#.*)?$/ {
+                in_deps=1
+                in_subdep=0
+                next
+              }
+              /^[[:space:]]*\[((workspace\.)|(target\..+\.))?(dev[-_]|build[-_])?dependencies\..+\][[:space:]]*(#.*)?$/ {
+                hdr=$0
+                sub(/^[[:space:]]*\[((workspace\.)|(target\..+\.))?(dev[-_]|build[-_])?dependencies\./, "", hdr)
+                sub(/\][[:space:]]*(#.*)?$/, "", hdr)
+                sub(/\..*$/, "", hdr)
+                gsub(/[\042\047[:space:]]/, "", hdr)
+                if (hdr != "webergency-stack-core" && hdr !~ /^axon-/) {
+                  print FILENAME ":" FNR ": " $0
+                }
+                in_deps=0
+                in_subdep=1
+                next
+              }
+              /^[[:space:]]*\[/ {
+                in_deps=0
+                in_subdep=0
+              }
+              in_subdep && /^[[:space:]]*(git|registry|registry-index)[[:space:]]*=/ {
+                print FILENAME ":" FNR ": " $0
+              }
+              in_deps && /^[[:space:]]*[\042\047]?[A-Za-z0-9_-]+[\042\047]?([[:space:]]*\.[[:space:]]*[A-Za-z0-9_.-]+)?[[:space:]]*=/ {
+                dep=$0
+                sub(/^[[:space:]]*[\042\047]?/, "", dep)
+                sub(/[\042\047[:space:].=].*$/, "", dep)
                 if (dep != "webergency-stack-core" && dep !~ /^axon-/) {
                   print FILENAME ":" FNR ": " $0
                 }
               }
             ' "$manifest")
             if [ -n "$bad" ]; then
-              echo "ERROR: Unauthorized external dependency found:"
+              echo "ERROR: Unauthorized external dependency found in $manifest:"
               echo "$bad"
               exit 1
             fi
           done
-          echo "Verified: Only workspace crates and webergency-stack-core are referenced."
+          meta_json=$(cargo metadata --no-deps --format-version 1)
+          printf '%s\n' "$meta_json" | python3 -c '
+          import json, pathlib, sys
+          meta = json.load(sys.stdin)
+          errors = []
+          for pkg in meta.get("packages", []):
+              for dep in pkg.get("dependencies", []):
+                  name = dep["name"]
+                  if not dep.get("path") or dep.get("source") is not None:
+                      errors.append("{}: external non-path dependency {} (source={}, path={})".format(
+                          pkg["name"], name, dep.get("source"), dep.get("path")
+                      ))
+                  if name != "webergency-stack-core" and not name.startswith("axon-"):
+                      errors.append("{}: unauthorized dependency {}".format(pkg["name"], name))
+              for tgt in pkg.get("targets", []):
+                  kinds = set(tgt.get("kind", [])) | set(tgt.get("crate_types", []))
+                  if "custom-build" in kinds:
+                      errors.append("{}: build.rs target ({}) is forbidden".format(pkg["name"], tgt["name"]))
+                  if "proc-macro" in kinds:
+                      errors.append("{}: proc-macro target ({}) is forbidden".format(pkg["name"], tgt["name"]))
+          for p in pathlib.Path(".").rglob("build.rs"):
+              if ".git" not in p.parts and "target" not in p.parts:
+                  errors.append("build.rs file is forbidden: {}".format(p))
+          if errors:
+              for err in errors:
+                  print("ERROR:", err, file=sys.stderr)
+              sys.exit(1)
+          '
+          echo "Verified: Only workspace crates and webergency-stack-core path dependencies are used, with zero build.rs and zero proc-macros."

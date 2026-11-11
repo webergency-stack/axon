@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::{OnceLock, RwLock};
 use webergency_stack_core::codec::{ConfigValue, FromJson, ToJson};
 use webergency_stack_core::consensus::Raft;
 use webergency_stack_core::error::CodecError;
@@ -527,31 +528,99 @@ impl FromJson for ClusterInfo {
     }
 }
 
+static NODE_CLUSTER_SECRETS: OnceLock<RwLock<BTreeMap<String, String>>> = OnceLock::new();
+
+fn cluster_secret_registry() -> &'static RwLock<BTreeMap<String, String>> {
+    NODE_CLUSTER_SECRETS.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+pub(crate) fn register_node_cluster_secret(
+    node_id: u64,
+    configured_cluster_addr: &str,
+    bound_cluster_addr: Option<std::net::SocketAddr>,
+    secret: &str,
+) {
+    let mut reg = cluster_secret_registry()
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(bound) = bound_cluster_addr {
+        reg.insert(format!("addr:{bound}"), secret.to_string());
+    }
+    if !configured_cluster_addr.is_empty() {
+        reg.insert(
+            format!("addr:{configured_cluster_addr}"),
+            secret.to_string(),
+        );
+    }
+    reg.insert(format!("id:{node_id}"), secret.to_string());
+}
+
+fn resolve_registered_cluster_secret(raft: &Raft<MeshTypeConfig>) -> String {
+    let metrics = raft.metrics().borrow().clone();
+    let reg = cluster_secret_registry()
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some((_, self_node)) = metrics
+        .membership_config
+        .membership()
+        .nodes()
+        .find(|(nid, _)| **nid == metrics.id)
+        && let Some(sec) = reg.get(&format!("addr:{}", self_node.addr))
+    {
+        return sec.clone();
+    }
+    reg.get(&format!("id:{}", metrics.id))
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn is_fatal_cluster_auth_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("unauthorized")
+        || lower.contains("invalid cluster secret")
+        || lower.contains("tls error:")
+        || lower.contains("certificate")
+        || lower.contains("untrusted")
+        || lower.contains("permission denied")
+}
+
 async fn admin_raft_write(
     raft: &Raft<MeshTypeConfig>,
+    cluster_secret: &str,
     cmd: MeshCommand,
 ) -> Result<MeshResponse, String> {
+    let mut last_forward_err: Option<String> = None;
     for attempt in 0..15 {
         match raft.client_write(cmd.clone()).await {
             Ok(resp) => return Ok(resp.response().clone()),
             Err(webergency_stack_core::consensus::error::RaftError::APIError(
                 webergency_stack_core::consensus::error::ClientWriteError::ForwardToLeader(f),
             )) => {
-                if let Some(ref leader_node) = f.leader_node
-                    && let Ok(res) = axon_mesh::network::forward_raft_client_write_tcp(
+                if let Some(ref leader_node) = f.leader_node {
+                    match axon_mesh::network::forward_raft_client_write_tcp(
                         &leader_node.addr,
-                        "",
+                        cluster_secret,
                         cmd.clone(),
                     )
                     .await
-                {
-                    return Ok(res);
+                    {
+                        Ok(res) => return Ok(res),
+                        Err(err) => {
+                            if is_fatal_cluster_auth_error(&err) {
+                                return Err(err);
+                            }
+                            last_forward_err = Some(err);
+                        }
+                    }
                 }
                 if attempt < 14 {
                     webergency_stack_core::rt::sleep(std::time::Duration::from_millis(35)).await;
                     continue;
                 }
-                return Err(format!("ForwardToLeader(leader_id={:?})", f.leader_id));
+                return Err(match last_forward_err {
+                    Some(err) => format!("ForwardToLeader(leader_id={:?}): {err}", f.leader_id),
+                    None => format!("ForwardToLeader(leader_id={:?})", f.leader_id),
+                });
             }
             Err(e) => return Err(e.to_string()),
         }
@@ -561,6 +630,15 @@ async fn admin_raft_write(
 
 pub async fn handle_admin_request(
     raft: &Raft<MeshTypeConfig>,
+    req: AdminRequest,
+) -> Result<AdminResponse, String> {
+    let secret = resolve_registered_cluster_secret(raft);
+    handle_admin_request_with_secret(raft, &secret, req).await
+}
+
+pub async fn handle_admin_request_with_secret(
+    raft: &Raft<MeshTypeConfig>,
+    cluster_secret: &str,
     req: AdminRequest,
 ) -> Result<AdminResponse, String> {
     match req {
@@ -583,7 +661,7 @@ pub async fn handle_admin_request(
                 dlq,
                 partitions,
             };
-            let resp = admin_raft_write(raft, cmd).await?;
+            let resp = admin_raft_write(raft, cluster_secret, cmd).await?;
             match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -599,7 +677,7 @@ pub async fn handle_admin_request(
         }
         AdminRequest::DeleteQueue { name } => {
             let cmd = MeshCommand::DeleteQueue { name };
-            let resp = admin_raft_write(raft, cmd).await?;
+            let resp = admin_raft_write(raft, cluster_secret, cmd).await?;
             match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -623,7 +701,7 @@ pub async fn handle_admin_request(
                 target_queue: target_queue.clone(),
                 limit: limit.unwrap_or(usize::MAX),
             };
-            let resp = admin_raft_write(raft, cmd).await?;
+            let resp = admin_raft_write(raft, cluster_secret, cmd).await?;
             match resp {
                 MeshResponse::Replayed { count } => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -644,7 +722,7 @@ pub async fn handle_admin_request(
             let cmd = MeshCommand::PurgeQueue {
                 queue_name: name.clone(),
             };
-            let resp = admin_raft_write(raft, cmd).await?;
+            let resp = admin_raft_write(raft, cluster_secret, cmd).await?;
             match resp {
                 MeshResponse::Purged { count } => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -753,7 +831,7 @@ pub async fn handle_admin_request(
                 permissions,
                 pattern,
             };
-            let resp = admin_raft_write(raft, cmd).await?;
+            let resp = admin_raft_write(raft, cluster_secret, cmd).await?;
             match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -769,7 +847,7 @@ pub async fn handle_admin_request(
         }
         AdminRequest::DeleteAcl { role } => {
             let cmd = MeshCommand::DeleteAcl { role };
-            let resp = admin_raft_write(raft, cmd).await?;
+            let resp = admin_raft_write(raft, cluster_secret, cmd).await?;
             match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -785,7 +863,7 @@ pub async fn handle_admin_request(
         }
         AdminRequest::DeleteTenantAcl { tenant_id } => {
             let cmd = MeshCommand::DeleteTenantAcl { tenant_id };
-            let resp = admin_raft_write(raft, cmd).await?;
+            let resp = admin_raft_write(raft, cluster_secret, cmd).await?;
             match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -801,7 +879,7 @@ pub async fn handle_admin_request(
         }
         AdminRequest::SetTenantQuotas { tenant_id, quotas } => {
             let cmd = MeshCommand::UpsertTenantQuotas { tenant_id, quotas };
-            let resp = admin_raft_write(raft, cmd).await?;
+            let resp = admin_raft_write(raft, cluster_secret, cmd).await?;
             match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -846,7 +924,7 @@ pub async fn handle_admin_request(
                 token_hash,
                 created_at_ms: now_ms,
             };
-            let resp = admin_raft_write(raft, cmd).await?;
+            let resp = admin_raft_write(raft, cluster_secret, cmd).await?;
             match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -872,7 +950,7 @@ pub async fn handle_admin_request(
                 id_or_name: id_or_name.clone(),
                 tenant_id,
             };
-            let resp = admin_raft_write(raft, cmd).await?;
+            let resp = admin_raft_write(raft, cluster_secret, cmd).await?;
             match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -906,7 +984,7 @@ pub async fn handle_admin_request(
                 password_hash,
                 created_at_ms: now_ms,
             };
-            let resp = admin_raft_write(raft, cmd).await?;
+            let resp = admin_raft_write(raft, cluster_secret, cmd).await?;
             match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -925,7 +1003,7 @@ pub async fn handle_admin_request(
                 name: name.clone(),
                 tenant_id,
             };
-            let resp = admin_raft_write(raft, cmd).await?;
+            let resp = admin_raft_write(raft, cluster_secret, cmd).await?;
             match resp {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -965,5 +1043,230 @@ pub async fn handle_admin_request(
                 ..Default::default()
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axon_mesh::{AxonStateMachine, MeshNetworkFactory, MeshNetworkHub};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use webergency_stack_core::consensus::{BasicNode, Config, MemoryRaftLogStore};
+    use webergency_stack_core::net::{ClusterMtlsConfig, TcpListener};
+    use webergency_stack_core::rt::{CancellationToken, Runtime, select, spawn};
+
+    #[test]
+    fn test_is_fatal_cluster_auth_error_classification() {
+        assert!(is_fatal_cluster_auth_error(
+            "Unauthorized: invalid cluster secret"
+        ));
+        assert!(is_fatal_cluster_auth_error(
+            "TLS error: Server certificate failed chain verification"
+        ));
+        assert!(is_fatal_cluster_auth_error(
+            "Permission denied (os error 13)"
+        ));
+        assert!(!is_fatal_cluster_auth_error(
+            "Connection refused (os error 61)"
+        ));
+        assert!(!is_fatal_cluster_auth_error("ForwardToLeader(None)"));
+    }
+
+    #[test]
+    fn test_admin_raft_write_forwards_cluster_secret_and_fails_fast_on_auth_error() {
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async {
+            let secret = "axon-cluster-secret-finding-10";
+            let leader_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let leader_addr = leader_listener.local_addr().unwrap();
+
+            let follower_probe = TcpListener::bind("127.0.0.1:0").unwrap();
+            let follower_addr = follower_probe.local_addr().unwrap();
+            drop(follower_probe);
+
+            let hub = MeshNetworkHub::new();
+            let raft_cfg = Arc::new(Config::default());
+
+            let leader_sm = AxonStateMachine::default().with_cluster_secret(secret);
+            let follower_sm = AxonStateMachine::default().with_cluster_secret(secret);
+
+            let leader_raft = Raft::new(
+                1,
+                raft_cfg.clone(),
+                MeshNetworkFactory::new(hub.clone(), secret),
+                MemoryRaftLogStore::default(),
+                leader_sm.clone(),
+            )
+            .await
+            .unwrap();
+
+            let follower_raft = Raft::new(
+                2,
+                raft_cfg,
+                MeshNetworkFactory::new(hub.clone(), secret),
+                MemoryRaftLogStore::default(),
+                follower_sm,
+            )
+            .await
+            .unwrap();
+
+            hub.register(1, leader_raft.clone()).await;
+            hub.register(2, follower_raft.clone()).await;
+
+            let mut members = BTreeMap::new();
+            members.insert(
+                1,
+                BasicNode {
+                    addr: leader_addr.to_string(),
+                },
+            );
+            members.insert(
+                2,
+                BasicNode {
+                    addr: follower_addr.to_string(),
+                },
+            );
+            leader_raft.initialize(members).await.unwrap();
+
+            follower_raft
+                .wait(Some(Duration::from_secs(5)))
+                .metrics(
+                    |m| {
+                        m.current_leader == Some(1)
+                            && m.membership_config.membership().get_node(&1).is_some()
+                    },
+                    "follower observes leader 1 with node address",
+                )
+                .await
+                .unwrap();
+
+            let accepted_conns = Arc::new(AtomicUsize::new(0));
+            let accepted_for_loop = accepted_conns.clone();
+            let cancel = CancellationToken::new();
+            let cancel_for_loop = cancel.clone();
+            let leader_raft_for_loop = leader_raft.clone();
+            let mtls = ClusterMtlsConfig::from_cluster_secret(secret);
+
+            let accept_task = spawn(async move {
+                loop {
+                    select! {
+                        _ = cancel_for_loop.cancelled() => break,
+                        res = leader_listener.accept() => {
+                            match res {
+                                Ok((stream, _)) => {
+                                    accepted_for_loop.fetch_add(1, Ordering::SeqCst);
+                                    let r = leader_raft_for_loop.clone();
+                                    let m = mtls.clone();
+                                    let s = secret.to_string();
+                                    spawn(async move {
+                                        let _ = axon_mesh::network::handle_raft_tcp_connection_with_mtls(
+                                            stream,
+                                            s,
+                                            r,
+                                            m,
+                                        )
+                                        .await;
+                                    });
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            });
+
+            // 1. Forwarding with an empty/wrong cluster secret must fail immediately without 15x retries
+            let bad_res = handle_admin_request_with_secret(
+                &follower_raft,
+                "",
+                AdminRequest::CreateQueue {
+                    name: "unauth.queue".to_string(),
+                    queue_type: "single_consumer".to_string(),
+                    max_messages: 100,
+                    max_bytes: 65536,
+                    overflow_policy: "reject".to_string(),
+                    dlq: None,
+                    storage_tier: None,
+                    partitions: None,
+                },
+            )
+            .await;
+            let bad_err = bad_res.expect_err("wrong cluster secret must fail forwarding");
+            assert!(
+                is_fatal_cluster_auth_error(&bad_err),
+                "unexpected error on auth mismatch: {bad_err}"
+            );
+            assert_eq!(
+                accepted_conns.load(Ordering::SeqCst),
+                1,
+                "fatal cluster auth error must not retry 15 times"
+            );
+
+            // 2. Forwarding with the real configured cluster secret succeeds
+            let ok_res = handle_admin_request_with_secret(
+                &follower_raft,
+                secret,
+                AdminRequest::CreateQueue {
+                    name: "forwarded.queue".to_string(),
+                    queue_type: "single_consumer".to_string(),
+                    max_messages: 100,
+                    max_bytes: 65536,
+                    overflow_policy: "reject".to_string(),
+                    dlq: None,
+                    storage_tier: None,
+                    partitions: None,
+                },
+            )
+            .await
+            .expect("forwarding with configured cluster secret must succeed");
+            assert_eq!(ok_res.status, "ok");
+            assert!(
+                leader_sm
+                    .router()
+                    .read()
+                    .await
+                    .get_queue("forwarded.queue")
+                    .is_some()
+            );
+
+            // 3. 2-arg handle_admin_request resolves the registered node secret and forwards cleanly
+            register_node_cluster_secret(
+                2,
+                &follower_addr.to_string(),
+                Some(follower_addr),
+                secret,
+            );
+            let reg_res = handle_admin_request(
+                &follower_raft,
+                AdminRequest::CreateQueue {
+                    name: "registered.forwarded.queue".to_string(),
+                    queue_type: "single_consumer".to_string(),
+                    max_messages: 100,
+                    max_bytes: 65536,
+                    overflow_policy: "reject".to_string(),
+                    dlq: None,
+                    storage_tier: None,
+                    partitions: None,
+                },
+            )
+            .await
+            .expect("2-arg handle_admin_request with registered secret must succeed");
+            assert_eq!(reg_res.status, "ok");
+            assert!(
+                leader_sm
+                    .router()
+                    .read()
+                    .await
+                    .get_queue("registered.forwarded.queue")
+                    .is_some()
+            );
+
+            cancel.cancel();
+            let _ = accept_task.await;
+            let _ = follower_raft.shutdown().await;
+            let _ = leader_raft.shutdown().await;
+        });
     }
 }

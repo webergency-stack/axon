@@ -17,7 +17,9 @@ use webergency_stack_core::cli::tui::{
 use webergency_stack_core::codec::{ConfigValue, json as json_codec};
 use webergency_stack_core::json;
 
-use crate::{SimpleClient, StandardOpcode, build_control_plane_client};
+use crate::{
+    HttpAttemptError, SimpleClient, StandardOpcode, build_control_plane_client, try_http_json,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AxonView {
@@ -333,6 +335,8 @@ pub struct AxonTuiApp {
     pub http_server: String,
     pub token: String,
     pub tenant: Option<String>,
+    pub tls_insecure: bool,
+    pub ca_cert: Option<String>,
     pub view: AxonView,
     pub snapshot: BrokerSnapshot,
     pub queues_vp: TableViewport,
@@ -370,6 +374,8 @@ impl AxonTuiApp {
             http_server,
             token,
             tenant,
+            tls_insecure: false,
+            ca_cert: None,
             view: AxonView::QueuesStreams,
             snapshot: BrokerSnapshot::default(),
             queues_vp: TableViewport::new(),
@@ -404,21 +410,29 @@ impl AxonTuiApp {
         http_server: String,
         token: String,
         tenant: Option<String>,
+        tls_insecure: bool,
+        ca_cert: Option<String>,
     ) -> (Self, mpsc::Receiver<WorkerEvent>) {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
 
-        let w_server = server.clone();
-        let w_http = http_server.clone();
-        let w_token = token.clone();
-        let w_tenant = tenant.clone();
+        let worker_cfg = WorkerEndpointConfig {
+            server: server.clone(),
+            http_server: http_server.clone(),
+            token: token.clone(),
+            tenant: tenant.clone(),
+            tls_insecure,
+            ca_cert: ca_cert.clone(),
+        };
 
         thread::spawn(move || {
-            worker_loop(w_server, w_http, w_token, w_tenant, cmd_rx, ev_tx);
+            worker_loop(worker_cfg, cmd_rx, ev_tx);
         });
 
         let _ = cmd_tx.send(WorkerCommand::Refresh);
-        let app = Self::new(server, http_server, token, tenant, Some(cmd_tx));
+        let mut app = Self::new(server, http_server, token, tenant, Some(cmd_tx));
+        app.tls_insecure = tls_insecure;
+        app.ca_cert = ca_cert;
         (app, ev_rx)
     }
 
@@ -2928,18 +2942,39 @@ fn build_action_buttons_line(buttons: &[(&str, &str, AxonAction)]) -> Interactiv
     InteractiveLine { text, spans }
 }
 
+struct WorkerEndpointConfig {
+    server: String,
+    http_server: String,
+    token: String,
+    tenant: Option<String>,
+    tls_insecure: bool,
+    ca_cert: Option<String>,
+}
+
 fn worker_loop(
-    mut server: String,
-    mut http_server: String,
-    mut token: String,
-    mut tenant: Option<String>,
+    cfg: WorkerEndpointConfig,
     cmd_rx: mpsc::Receiver<WorkerCommand>,
     ev_tx: mpsc::Sender<WorkerEvent>,
 ) {
+    let WorkerEndpointConfig {
+        mut server,
+        mut http_server,
+        mut token,
+        mut tenant,
+        tls_insecure,
+        ca_cert,
+    } = cfg;
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCommand::Refresh => {
-                let snap = fetch_broker_snapshot(&server, &http_server, &token, tenant.as_deref());
+                let snap = fetch_broker_snapshot(
+                    &server,
+                    &http_server,
+                    &token,
+                    tenant.as_deref(),
+                    tls_insecure,
+                    ca_cert.as_deref(),
+                );
                 let _ = ev_tx.send(WorkerEvent::Snapshot(Box::new(snap)));
             }
             WorkerCommand::UpdateConfig {
@@ -2952,14 +2987,35 @@ fn worker_loop(
                 http_server = h;
                 token = t;
                 tenant = tn;
-                let snap = fetch_broker_snapshot(&server, &http_server, &token, tenant.as_deref());
+                let snap = fetch_broker_snapshot(
+                    &server,
+                    &http_server,
+                    &token,
+                    tenant.as_deref(),
+                    tls_insecure,
+                    ca_cert.as_deref(),
+                );
                 let _ = ev_tx.send(WorkerEvent::Snapshot(Box::new(snap)));
             }
             other => {
-                let ev =
-                    execute_worker_command(&server, &http_server, &token, tenant.as_deref(), other);
+                let ev = execute_worker_command(
+                    &server,
+                    &http_server,
+                    &token,
+                    tenant.as_deref(),
+                    tls_insecure,
+                    ca_cert.as_deref(),
+                    other,
+                );
                 let _ = ev_tx.send(ev);
-                let snap = fetch_broker_snapshot(&server, &http_server, &token, tenant.as_deref());
+                let snap = fetch_broker_snapshot(
+                    &server,
+                    &http_server,
+                    &token,
+                    tenant.as_deref(),
+                    tls_insecure,
+                    ca_cert.as_deref(),
+                );
                 let _ = ev_tx.send(WorkerEvent::Snapshot(Box::new(snap)));
             }
         }
@@ -2971,9 +3027,11 @@ fn execute_worker_command(
     http_server: &str,
     token: &str,
     tenant: Option<&str>,
+    tls_insecure: bool,
+    ca_cert: Option<&str>,
     cmd: WorkerCommand,
 ) -> WorkerEvent {
-    let cp = build_control_plane_client(http_server, Some(token), tenant, false, None);
+    let cp = build_control_plane_client(http_server, Some(token), tenant, tls_insecure, ca_cert);
     let tcp_admin = |req_val: &ConfigValue| -> Result<Vec<u8>, String> {
         let mut client = SimpleClient::connect(server, token, tenant).map_err(|e| e.to_string())?;
         let resp = client
@@ -2987,14 +3045,12 @@ fn execute_worker_command(
                               ok_msg: String,
                               err_prefix: &str|
      -> WorkerEvent {
-        let res = if is_delete {
-            cp.delete_json_with_body::<ConfigValue, ConfigValue>(path, req_val)
-                .map(|_| ())
-        } else {
-            cp.post_json::<ConfigValue, ConfigValue>(path, req_val)
-                .map(|_| ())
-        }
-        .or_else(|_| tcp_admin(req_val).map(|_| ()));
+        let method = if is_delete { "DELETE" } else { "POST" };
+        let res = match try_http_json(&cp, method, path, Some(req_val)) {
+            Ok(_) => Ok(()),
+            Err(HttpAttemptError::Authoritative(msg)) => Err(msg),
+            Err(HttpAttemptError::Transport(_)) => tcp_admin(req_val).map(|_| ()),
+        };
 
         match res {
             Ok(()) => WorkerEvent::ActionResult {
@@ -3102,10 +3158,13 @@ fn execute_worker_command(
                 "dlq_name": dlq_queue.clone(),
                 "target_queue": target_queue.clone()
             });
-            let res = cp
-                .post_json::<ConfigValue, ConfigValue>("/admin/dlq/replay", &req_val)
-                .map(|v| json_codec::to_string(&v))
-                .or_else(|_| tcp_admin(&req_val).map(|b| String::from_utf8_lossy(&b).to_string()));
+            let res = match try_http_json(&cp, "POST", "/admin/dlq/replay", Some(&req_val)) {
+                Ok(v) => Ok(json_codec::to_string(&v)),
+                Err(HttpAttemptError::Authoritative(msg)) => Err(msg),
+                Err(HttpAttemptError::Transport(_)) => {
+                    tcp_admin(&req_val).map(|b| String::from_utf8_lossy(&b).to_string())
+                }
+            };
             match res {
                 Ok(detail) => {
                     let summary = format!("Replayed '{}' -> '{}'", dlq_queue, target_queue);
@@ -3262,13 +3321,13 @@ fn execute_worker_command(
                 "role": role,
                 "permissions": permissions
             });
-            let res = cp
-                .post_json::<ConfigValue, ConfigValue>("/api/apikeys", &req_val)
-                .or_else(|_| {
-                    tcp_admin(&req_val).and_then(|b| {
-                        json_codec::from_slice::<ConfigValue>(&b).map_err(|e| e.to_string())
-                    })
-                });
+            let res = match try_http_json(&cp, "POST", "/api/apikeys", Some(&req_val)) {
+                Ok(v) => Ok(v),
+                Err(HttpAttemptError::Authoritative(msg)) => Err(msg),
+                Err(HttpAttemptError::Transport(_)) => tcp_admin(&req_val).and_then(|b| {
+                    json_codec::from_slice::<ConfigValue>(&b).map_err(|e| e.to_string())
+                }),
+            };
             match res {
                 Ok(parsed) => {
                     let tok = parsed["api_key"].as_str().map(|s| s.to_string());
@@ -3350,9 +3409,11 @@ pub fn fetch_broker_snapshot(
     http_server: &str,
     token: &str,
     tenant: Option<&str>,
+    tls_insecure: bool,
+    ca_cert: Option<&str>,
 ) -> BrokerSnapshot {
-    let probe_cp = build_control_plane_client(http_server, None, None, false, None);
-    let cp = build_control_plane_client(http_server, Some(token), tenant, false, None);
+    let probe_cp = build_control_plane_client(http_server, None, None, tls_insecure, ca_cert);
+    let cp = build_control_plane_client(http_server, Some(token), tenant, tls_insecure, ca_cert);
 
     let mut snap = BrokerSnapshot {
         healthz: probe_cp
@@ -3497,12 +3558,16 @@ pub fn fetch_broker_snapshot(
         }
     }
 
-    let cluster_val = cp.get_json::<ConfigValue>("/api/cluster").ok().or_else(|| {
-        let mut client = SimpleClient::connect(server, token, tenant).ok()?;
-        let req = json_codec::to_vec(&json!({ "action": "cluster_status" }));
-        let resp = client.request(StandardOpcode::Admin, req).ok()?;
-        json_codec::from_slice::<ConfigValue>(&resp.payload).ok()
-    });
+    let cluster_val = match try_http_json(&cp, "GET", "/api/cluster", None) {
+        Ok(v) => Some(v),
+        Err(HttpAttemptError::Authoritative(_)) => None,
+        Err(HttpAttemptError::Transport(_)) => (|| {
+            let mut client = SimpleClient::connect(server, token, tenant).ok()?;
+            let req = json_codec::to_vec(&json!({ "action": "cluster_status" }));
+            let resp = client.request(StandardOpcode::Admin, req).ok()?;
+            json_codec::from_slice::<ConfigValue>(&resp.payload).ok()
+        })(),
+    };
     if let Some(val) = cluster_val {
         snap.connected = true;
         let info = if val.get("cluster_info").is_some() {
@@ -3751,5 +3816,109 @@ mod tests {
             row: tab_region.bounds_y.start as u16,
         }));
         assert_eq!(app.view, AxonView::TenantsQuotas);
+    }
+
+    #[test]
+    fn test_axon_tui_spawn_threads_tls_flags_and_propagates_http_4xx_without_tcp_fallback() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let closed_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let closed_addr = closed_listener
+            .local_addr()
+            .expect("closed addr")
+            .to_string();
+        drop(closed_listener);
+
+        let (app, _rx) = AxonTuiApp::spawn(
+            closed_addr.clone(),
+            closed_addr,
+            "tok".to_string(),
+            Some("acme".to_string()),
+            true,
+            Some("/tmp/axon-custom-ca.pem".to_string()),
+        );
+        assert!(app.tls_insecure);
+        assert_eq!(app.ca_cert.as_deref(), Some("/tmp/axon-custom-ca.pem"));
+        drop(app);
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http");
+        let http_addr = http_listener.local_addr().expect("http addr").to_string();
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock tcp");
+        tcp_listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking on mock tcp");
+        let tcp_addr = tcp_listener.local_addr().expect("tcp addr").to_string();
+
+        let http_thread = std::thread::spawn(move || {
+            let (mut stream, _) = http_listener.accept().expect("accept http");
+            let mut reader = BufReader::new(&mut stream);
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+            if content_len > 0 {
+                let mut body = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut body);
+            }
+            let body = r#"{"error":"invalid bearer token"}"#;
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).expect("write 401");
+            let _ = stream.flush();
+        });
+
+        let ev = execute_worker_command(
+            &tcp_addr,
+            &http_addr,
+            "expired-token",
+            Some("acme"),
+            true,
+            Some("/tmp/axon-custom-ca.pem"),
+            WorkerCommand::CreateQueue {
+                name: "events".to_string(),
+                queue_type: "pubsub".to_string(),
+                max_messages: 1000,
+                overflow_policy: "drop-oldest".to_string(),
+                dlq: None,
+                partitions: None,
+            },
+        );
+
+        match ev {
+            WorkerEvent::ActionResult {
+                success, message, ..
+            } => {
+                assert!(!success);
+                assert!(
+                    message.contains("invalid bearer token"),
+                    "expected 401 error message, got: {message}"
+                );
+            }
+            other => panic!("expected ActionResult, got {other:?}"),
+        }
+        assert!(
+            tcp_listener.accept().is_err(),
+            "TCP fallback listener must not receive any connection on authoritative HTTP 4xx"
+        );
+
+        http_thread.join().expect("join http thread");
     }
 }

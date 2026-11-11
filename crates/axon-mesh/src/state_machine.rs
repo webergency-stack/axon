@@ -1,7 +1,7 @@
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use webergency_stack_core::rt::AsyncRwLock as RwLock;
+use webergency_stack_core::rt::{AsyncMutex, AsyncRwLock as RwLock};
 
 use axon_protocol::bytes::Bytes;
 use axon_protocol::json::{CodecError, FromJson, ToJson, Value, json};
@@ -168,6 +168,7 @@ pub struct AxonSnapshotBuilder {
     last_membership: StoredMembership<u64, BasicNode>,
     persistence_dir: Option<PathBuf>,
     current_snapshot: Arc<RwLock<Option<Snapshot<MeshTypeConfig>>>>,
+    snapshot_gate: Arc<AsyncMutex<()>>,
 }
 
 impl std::fmt::Debug for AxonSnapshotBuilder {
@@ -182,15 +183,12 @@ impl std::fmt::Debug for AxonSnapshotBuilder {
 
 impl RaftSnapshotBuilder<MeshTypeConfig> for AxonSnapshotBuilder {
     async fn build_snapshot(&mut self) -> Result<Snapshot<MeshTypeConfig>, StorageError<u64>> {
-        if let Some(ref dir) = self.persistence_dir {
-            persist_snapshot_files(
-                dir,
-                &self.data,
-                self.last_applied_log,
-                &self.last_membership,
-            )
-            .map_err(StorageError::new)?;
-        }
+        let _gate = self.snapshot_gate.lock().await;
+
+        let should_persist = match *self.current_snapshot.read().await {
+            None => true,
+            Some(ref cur) => self.last_applied_log >= cur.meta.last_log_id,
+        };
 
         let meta = SnapshotMeta {
             last_log_id: self.last_applied_log,
@@ -201,10 +199,22 @@ impl RaftSnapshotBuilder<MeshTypeConfig> for AxonSnapshotBuilder {
             ),
         };
 
-        *self.current_snapshot.write().await = Some(Snapshot {
-            meta: meta.clone(),
-            snapshot: Box::new(Cursor::new(self.data.clone())),
-        });
+        if should_persist {
+            if let Some(ref dir) = self.persistence_dir {
+                persist_snapshot_files(
+                    dir,
+                    &self.data,
+                    self.last_applied_log,
+                    &self.last_membership,
+                )
+                .map_err(StorageError::new)?;
+            }
+
+            *self.current_snapshot.write().await = Some(Snapshot {
+                meta: meta.clone(),
+                snapshot: Box::new(Cursor::new(self.data.clone())),
+            });
+        }
 
         Ok(Snapshot {
             meta,
@@ -222,7 +232,9 @@ pub struct AxonStateMachine {
     last_applied_log: Arc<RwLock<Option<LogId<u64>>>>,
     last_membership: Arc<RwLock<StoredMembership<u64, BasicNode>>>,
     current_snapshot: Arc<RwLock<Option<Snapshot<MeshTypeConfig>>>>,
+    snapshot_gate: Arc<AsyncMutex<()>>,
     persistence_dir: Option<std::path::PathBuf>,
+    cluster_secret: Arc<str>,
 }
 
 impl std::fmt::Debug for AxonStateMachine {
@@ -257,7 +269,9 @@ impl AxonStateMachine {
             last_applied_log: Arc::new(RwLock::new(None)),
             last_membership: Arc::new(RwLock::new(StoredMembership::default())),
             current_snapshot: Arc::new(RwLock::new(None)),
+            snapshot_gate: Arc::new(AsyncMutex::new(())),
             persistence_dir: None,
+            cluster_secret: Arc::from(""),
         }
     }
 
@@ -266,11 +280,22 @@ impl AxonStateMachine {
         self
     }
 
-    pub async fn save_snapshot_to_disk(&self) -> Result<(), ConsensusError> {
-        let Some(ref dir) = self.persistence_dir else {
-            return Ok(());
-        };
+    pub fn with_cluster_secret(mut self, secret: impl Into<Arc<str>>) -> Self {
+        self.cluster_secret = secret.into();
+        self
+    }
 
+    pub fn cluster_secret(&self) -> &str {
+        &self.cluster_secret
+    }
+
+    async fn capture_snapshot_envelope_unlocked(
+        &self,
+    ) -> (
+        Option<LogId<u64>>,
+        StoredMembership<u64, BasicNode>,
+        SnapshotEnvelope,
+    ) {
         let last_applied_log = *self.last_applied_log.read().await;
         let last_membership = self.last_membership.read().await.clone();
 
@@ -297,6 +322,17 @@ impl AxonStateMachine {
             snapshot: full_snapshot,
         };
 
+        (last_applied_log, last_membership, envelope)
+    }
+
+    async fn save_snapshot_to_disk_unlocked(&self) -> Result<(), ConsensusError> {
+        let Some(ref dir) = self.persistence_dir else {
+            return Ok(());
+        };
+
+        let (last_applied_log, last_membership, envelope) =
+            self.capture_snapshot_envelope_unlocked().await;
+
         let snap_bytes = axon_protocol::json::to_vec(&envelope).map_err(|e| {
             ConsensusError::Storage(format!("Failed to serialize snapshot envelope: {e}"))
         })?;
@@ -319,7 +355,14 @@ impl AxonStateMachine {
         Ok(())
     }
 
+    pub async fn save_snapshot_to_disk(&self) -> Result<(), ConsensusError> {
+        let _gate = self.snapshot_gate.lock().await;
+        self.save_snapshot_to_disk_unlocked().await
+    }
+
     pub async fn load_snapshot_from_disk(&mut self) -> Result<bool, String> {
+        let _gate = self.snapshot_gate.lock().await;
+
         let Some(ref dir) = self.persistence_dir else {
             return Ok(false);
         };
@@ -941,6 +984,7 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
     async fn applied_state(
         &mut self,
     ) -> Result<(Option<LogId<u64>>, StoredMembership<u64, BasicNode>), StorageError<u64>> {
+        let _gate = self.snapshot_gate.lock().await;
         let last_applied = *self.last_applied_log.read().await;
         let last_membership = self.last_membership.read().await.clone();
         Ok((last_applied, last_membership))
@@ -951,6 +995,8 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
         I: IntoIterator<Item = Entry<MeshTypeConfig>> + Send,
         I::IntoIter: Send,
     {
+        let _gate = self.snapshot_gate.lock().await;
+
         let mut responses = Vec::new();
         let mut latest_log_id = None;
 
@@ -982,31 +1028,10 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        let last_applied_log = *self.last_applied_log.read().await;
-        let last_membership = self.last_membership.read().await.clone();
+        let _gate = self.snapshot_gate.lock().await;
 
-        let router_snap = self.router.read().await.export_snapshot();
-        let sessions_snap = self.sessions.read().await.export_snapshot();
-        let acls_snap = self.acls.read().await.export_snapshot();
-        let quotas_snap = self.quotas.read().await.export_snapshot();
-
-        let full_snapshot = AxonFullSnapshot {
-            version: 1,
-            router: router_snap,
-            sessions: sessions_snap,
-            acls: acls_snap,
-            quotas: quotas_snap,
-        };
-
-        let envelope = SnapshotEnvelope {
-            schema_version: SNAPSHOT_SCHEMA_VERSION,
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
-            created_at_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0),
-            snapshot: full_snapshot,
-        };
+        let (last_applied_log, last_membership, envelope) =
+            self.capture_snapshot_envelope_unlocked().await;
 
         let data = axon_protocol::json::to_vec(&envelope).unwrap_or_default();
 
@@ -1016,6 +1041,7 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
             last_membership,
             persistence_dir: self.persistence_dir.clone(),
             current_snapshot: self.current_snapshot.clone(),
+            snapshot_gate: self.snapshot_gate.clone(),
         }
     }
 
@@ -1030,6 +1056,8 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
         meta: &SnapshotMeta<u64, BasicNode>,
         snapshot: Box<Cursor<Vec<u8>>>,
     ) -> Result<(), StorageError<u64>> {
+        let _gate = self.snapshot_gate.lock().await;
+
         let snap_bytes = snapshot.into_inner();
         if !snap_bytes.is_empty() {
             let full_snapshot_opt = if let Ok(envelope) =
@@ -1064,7 +1092,7 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
         *last_membership = meta.last_membership.clone();
         drop(last_membership);
 
-        self.save_snapshot_to_disk()
+        self.save_snapshot_to_disk_unlocked()
             .await
             .map_err(StorageError::new)?;
         Ok(())
@@ -1073,6 +1101,7 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<Snapshot<MeshTypeConfig>>, StorageError<u64>> {
+        let _gate = self.snapshot_gate.lock().await;
         let snap = self.current_snapshot.read().await.clone();
         Ok(snap)
     }
@@ -1081,7 +1110,10 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use webergency_stack_core::rt::block_on;
+    use axon_engine::quotas::TenantQuotas;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use webergency_stack_core::consensus::LeaderId;
+    use webergency_stack_core::rt::{Runtime, block_on, spawn};
 
     #[test]
     fn test_durable_snapshot_persistence_and_io_error_propagation() {
@@ -1144,6 +1176,178 @@ mod tests {
             assert!(install_err.message.contains("consensus I/O error"));
 
             let _ = std::fs::remove_dir_all(&base);
+        });
+    }
+
+    fn assert_snapshot_log_consistency(snap: &Snapshot<MeshTypeConfig>) -> u64 {
+        let idx = snap.meta.last_log_id.map(|l| l.index).unwrap_or(0);
+        assert_eq!(
+            idx % 4,
+            0,
+            "snapshot log index {idx} must align with 4-entry batch boundaries"
+        );
+        let expected_count = (idx / 4) as usize;
+        let bytes = snap.snapshot.get_ref();
+        let env: SnapshotEnvelope =
+            axon_protocol::json::from_slice(bytes).expect("valid SnapshotEnvelope JSON");
+        assert_eq!(
+            env.snapshot.router.queues.len(),
+            expected_count,
+            "router queue count mismatch at log index {idx}"
+        );
+        assert_eq!(
+            env.snapshot.sessions.sessions.len(),
+            expected_count,
+            "session count mismatch at log index {idx}"
+        );
+        assert_eq!(
+            env.snapshot.acls.rules.len(),
+            expected_count,
+            "acl rule count mismatch at log index {idx}"
+        );
+        assert_eq!(
+            env.snapshot.quotas.quotas.len(),
+            expected_count,
+            "tenant quota count mismatch at log index {idx}"
+        );
+        idx
+    }
+
+    #[test]
+    fn test_consistent_snapshot_under_concurrent_apply_and_snapshot_export() {
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async {
+            let snap_dir = std::env::temp_dir().join(format!(
+                "axon-sm-concurrent-snap-test-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&snap_dir);
+            std::fs::create_dir_all(&snap_dir).unwrap();
+
+            let mut sm = AxonStateMachine::default().with_persistence_dir(&snap_dir);
+            let done = Arc::new(AtomicBool::new(false));
+
+            let mut sm_writer = sm.clone();
+            let done_writer = done.clone();
+            let writer_task = spawn(async move {
+                let leader = LeaderId::new(1, 1);
+                for step in 1u64..=60 {
+                    let base = (step - 1) * 4;
+                    let batch = vec![
+                        Entry {
+                            log_id: LogId::new(leader, base + 1),
+                            payload: EntryPayload::Normal(MeshCommand::UpsertQueue {
+                                name: format!("q-{step}"),
+                                queue_type: "single_consumer".to_string(),
+                                max_messages: 100,
+                                max_bytes: 65536,
+                                overflow_policy: "reject".to_string(),
+                                dlq: None,
+                                partitions: None,
+                            }),
+                        },
+                        Entry {
+                            log_id: LogId::new(leader, base + 2),
+                            payload: EntryPayload::Normal(MeshCommand::RegisterSession {
+                                session_id: format!("sess-{step}"),
+                                requested_grace_ms: 5_000,
+                                max_grace_ms: 10_000,
+                            }),
+                        },
+                        Entry {
+                            log_id: LogId::new(leader, base + 3),
+                            payload: EntryPayload::Normal(MeshCommand::UpsertAcl {
+                                tenant_id: format!("t-{step}"),
+                                role: format!("role-{step}"),
+                                permissions: vec!["publish".to_string()],
+                                pattern: "*".to_string(),
+                            }),
+                        },
+                        Entry {
+                            log_id: LogId::new(leader, base + 4),
+                            payload: EntryPayload::Normal(MeshCommand::UpsertTenantQuotas {
+                                tenant_id: format!("t-{step}"),
+                                quotas: TenantQuotas::default(),
+                            }),
+                        },
+                    ];
+                    let res = sm_writer.apply(batch).await.expect("apply batch ok");
+                    assert_eq!(res.len(), 4);
+                }
+                done_writer.store(true, Ordering::Release);
+            });
+
+            let mut sm_builder_reader = sm.clone();
+            let done_builder = done.clone();
+            let builder_task = spawn(async move {
+                let mut checks = 0usize;
+                loop {
+                    let mut builder = sm_builder_reader.get_snapshot_builder().await;
+                    let snap = builder.build_snapshot().await.expect("build_snapshot ok");
+                    assert_snapshot_log_consistency(&snap);
+                    checks += 1;
+                    if done_builder.load(Ordering::Acquire) && checks >= 4 {
+                        break;
+                    }
+                }
+                checks
+            });
+
+            let mut sm_disk_saver = sm.clone();
+            let done_saver = done.clone();
+            let saver_task = spawn(async move {
+                let mut checks = 0usize;
+                loop {
+                    sm_disk_saver
+                        .save_snapshot_to_disk()
+                        .await
+                        .expect("save_snapshot_to_disk ok");
+                    if let Some(cur) = sm_disk_saver
+                        .get_current_snapshot()
+                        .await
+                        .expect("get_current_snapshot ok")
+                    {
+                        assert_snapshot_log_consistency(&cur);
+                    }
+                    checks += 1;
+                    if done_saver.load(Ordering::Acquire) && checks >= 4 {
+                        break;
+                    }
+                }
+                checks
+            });
+
+            writer_task.await.unwrap();
+            let builder_checks = builder_task.await.unwrap();
+            let saver_checks = saver_task.await.unwrap();
+            assert!(builder_checks >= 4);
+            assert!(saver_checks >= 4);
+
+            // Final snapshot save + reload must reflect all 60 batches (log index 240)
+            sm.save_snapshot_to_disk()
+                .await
+                .expect("final save_snapshot_to_disk ok");
+            let final_cur = sm
+                .get_current_snapshot()
+                .await
+                .unwrap()
+                .expect("current snapshot present");
+            assert_eq!(assert_snapshot_log_consistency(&final_cur), 240);
+
+            let mut reloaded = AxonStateMachine::default().with_persistence_dir(&snap_dir);
+            assert!(reloaded.load_snapshot_from_disk().await.unwrap());
+            let (applied_log, _) = reloaded.applied_state().await.unwrap();
+            assert_eq!(applied_log, Some(LogId::new(LeaderId::new(1, 1), 240)));
+            let router_snap = reloaded.router().read().await.export_snapshot();
+            let sessions_snap = reloaded.sessions().read().await.export_snapshot();
+            let acls_snap = reloaded.acls().read().await.export_snapshot();
+            let quotas_snap = reloaded.quotas().read().await.export_snapshot();
+            assert_eq!(router_snap.queues.len(), 60);
+            assert_eq!(sessions_snap.sessions.len(), 60);
+            assert_eq!(acls_snap.rules.len(), 60);
+            assert_eq!(quotas_snap.quotas.len(), 60);
+
+            let _ = std::fs::remove_dir_all(&snap_dir);
         });
     }
 }

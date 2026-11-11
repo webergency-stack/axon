@@ -23,7 +23,7 @@ use webergency_stack_core::net::http::web::server::{
 use webergency_stack_core::net::http::web::status::StatusCode;
 use webergency_stack_core::rt::{JoinHandle, spawn};
 
-use crate::admin::{AdminRequest, AdminResponse, handle_admin_request};
+use crate::admin::{AdminRequest, AdminResponse, handle_admin_request_with_secret};
 use crate::config::HttpMetricsConfig;
 
 #[derive(Clone)]
@@ -121,8 +121,12 @@ fn query_param<'a>(query_str: &'a str, keys: &[&str]) -> Option<&'a str> {
     })
 }
 
-async fn reply_admin(raft: &Raft<MeshTypeConfig>, req: AdminRequest) -> Response {
-    match handle_admin_request(raft, req).await {
+async fn reply_admin(
+    raft: &Raft<MeshTypeConfig>,
+    cluster_secret: &str,
+    req: AdminRequest,
+) -> Response {
+    match handle_admin_request_with_secret(raft, cluster_secret, req).await {
         Ok(res) => json_response(StatusCode::OK, json::to_vec(&res).unwrap_or_default()),
         Err(err) => json_response(
             StatusCode::BAD_REQUEST,
@@ -613,7 +617,12 @@ async fn handle_get_cluster(State(state): State<AxonHttpState>, req: Request) ->
     if let Err(resp) = require_state_read(&state, &caller).await {
         return resp;
     }
-    let res = handle_admin_request(&state.raft, AdminRequest::ClusterStatus).await;
+    let res = handle_admin_request_with_secret(
+        &state.raft,
+        state.state_machine.cluster_secret(),
+        AdminRequest::ClusterStatus,
+    )
+    .await;
     let json_bytes = json::to_vec(&res.unwrap_or(AdminResponse {
         status: "error".to_string(),
         message: Some("Cluster status error".to_string()),
@@ -666,7 +675,14 @@ async fn execute_scoped_admin(
     admin_req: AdminRequest,
 ) -> Response {
     match authorize_and_scope_http_admin(&state.state_machine, caller, admin_req).await {
-        Ok(scoped_req) => reply_admin(&state.raft, scoped_req).await,
+        Ok(scoped_req) => {
+            reply_admin(
+                &state.raft,
+                state.state_machine.cluster_secret(),
+                scoped_req,
+            )
+            .await
+        }
         Err(msg) => forbidden_text(&msg),
     }
 }

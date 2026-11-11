@@ -1,6 +1,5 @@
 use std::future::Future;
 use std::io;
-use std::pin::Pin;
 
 use webergency_stack_core::codec::crc32::crc32;
 
@@ -31,20 +30,14 @@ pub trait Encoder<Item> {
 
 /// Async read half transport trait for `FramedRead` and `Framed`.
 pub trait AsyncReadStream: Send + 'static {
-    fn read<'a>(
-        &'a mut self,
-        buf: &'a mut [u8],
-    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>>;
+    fn read(&mut self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
 }
 
 /// Async write half transport trait for `FramedWrite` and `Framed`.
 pub trait AsyncWriteStream: Send + 'static {
-    fn write_all<'a>(
-        &'a mut self,
-        buf: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+    fn write_all(&mut self, buf: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
 
-    fn flush<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
+    fn flush(&mut self) -> impl Future<Output = io::Result<()>> + Send;
 }
 
 /// Async full-duplex transport stream abstraction for `Framed`.
@@ -56,24 +49,18 @@ pub trait AsyncStream: AsyncReadStream + AsyncWriteStream + Sized {
 }
 
 impl AsyncReadStream for webergency_stack_core::net::TcpStream {
-    fn read<'a>(
-        &'a mut self,
-        buf: &'a mut [u8],
-    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
-        Box::pin(async move { webergency_stack_core::net::TcpStream::read(self, buf).await })
+    fn read(&mut self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
+        webergency_stack_core::net::TcpStream::read(self, buf)
     }
 }
 
 impl AsyncWriteStream for webergency_stack_core::net::TcpStream {
-    fn write_all<'a>(
-        &'a mut self,
-        buf: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
-        Box::pin(async move { webergency_stack_core::net::TcpStream::write_all(self, buf).await })
+    fn write_all(&mut self, buf: &[u8]) -> impl Future<Output = io::Result<()>> + Send {
+        webergency_stack_core::net::TcpStream::write_all(self, buf)
     }
 
-    fn flush<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
-        Box::pin(async move { webergency_stack_core::net::TcpStream::flush(self).await })
+    fn flush(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+        webergency_stack_core::net::TcpStream::flush(self)
     }
 }
 
@@ -88,56 +75,34 @@ impl AsyncStream for webergency_stack_core::net::TcpStream {
 }
 
 impl AsyncReadStream for webergency_stack_core::net::tls::AsyncTlsReadHalf {
-    fn read<'a>(
-        &'a mut self,
-        buf: &'a mut [u8],
-    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
-        Box::pin(
-            async move { webergency_stack_core::net::tls::AsyncTlsReadHalf::read(self, buf).await },
-        )
+    fn read(&mut self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
+        webergency_stack_core::net::tls::AsyncTlsReadHalf::read(self, buf)
     }
 }
 
 impl AsyncWriteStream for webergency_stack_core::net::tls::AsyncTlsWriteHalf {
-    fn write_all<'a>(
-        &'a mut self,
-        buf: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            webergency_stack_core::net::tls::AsyncTlsWriteHalf::write_all(self, buf).await
-        })
+    fn write_all(&mut self, buf: &[u8]) -> impl Future<Output = io::Result<()>> + Send {
+        webergency_stack_core::net::tls::AsyncTlsWriteHalf::write_all(self, buf)
     }
 
-    fn flush<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
-        Box::pin(
-            async move { webergency_stack_core::net::tls::AsyncTlsWriteHalf::flush(self).await },
-        )
+    fn flush(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+        webergency_stack_core::net::tls::AsyncTlsWriteHalf::flush(self)
     }
 }
 
 impl AsyncReadStream for webergency_stack_core::net::tls::AsyncTlsStream {
-    fn read<'a>(
-        &'a mut self,
-        buf: &'a mut [u8],
-    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
-        Box::pin(
-            async move { webergency_stack_core::net::tls::AsyncTlsStream::read(self, buf).await },
-        )
+    fn read(&mut self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
+        webergency_stack_core::net::tls::AsyncTlsStream::read(self, buf)
     }
 }
 
 impl AsyncWriteStream for webergency_stack_core::net::tls::AsyncTlsStream {
-    fn write_all<'a>(
-        &'a mut self,
-        buf: &'a [u8],
-    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            webergency_stack_core::net::tls::AsyncTlsStream::write_all(self, buf).await
-        })
+    fn write_all(&mut self, buf: &[u8]) -> impl Future<Output = io::Result<()>> + Send {
+        webergency_stack_core::net::tls::AsyncTlsStream::write_all(self, buf)
     }
 
-    fn flush<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
-        Box::pin(async move { webergency_stack_core::net::tls::AsyncTlsStream::flush(self).await })
+    fn flush(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+        webergency_stack_core::net::tls::AsyncTlsStream::flush(self)
     }
 }
 
@@ -533,5 +498,93 @@ impl Encoder<AxonFrame> for AxonFrameCodec {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use webergency_stack_core::rt::block_on;
+
+    use crate::bytes::Bytes;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct MemoryStream {
+        buf: Arc<Mutex<VecDeque<u8>>>,
+    }
+
+    impl AsyncReadStream for MemoryStream {
+        fn read(&mut self, out: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
+            let res = io::Read::read(&mut *self.buf.lock().unwrap(), out);
+            std::future::ready(res)
+        }
+    }
+
+    impl AsyncWriteStream for MemoryStream {
+        fn write_all(&mut self, data: &[u8]) -> impl Future<Output = io::Result<()>> + Send {
+            self.buf.lock().unwrap().extend(data);
+            std::future::ready(Ok(()))
+        }
+
+        fn flush(&mut self) -> impl Future<Output = io::Result<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    impl AsyncStream for MemoryStream {
+        type ReadHalf = Self;
+        type WriteHalf = Self;
+
+        fn try_split_io(self) -> io::Result<(Self::ReadHalf, Self::WriteHalf)> {
+            let writer = self.clone();
+            Ok((self, writer))
+        }
+    }
+
+    fn assert_future_send<F: Future + Send>(_: F) {}
+
+    fn check_stream_futures_send<S: AsyncStream>(mut framed: Framed<S, AxonFrameCodec>) {
+        assert_future_send(framed.next());
+        assert_future_send(framed.send(AxonFrame::Compact(CompactFrame::new_ping(false))));
+        assert_future_send(framed.flush::<AxonFrame>());
+        if let Ok((mut writer, mut reader)) = framed.try_split() {
+            assert_future_send(reader.next());
+            assert_future_send(writer.send(AxonFrame::Compact(CompactFrame::new_pong(true))));
+            assert_future_send(writer.flush::<AxonFrame>());
+        }
+    }
+
+    #[test]
+    fn framed_rpitit_roundtrip_and_send_bounds() {
+        let _ = check_stream_futures_send::<webergency_stack_core::net::TcpStream>;
+        let _ = check_stream_futures_send::<webergency_stack_core::net::tls::AsyncTlsStream>;
+
+        block_on(async {
+            let mut framed = Framed::new(MemoryStream::default(), AxonFrameCodec::default());
+            let ping = AxonFrame::Compact(CompactFrame::new_ping(true));
+            framed.send(ping.clone()).await.unwrap();
+            let decoded_ping = framed.next().await.unwrap().unwrap();
+            assert_eq!(decoded_ping, ping);
+
+            let (mut writer, mut reader) = framed.try_split().unwrap();
+            let std_frame = AxonFrame::Standard(StandardFrame {
+                opcode: StandardOpcode::Publish,
+                flags: FrameFlags {
+                    integrity_crc32: true,
+                    ..Default::default()
+                },
+                correlation_id: 42,
+                payload: Bytes::from_static(b"hello"),
+            });
+            writer.feed(std_frame.clone()).await.unwrap();
+            writer.flush::<AxonFrame>().await.unwrap();
+
+            let decoded_std = reader.next().await.unwrap().unwrap();
+            assert_eq!(decoded_std, std_frame);
+        });
     }
 }

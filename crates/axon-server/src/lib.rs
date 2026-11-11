@@ -131,7 +131,8 @@ impl AxonServer {
 
         let mut state_machine =
             AxonStateMachine::new(router.clone(), sessions, acl_engine.clone(), quotas.clone())
-                .with_persistence_dir(&raft_dir);
+                .with_persistence_dir(&raft_dir)
+                .with_cluster_secret(config.cluster.secret.as_str());
 
         // Step A: Load persisted snapshot if present
         let snap_loaded = state_machine.load_snapshot_from_disk().await?;
@@ -605,6 +606,13 @@ impl AxonServer {
             }
         }
 
+        crate::admin::register_node_cluster_secret(
+            node_id,
+            &config.cluster.listen_addr,
+            cluster_addr,
+            &config.cluster.secret,
+        );
+
         let mut handles = Vec::with_capacity(6);
         for h in [
             ht_handle,
@@ -683,13 +691,14 @@ impl AxonServer {
             .await;
         }
 
+        self.network_hub.unregister(self.node_id).await;
+        let _ = self.raft.shutdown().await;
         if let Err(err) = self.state_machine.save_snapshot_to_disk().await {
             log::warn!(
                 "Failed to persist state machine snapshot on shutdown: {}",
                 err
             );
         }
-        let _ = self.raft.shutdown().await;
         let _ = self
             .pid_lock
             .lock()

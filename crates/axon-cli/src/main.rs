@@ -247,6 +247,51 @@ pub fn build_control_plane_client(
     client
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HttpAttemptError {
+    Authoritative(String),
+    Transport(String),
+}
+
+pub(crate) fn try_http_json(
+    cp: &ControlPlaneClient,
+    method: &str,
+    path: &str,
+    body: Option<&ConfigValue>,
+) -> Result<ConfigValue, HttpAttemptError> {
+    let payload_bytes = body.map(json_codec::to_vec);
+    let resp = match cp.request_raw(method, path, payload_bytes.as_deref()) {
+        Ok(r) => r,
+        Err(webergency_stack_core::error::NetError::Tls(msg)) => {
+            return Err(HttpAttemptError::Authoritative(msg));
+        }
+        Err(webergency_stack_core::error::NetError::Security(sec_err)) => {
+            return Err(HttpAttemptError::Authoritative(sec_err.to_string()));
+        }
+        Err(webergency_stack_core::error::NetError::Http(ref msg))
+            if msg.starts_with("Protocol error:") =>
+        {
+            return Err(HttpAttemptError::Authoritative(msg.clone()));
+        }
+        Err(transport_err) => {
+            return Err(HttpAttemptError::Transport(transport_err.to_string()));
+        }
+    };
+
+    if !resp.is_success() {
+        return Err(HttpAttemptError::Authoritative(extract_error_message(
+            &resp,
+        )));
+    }
+
+    if resp.body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(ConfigValue::Null);
+    }
+
+    json_codec::from_slice::<ConfigValue>(&resp.body)
+        .map_err(|e| HttpAttemptError::Authoritative(e.to_string()))
+}
+
 pub fn build_cli_app() -> CliApp {
     CliApp::new(
         "axon",
@@ -256,6 +301,14 @@ pub fn build_cli_app() -> CliApp {
     )
     .with_tui_mode(true)
     .with_config_ext("toml")
+    .with_service_spec(
+        build_axon_service_spec(
+            webergency_stack_core::sys::paths::is_root_user(),
+            None,
+            None,
+        )
+        .2,
+    )
     .with_global_flag(FlagSpec::value(
         Some('s'),
         "server",
@@ -920,8 +973,103 @@ pattern = "*"
     )
 }
 
+fn try_dispatch_standard_command(
+    app: &CliApp,
+    args: &webergency_stack_core::cli::CliArgs,
+) -> Result<bool, String> {
+    if args.subcommand() == Some("service") && !args.is_help() {
+        return Ok(false);
+    }
+    app.try_handle_standard_command(args)
+}
+
+fn run_health_probe(
+    http_server: &str,
+    tls_insecure: bool,
+    ca_cert: Option<&str>,
+    out_fmt: OutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let probe_cp = build_control_plane_client(http_server, None, None, tls_insecure, ca_cert);
+    let healthz_res = probe_cp.request_raw("GET", "/healthz", None);
+    let healthz_ok = matches!(&healthz_res, Ok(r) if r.is_success());
+    let healthz = match healthz_res {
+        Ok(r) => {
+            let body = String::from_utf8_lossy(&r.body).trim().to_string();
+            if body.is_empty() {
+                format!("HTTP {}", r.status_code)
+            } else {
+                body
+            }
+        }
+        Err(e) => format!("FAILED ({e})"),
+    };
+    let readyz_res = probe_cp.request_raw("GET", "/readyz", None);
+    let readyz_ok = matches!(&readyz_res, Ok(r) if r.is_success());
+    let readyz = match readyz_res {
+        Ok(r) => {
+            let body = String::from_utf8_lossy(&r.body).trim().to_string();
+            if body.is_empty() {
+                format!("HTTP {}", r.status_code)
+            } else {
+                body
+            }
+        }
+        Err(e) => format!("FAILED ({e})"),
+    };
+
+    if out_fmt != OutputFormat::Table {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "http_server".to_string(),
+            ConfigValue::String(http_server.to_string()),
+        );
+        m.insert("healthz".to_string(), ConfigValue::String(healthz.clone()));
+        m.insert("readyz".to_string(), ConfigValue::String(readyz.clone()));
+        print_config_value_formatted(&ConfigValue::Object(m), out_fmt, Some("healthz"));
+    } else {
+        let mut kv = KeyValueList::new();
+        kv.add("/healthz", healthz.clone());
+        kv.add("/readyz", readyz.clone());
+        print_kv_section(
+            &format!(
+                "Axon Broker Probes ({})",
+                normalize_http_base_url(http_server)
+            ),
+            &kv,
+        );
+    }
+
+    if !healthz_ok || !readyz_ok {
+        return Err(
+            format!("Broker health check failed (/healthz={healthz}, /readyz={readyz})").into(),
+        );
+    }
+
+    Ok(())
+}
+
+fn admin_request_or_tcp(
+    cp: &ControlPlaneClient,
+    method: &str,
+    path: &str,
+    req_val: &ConfigValue,
+    server: &str,
+    token: &str,
+    tenant: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    match try_http_json(cp, method, path, Some(req_val)) {
+        Ok(res) => Ok(json_codec::to_string(&res)),
+        Err(HttpAttemptError::Authoritative(msg)) => Err(msg.into()),
+        Err(HttpAttemptError::Transport(_)) => {
+            let mut client = SimpleClient::connect(server, token, tenant)?;
+            let resp = client.request(StandardOpcode::Admin, json_codec::to_vec(req_val))?;
+            Ok(String::from_utf8_lossy(&resp.payload).into_owned())
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let app = build_cli_app();
+    let mut app = build_cli_app();
     let args = app.parse_args(std::env::args());
 
     if args.get_bool_flag(&["version", "V", "v"]) || args.subcommand() == Some("version") {
@@ -968,7 +1116,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ca_cert = args.get_flag_string(&["ca-cert", "ca_cert"]);
 
     if args.subcommand().is_none() {
-        let (mut tui_app, rx) = tui::AxonTuiApp::spawn(server, http_server, token, tenant);
+        let (mut tui_app, rx) =
+            tui::AxonTuiApp::spawn(server, http_server, token, tenant, tls_insecure, ca_cert);
         webergency_stack_core::cli::tui::run_tui_app(&mut tui_app, Some(rx))?;
         return Ok(());
     }
@@ -978,7 +1127,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(2);
     }
 
-    match app.try_handle_standard_command(&args) {
+    let system_mode = if args.get_bool_flag(&["system"]) {
+        true
+    } else if args.get_bool_flag(&["user"]) {
+        false
+    } else {
+        webergency_stack_core::sys::paths::is_root_user()
+    };
+    if args.get_bool_flag(&["system"]) || args.get_bool_flag(&["user"]) {
+        app = app.with_service_spec(build_axon_service_spec(system_mode, None, None).2);
+    }
+
+    match try_dispatch_standard_command(&app, &args) {
         Ok(true) => return Ok(()),
         Ok(false) => {}
         Err(err) => {
@@ -989,14 +1149,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let out_fmt = args.output_format();
     let cmd = args.subcommand().unwrap_or_default();
-
-    let system_mode = if args.get_bool_flag(&["system"]) {
-        true
-    } else if args.get_bool_flag(&["user"]) {
-        false
-    } else {
-        webergency_stack_core::sys::paths::is_root_user()
-    };
 
     match cmd {
         "install" => {
@@ -1433,40 +1585,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         "health" => {
-            let probe_cp = build_control_plane_client(
-                &http_server,
-                None,
-                None,
-                tls_insecure,
-                ca_cert.as_deref(),
-            );
-            let healthz = match probe_cp.request_raw("GET", "/healthz", None) {
-                Ok(r) => String::from_utf8_lossy(&r.body).trim().to_string(),
-                Err(e) => format!("FAILED ({e})"),
-            };
-            let readyz = match probe_cp.request_raw("GET", "/readyz", None) {
-                Ok(r) => String::from_utf8_lossy(&r.body).trim().to_string(),
-                Err(e) => format!("FAILED ({e})"),
-            };
-            if out_fmt != OutputFormat::Table {
-                let mut m = BTreeMap::new();
-                m.insert("http_server".to_string(), ConfigValue::String(http_server));
-                m.insert("healthz".to_string(), ConfigValue::String(healthz));
-                m.insert("readyz".to_string(), ConfigValue::String(readyz));
-                print_config_value_formatted(&ConfigValue::Object(m), out_fmt, Some("healthz"));
-            } else {
-                let mut kv = KeyValueList::new();
-                kv.add("/healthz", healthz);
-                kv.add("/readyz", readyz);
-                print_kv_section(
-                    &format!(
-                        "Axon Broker Probes ({})",
-                        normalize_http_base_url(&http_server)
-                    ),
-                    &kv,
-                );
-            }
-            return Ok(());
+            return run_health_probe(&http_server, tls_insecure, ca_cert.as_deref(), out_fmt);
         }
 
         "metrics" => {
@@ -1530,34 +1649,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                              req_val: &ConfigValue,
                              label: &str|
      -> Result<(), Box<dyn std::error::Error>> {
-        match cp.post_json::<ConfigValue, ConfigValue>(path, req_val) {
-            Ok(res) => println!("{label}: {}", json_codec::to_string(&res)),
-            Err(_) => {
-                let payload = tcp_admin(req_val)?;
-                println!("{label}: {}", String::from_utf8_lossy(&payload));
-            }
-        }
+        let rendered = admin_request_or_tcp(
+            &cp,
+            "POST",
+            path,
+            req_val,
+            &server,
+            &token,
+            tenant.as_deref(),
+        )?;
+        println!("{label}: {rendered}");
         Ok(())
     };
     let admin_delete_or_tcp = |path: &str,
                                req_val: &ConfigValue,
                                label: &str|
      -> Result<(), Box<dyn std::error::Error>> {
-        match cp.delete_json_with_body::<ConfigValue, ConfigValue>(path, req_val) {
-            Ok(res) => println!("{label}: {}", json_codec::to_string(&res)),
-            Err(_) => {
-                let payload = tcp_admin(req_val)?;
-                println!("{label}: {}", String::from_utf8_lossy(&payload));
-            }
-        }
+        let rendered = admin_request_or_tcp(
+            &cp,
+            "DELETE",
+            path,
+            req_val,
+            &server,
+            &token,
+            tenant.as_deref(),
+        )?;
+        println!("{label}: {rendered}");
         Ok(())
     };
 
     match cmd {
         "status" => {
-            let status: ConfigValue = match cp.get_json("/api/cluster") {
+            let status: ConfigValue = match try_http_json(&cp, "GET", "/api/cluster", None) {
                 Ok(v) => v,
-                Err(_) => {
+                Err(HttpAttemptError::Authoritative(msg)) => return Err(msg.into()),
+                Err(HttpAttemptError::Transport(_)) => {
                     let payload = tcp_admin(&json!({ "action": "cluster_status" }))?;
                     json_codec::from_slice(&payload)?
                 }
@@ -1569,9 +1695,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "queue" => {
             let action = args.positional(0).unwrap_or("list");
             match action {
-                "list" => match cp.get_json::<ConfigValue>("/api/queues") {
+                "list" => match try_http_json(&cp, "GET", "/api/queues", None) {
                     Ok(v) => print_value_with_format("Queues", &v, out_fmt),
-                    Err(_) => {
+                    Err(HttpAttemptError::Authoritative(msg)) => return Err(msg.into()),
+                    Err(HttpAttemptError::Transport(_)) => {
                         let payload = tcp_admin(&json!({ "action": "cluster_status" }))?;
                         let status: ConfigValue = json_codec::from_slice(&payload)?;
                         print_value_with_format("Queues (via cluster status)", &status, out_fmt);
@@ -1733,13 +1860,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "role": role,
                         "permissions": permissions
                     });
-                    let v: ConfigValue = match cp.post_json("/api/apikeys", &req_val) {
-                        Ok(res) => res,
-                        Err(_) => {
-                            let payload = tcp_admin(&req_val)?;
-                            json_codec::from_slice(&payload)?
-                        }
-                    };
+                    let v: ConfigValue =
+                        match try_http_json(&cp, "POST", "/api/apikeys", Some(&req_val)) {
+                            Ok(res) => res,
+                            Err(HttpAttemptError::Authoritative(msg)) => return Err(msg.into()),
+                            Err(HttpAttemptError::Transport(_)) => {
+                                let payload = tcp_admin(&req_val)?;
+                                json_codec::from_slice(&payload)?
+                            }
+                        };
                     print_value_with_format("Created API Key", &v, out_fmt);
                 }
                 "revoke" | "delete" | "remove" => {
@@ -1822,6 +1951,116 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
 
+        "dlq" => {
+            let action = args.positional(0).unwrap_or("inspect");
+            match action {
+                "inspect" => {
+                    let mut client = SimpleClient::connect(&server, &token, tenant.as_deref())?;
+                    let queue = args.positional(1).unwrap_or("dlq");
+                    let req = json_codec::to_vec(&json!({
+                        "queue": queue,
+                        "pattern": ""
+                    }));
+                    let _ = client.request(StandardOpcode::Subscribe, req)?;
+                    println!("Inspecting DLQ {}...", queue);
+                    match client.read_frame_timeout(Duration::from_millis(500)) {
+                        Ok(f) if f.opcode == StandardOpcode::Deliver => {
+                            println!("DLQ Entry: {}", String::from_utf8_lossy(&f.payload));
+                        }
+                        _ => {
+                            println!("DLQ is clear (no dead letters waiting).");
+                        }
+                    }
+                }
+                "replay" => {
+                    let dlq_queue = args.positional(1).unwrap_or("dlq");
+                    let target_queue = args.positional(2).unwrap_or("jobs");
+                    let body = json!({
+                        "dlq_name": dlq_queue,
+                        "target_queue": target_queue
+                    });
+                    match try_http_json(&cp, "POST", "/admin/dlq/replay", Some(&body)) {
+                        Ok(res) => {
+                            println!("DLQ replay: {}", json_codec::to_string(&res));
+                        }
+                        Err(HttpAttemptError::Authoritative(msg)) => {
+                            return Err(msg.into());
+                        }
+                        Err(HttpAttemptError::Transport(_)) => {
+                            let mut client =
+                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
+                            println!(
+                                "Replaying messages from {} to {}...",
+                                dlq_queue, target_queue
+                            );
+                            let sub_req = json_codec::to_vec(&json!({
+                                "queue": dlq_queue,
+                                "pattern": ""
+                            }));
+                            let _ = client.request(StandardOpcode::Subscribe, sub_req)?;
+
+                            let mut replayed = 0;
+                            while let Ok(f) = client.read_frame_timeout(Duration::from_millis(800))
+                            {
+                                if f.opcode == StandardOpcode::Deliver && f.payload.len() >= 10 {
+                                    let q_len =
+                                        u16::from_be_bytes([f.payload[0], f.payload[1]]) as usize;
+                                    let m_start = 2 + q_len;
+                                    if f.payload.len() >= m_start + 8 {
+                                        let msg_id = u64::from_be_bytes(
+                                            f.payload[m_start..m_start + 8].try_into().unwrap(),
+                                        );
+                                        let msg_body = &f.payload[m_start + 8..];
+
+                                        let pub_req = json_codec::to_vec(&json!({
+                                            "queue": target_queue,
+                                            "payload": String::from_utf8_lossy(msg_body).to_string()
+                                        }));
+                                        let _ = client.request(StandardOpcode::Publish, pub_req)?;
+
+                                        let ack_req = json_codec::to_vec(&json!({
+                                            "queue": dlq_queue,
+                                            "message_id": msg_id as i64
+                                        }));
+                                        let _ = client.request(StandardOpcode::Ack, ack_req)?;
+                                        replayed += 1;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                            println!(
+                                "Successfully replayed {} messages from {} to {}",
+                                replayed, dlq_queue, target_queue
+                            );
+                        }
+                    }
+                }
+                "purge" => {
+                    let dlq_queue = args.positional(1).unwrap_or("dlq");
+                    let body = json!({ "name": dlq_queue });
+                    match try_http_json(&cp, "POST", "/admin/dlq/purge", Some(&body)) {
+                        Ok(res) => println!("DLQ purged: {}", json_codec::to_string(&res)),
+                        Err(HttpAttemptError::Authoritative(msg)) => {
+                            return Err(msg.into());
+                        }
+                        Err(HttpAttemptError::Transport(_)) => {
+                            let mut client =
+                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
+                            let req = json_codec::to_vec(&json!({
+                                "action": "purge_queue",
+                                "name": dlq_queue
+                            }));
+                            let resp = client.request(StandardOpcode::Admin, req)?;
+                            println!("DLQ purged: {}", String::from_utf8_lossy(&resp.payload));
+                        }
+                    }
+                }
+                other => eprintln!("Unknown dlq action: {other}. Expected: inspect, replay, purge"),
+            }
+            return Ok(());
+        }
+
         _ => {}
     }
 
@@ -1830,7 +2069,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
         "install" | "service" | "backup" | "backups" | "restore" | "uninstall" | "health"
         | "metrics" | "drain" | "status" | "queue" | "tenant" | "apikey" | "api-key" | "user"
-        | "users" => unreachable!(),
+        | "users" | "dlq" => unreachable!(),
 
         "pubsub" => {
             let action = args.positional(0).unwrap_or("pub");
@@ -2052,102 +2291,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        "dlq" => {
-            let action = args.positional(0).unwrap_or("inspect");
-            match action {
-                "inspect" => {
-                    let queue = args.positional(1).unwrap_or("dlq");
-                    let req = json_codec::to_vec(&json!({
-                        "queue": queue,
-                        "pattern": ""
-                    }));
-                    let _ = client.request(StandardOpcode::Subscribe, req)?;
-                    println!("Inspecting DLQ {}...", queue);
-                    match client.read_frame_timeout(Duration::from_millis(500)) {
-                        Ok(f) if f.opcode == StandardOpcode::Deliver => {
-                            println!("DLQ Entry: {}", String::from_utf8_lossy(&f.payload));
-                        }
-                        _ => {
-                            println!("DLQ is clear (no dead letters waiting).");
-                        }
-                    }
-                }
-                "replay" => {
-                    let dlq_queue = args.positional(1).unwrap_or("dlq");
-                    let target_queue = args.positional(2).unwrap_or("jobs");
-                    let body = json!({
-                        "dlq_name": dlq_queue,
-                        "target_queue": target_queue
-                    });
-                    if let Ok(res) =
-                        cp.post_json::<ConfigValue, ConfigValue>("/admin/dlq/replay", &body)
-                    {
-                        println!("DLQ replay: {}", json_codec::to_string(&res));
-                    } else {
-                        println!(
-                            "Replaying messages from {} to {}...",
-                            dlq_queue, target_queue
-                        );
-                        let sub_req = json_codec::to_vec(&json!({
-                            "queue": dlq_queue,
-                            "pattern": ""
-                        }));
-                        let _ = client.request(StandardOpcode::Subscribe, sub_req)?;
-
-                        let mut replayed = 0;
-                        while let Ok(f) = client.read_frame_timeout(Duration::from_millis(800)) {
-                            if f.opcode == StandardOpcode::Deliver && f.payload.len() >= 10 {
-                                let q_len =
-                                    u16::from_be_bytes([f.payload[0], f.payload[1]]) as usize;
-                                let m_start = 2 + q_len;
-                                if f.payload.len() >= m_start + 8 {
-                                    let msg_id = u64::from_be_bytes(
-                                        f.payload[m_start..m_start + 8].try_into().unwrap(),
-                                    );
-                                    let msg_body = &f.payload[m_start + 8..];
-
-                                    let pub_req = json_codec::to_vec(&json!({
-                                        "queue": target_queue,
-                                        "payload": String::from_utf8_lossy(msg_body).to_string()
-                                    }));
-                                    let _ = client.request(StandardOpcode::Publish, pub_req)?;
-
-                                    let ack_req = json_codec::to_vec(&json!({
-                                        "queue": dlq_queue,
-                                        "message_id": msg_id as i64
-                                    }));
-                                    let _ = client.request(StandardOpcode::Ack, ack_req)?;
-                                    replayed += 1;
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                        println!(
-                            "Successfully replayed {} messages from {} to {}",
-                            replayed, dlq_queue, target_queue
-                        );
-                    }
-                }
-                "purge" => {
-                    let dlq_queue = args.positional(1).unwrap_or("dlq");
-                    let body = json!({ "name": dlq_queue });
-                    match cp.post_json::<ConfigValue, ConfigValue>("/admin/dlq/purge", &body) {
-                        Ok(res) => println!("DLQ purged: {}", json_codec::to_string(&res)),
-                        Err(_) => {
-                            let req = json_codec::to_vec(&json!({
-                                "action": "purge_queue",
-                                "name": dlq_queue
-                            }));
-                            let resp = client.request(StandardOpcode::Admin, req)?;
-                            println!("DLQ purged: {}", String::from_utf8_lossy(&resp.payload));
-                        }
-                    }
-                }
-                other => eprintln!("Unknown dlq action: {other}. Expected: inspect, replay, purge"),
-            }
-        }
-
         "bench" => {
             let queue = args.get_flag(&["queue"]).unwrap_or("bench.stream");
             let count = args.get_usize("count").unwrap_or(5000);
@@ -2235,6 +2378,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    fn read_mock_http_request(stream: &mut TcpStream) -> String {
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        let _ = reader.read_line(&mut request_line);
+        let mut content_len = 0usize;
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                    }
+                }
+            }
+        }
+        if content_len > 0 {
+            let mut body = vec![0u8; content_len];
+            let _ = reader.read_exact(&mut body);
+        }
+        request_line
+    }
 
     #[test]
     fn test_axon_cli_app_help_and_completions() {
@@ -2254,5 +2427,154 @@ mod tests {
 
         let zsh = app.generate_completions(webergency_stack_core::cli::Shell::Zsh);
         assert!(zsh.contains("#compdef axon"));
+    }
+
+    #[test]
+    fn test_axon_cli_service_command_not_duplicated_and_routes_to_custom_handler() {
+        let app = build_cli_app();
+        let service_cmds: Vec<_> = app
+            .commands
+            .iter()
+            .filter(|c| c.name == "service")
+            .collect();
+        assert_eq!(
+            service_cmds.len(),
+            1,
+            "service command must be registered once"
+        );
+
+        let service_help = app
+            .render_subcommand_help("service")
+            .expect("service subcommand help");
+        assert!(service_help.contains("logs"));
+        assert!(service_help.contains("--bin"));
+        assert!(service_help.contains("--config"));
+
+        let spec = app
+            .default_service_spec
+            .as_ref()
+            .expect("default_service_spec wired on CliApp");
+        assert!(
+            spec.exec_path.to_string_lossy().contains("axon-server"),
+            "default_service_spec should target axon-server, got {:?}",
+            spec.exec_path
+        );
+
+        let logs_args = app.parse_args(["axon", "service", "logs", "--lines", "25"]);
+        app.validate_args(&logs_args)
+            .expect("custom service logs flags should validate");
+        assert_eq!(logs_args.subcommand(), Some("service"));
+        assert!(!try_dispatch_standard_command(&app, &logs_args).expect("dispatch result"));
+
+        let custom_bin_args =
+            app.parse_args(["axon", "service", "status", "--bin", "/tmp/axon-server"]);
+        app.validate_args(&custom_bin_args)
+            .expect("custom --bin flag on service should validate");
+        assert!(!try_dispatch_standard_command(&app, &custom_bin_args).expect("dispatch result"));
+    }
+
+    #[test]
+    fn test_run_health_probe_fails_on_503_readyz_and_succeeds_on_200() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http listener");
+        let addr = listener.local_addr().expect("local_addr").to_string();
+
+        let server_thread = std::thread::spawn(move || {
+            // Round 1: /healthz -> 200 OK, /readyz -> 503 Service Unavailable
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept round 1");
+                let req_line = read_mock_http_request(&mut stream);
+                let resp = if req_line.contains("/readyz") {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nDRAINING\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: close\r\n\r\nOK\n"
+                };
+                stream.write_all(resp.as_bytes()).expect("write response");
+                let _ = stream.flush();
+            }
+
+            // Round 2: /healthz -> 200 OK, /readyz -> 200 OK
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept round 2");
+                let req_line = read_mock_http_request(&mut stream);
+                let resp = if req_line.contains("/readyz") {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\nREADY\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: close\r\n\r\nOK\n"
+                };
+                stream.write_all(resp.as_bytes()).expect("write response");
+                let _ = stream.flush();
+            }
+        });
+
+        let err = run_health_probe(&addr, false, None, OutputFormat::Quiet)
+            .expect_err("503 on /readyz must fail health probe");
+        assert!(
+            err.to_string().contains("DRAINING"),
+            "expected DRAINING in error, got: {err}"
+        );
+
+        run_health_probe(&addr, false, None, OutputFormat::Quiet)
+            .expect("200 on both /healthz and /readyz must succeed");
+
+        server_thread.join().expect("join mock http server");
+    }
+
+    #[test]
+    fn test_admin_request_or_tcp_propagates_http_4xx_without_tcp_fallback() {
+        let http_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http");
+        let http_addr = http_listener.local_addr().expect("http addr").to_string();
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock tcp");
+        tcp_listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking on mock tcp");
+        let tcp_addr = tcp_listener.local_addr().expect("tcp addr").to_string();
+
+        let http_thread = std::thread::spawn(move || {
+            let (mut stream, _) = http_listener.accept().expect("accept http");
+            let _ = read_mock_http_request(&mut stream);
+            let body = r#"{"error":"insufficient role acl"}"#;
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).expect("write 403");
+            let _ = stream.flush();
+        });
+
+        let cp = build_control_plane_client(&http_addr, Some("bad-token"), None, false, None);
+        let req_val = json!({
+            "action": "create_queue",
+            "name": "orders"
+        });
+        let err =
+            admin_request_or_tcp(&cp, "POST", "/api/queues", &req_val, &tcp_addr, "tok", None)
+                .expect_err("HTTP 403 must fail immediately without TCP fallback");
+        assert!(
+            err.to_string().contains("insufficient role acl"),
+            "unexpected error message: {err}"
+        );
+        assert!(
+            tcp_listener.accept().is_err(),
+            "TCP fallback listener must not receive any connection on authoritative HTTP 4xx"
+        );
+
+        http_thread.join().expect("join http thread");
+
+        // Conversely, an unreachable HTTP port must classify as Transport so TCP fallback remains active.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let closed_addr = closed_listener
+            .local_addr()
+            .expect("closed addr")
+            .to_string();
+        drop(closed_listener);
+        let unreachable_cp =
+            build_control_plane_client(&closed_addr, Some("tok"), None, false, None);
+        let transport_res = try_http_json(&unreachable_cp, "POST", "/api/queues", Some(&req_val));
+        assert!(
+            matches!(transport_res, Err(HttpAttemptError::Transport(_))),
+            "expected Transport error on closed port, got {transport_res:?}"
+        );
     }
 }
