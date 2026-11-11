@@ -110,7 +110,7 @@ where
     S: AsyncStream,
 {
     let framed = Framed::new(stream, MqttCodec::new(max_frame_size));
-    let (mut sink, mut stream_rx) = framed.split();
+    let (mut sink, mut stream_rx) = framed.try_split()?;
     let mut event_rx = ctx.event_tx.subscribe();
 
     let mut version = MqttVersion::V5;

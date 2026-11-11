@@ -1,6 +1,6 @@
-use axon_protocol::bytes::Bytes;
-use axon_protocol::json::{CodecError, FromJson, ToJson, Value};
 use std::collections::{HashMap, HashSet};
+use webergency_stack_core::codec::{Bytes, ConfigValue as Value, FromJson, ToJson};
+use webergency_stack_core::error::CodecError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverflowPolicy {
@@ -27,7 +27,9 @@ impl FromJson for OverflowPolicy {
             "RejectPublish" => Ok(Self::RejectPublish),
             "DropOldest" => Ok(Self::DropOldest),
             "DropNewest" => Ok(Self::DropNewest),
-            other => Err(CodecError::message(format!("Unknown OverflowPolicy: {other}"))),
+            other => Err(CodecError::message(format!(
+                "Unknown OverflowPolicy: {other}"
+            ))),
         }
     }
 }

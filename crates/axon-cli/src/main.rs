@@ -10,6 +10,9 @@ use webergency_stack_core::cli::{
 };
 use webergency_stack_core::codec::{ConfigValue, json as json_codec, yaml as yaml_codec};
 use webergency_stack_core::json;
+use webergency_stack_core::net::http::{ControlPlaneClient, extract_error_message};
+use webergency_stack_core::net::tls::TlsClientConfig;
+use webergency_stack_core::security::crypto::x509::RootCertStore;
 
 pub const MAGIC: u16 = 0xA801;
 pub const PROTOCOL_VERSION: u8 = 0x01;
@@ -110,11 +113,7 @@ impl SimpleClient {
             auth_json["tenant_id"] = ConfigValue::String(t.to_string());
         }
 
-        client.write_frame(
-            StandardOpcode::Auth,
-            1,
-            &json_codec::to_vec(&auth_json),
-        )?;
+        client.write_frame(StandardOpcode::Auth, 1, &json_codec::to_vec(&auth_json))?;
 
         let resp = client.read_frame()?;
         match resp.opcode {
@@ -164,7 +163,8 @@ impl SimpleClient {
 
             let mut header = [0u8; STANDARD_HEADER_LEN];
             header[0] = first[0];
-            self.stream.read_exact(&mut header[1..STANDARD_HEADER_LEN])?;
+            self.stream
+                .read_exact(&mut header[1..STANDARD_HEADER_LEN])?;
 
             let magic = u16::from_be_bytes([header[0], header[1]]);
             if magic != MAGIC {
@@ -260,38 +260,49 @@ impl SimpleClient {
     }
 }
 
-pub fn query_http(addr: &str, path: &str) -> Result<String, Box<dyn std::error::Error>> {
-    query_http_auth(addr, path, None)
+pub fn normalize_http_base_url(addr: &str) -> String {
+    let trimmed = addr.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
 }
 
-pub fn query_http_auth(
-    addr: &str,
-    path: &str,
+pub fn build_control_plane_client(
+    http_server: &str,
     token: Option<&str>,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let sock_addr = addr
-        .to_socket_addrs()?
-        .next()
-        .ok_or("Failed to resolve HTTP server address")?;
-    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(2))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let mut req = format!(
-        "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n",
-        path
-    );
-    if let Some(t) = token {
-        req.push_str(&format!("Authorization: Bearer {}\r\n", t));
+    tenant: Option<&str>,
+    tls_insecure: bool,
+    ca_cert_path: Option<&str>,
+) -> ControlPlaneClient {
+    let base_url = normalize_http_base_url(http_server);
+    let clean_tok = token.map(str::trim).filter(|t| !t.is_empty());
+    let mut client =
+        ControlPlaneClient::new(&base_url, clean_tok).with_timeout(Duration::from_secs(5));
+    if let Some(tok) = clean_tok {
+        client = client.with_header("X-Axon-Admin-Token", tok);
     }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes())?;
-    let mut resp = String::new();
-    stream.read_to_string(&mut resp)?;
-    if let Some((_, body)) = resp.split_once("\r\n\r\n") {
-        Ok(body.to_string())
-    } else {
-        Ok(resp)
+    if let Some(t) = tenant.map(str::trim).filter(|t| !t.is_empty()) {
+        client = client.with_header("X-Axon-Tenant", t);
     }
+    let env_insecure = std::env::var("AXON_TLS_INSECURE")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if tls_insecure || env_insecure {
+        client = client.with_insecure_tls(true);
+    } else if let Some(ca_path) = ca_cert_path
+        .map(str::to_string)
+        .or_else(|| std::env::var("AXON_CA_CERT").ok())
+        .filter(|p| !p.trim().is_empty())
+        && let Ok(pem) = std::fs::read_to_string(ca_path.trim())
+    {
+        let mut roots = RootCertStore::new();
+        if roots.add_pem_bundle(&pem).is_ok() {
+            client = client.with_tls_config(TlsClientConfig::with_root_store(roots));
+        }
+    }
+    client
 }
 
 pub fn build_cli_app() -> CliApp {
@@ -326,6 +337,17 @@ pub fn build_cli_app() -> CliApp {
         "tenant",
         "TENANT_ID",
         "Tenant ID for multi-tenant isolation",
+    ))
+    .with_global_flag(FlagSpec::boolean(
+        None,
+        "insecure",
+        "Skip TLS certificate verification for HTTPS control plane",
+    ))
+    .with_global_flag(FlagSpec::value(
+        None,
+        "ca-cert",
+        "PATH",
+        "Custom CA certificate PEM path for HTTPS control plane",
     ))
     .with_global_flag(FlagSpec::boolean(
         None,
@@ -428,11 +450,7 @@ pub fn build_cli_app() -> CliApp {
             "Action: create, list, verify, prune",
         ))
         .with_arg(ArgSpec::optional("archive", "Archive path for verify"))
-        .with_flag(FlagSpec::boolean(
-            Some('l'),
-            "list",
-            "List backup archives",
-        ))
+        .with_flag(FlagSpec::boolean(Some('l'), "list", "List backup archives"))
         .with_flag(FlagSpec::value(
             None,
             "backup-dir",
@@ -572,12 +590,7 @@ pub fn build_cli_app() -> CliApp {
             ))
             .with_arg(ArgSpec::optional("tenant", "Target tenant ID"))
             .with_arg(ArgSpec::optional("role", "Target role for set-acl"))
-            .with_flag(FlagSpec::value(
-                None,
-                "max-queues",
-                "N",
-                "Max queues quota",
-            ))
+            .with_flag(FlagSpec::value(None, "max-queues", "N", "Max queues quota"))
             .with_flag(FlagSpec::value(
                 None,
                 "max-connections",
@@ -638,11 +651,7 @@ pub fn build_cli_app() -> CliApp {
             .with_arg(ArgSpec::optional("queue", "Queue name"))
             .with_arg(ArgSpec::optional("topic", "Topic or subscription pattern"))
             .with_arg(ArgSpec::optional("payload", "Message payload"))
-            .with_flag(FlagSpec::boolean(
-                None,
-                "retain",
-                "Retain message on topic",
-            ))
+            .with_flag(FlagSpec::boolean(None, "retain", "Retain message on topic"))
             .with_flag(FlagSpec::value(
                 None,
                 "count",
@@ -702,22 +711,14 @@ pub fn build_cli_app() -> CliApp {
     .with_command(
         CommandSpec::new("stream", "Multi-consumer streams (append, fetch, commit)")
             .with_category("Broker & Messaging Commands")
-            .with_arg(ArgSpec::optional(
-                "action",
-                "Action: append, fetch, commit",
-            ))
+            .with_arg(ArgSpec::optional("action", "Action: append, fetch, commit"))
             .with_arg(ArgSpec::optional("queue", "Stream queue name"))
             .with_arg(ArgSpec::optional(
                 "target",
                 "Payload (append) or consumer group (fetch/commit)",
             ))
             .with_arg(ArgSpec::optional("offset", "Offset to commit"))
-            .with_flag(FlagSpec::value(
-                None,
-                "key",
-                "KEY",
-                "Partition routing key",
-            ))
+            .with_flag(FlagSpec::value(None, "key", "KEY", "Partition routing key"))
             .with_flag(FlagSpec::value(
                 None,
                 "limit",
@@ -732,14 +733,24 @@ pub fn build_cli_app() -> CliApp {
             )),
     )
     .with_command(
-        CommandSpec::new("dlq", "Dead-letter queue operations (inspect, replay)")
-            .with_category("Broker & Messaging Commands")
-            .with_arg(ArgSpec::optional("action", "Action: inspect, replay"))
-            .with_arg(ArgSpec::optional("dlq_queue", "DLQ queue name"))
-            .with_arg(ArgSpec::optional(
-                "target_queue",
-                "Destination queue for replay",
-            )),
+        CommandSpec::new(
+            "dlq",
+            "Dead-letter queue operations (inspect, replay, purge)",
+        )
+        .with_category("Broker & Messaging Commands")
+        .with_arg(ArgSpec::optional(
+            "action",
+            "Action: inspect, replay, purge",
+        ))
+        .with_arg(ArgSpec::optional("dlq_queue", "DLQ queue name"))
+        .with_arg(ArgSpec::optional(
+            "target_queue",
+            "Destination queue for replay",
+        )),
+    )
+    .with_command(
+        CommandSpec::new("drain", "Trigger graceful node drain via /admin/drain")
+            .with_category("Lifecycle & System Commands"),
     )
     .with_command(
         CommandSpec::new("bench", "Benchmark throughput and latency load test")
@@ -750,12 +761,7 @@ pub fn build_cli_app() -> CliApp {
                 "QUEUE",
                 "Target benchmark queue",
             ))
-            .with_flag(FlagSpec::value(
-                None,
-                "count",
-                "N",
-                "Number of messages",
-            ))
+            .with_flag(FlagSpec::value(None, "count", "N", "Number of messages"))
             .with_flag(FlagSpec::value(
                 None,
                 "size",
@@ -1016,6 +1022,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or("dev-admin-token-12345")
         .to_string();
     let tenant = args.get_flag_string(&["tenant"]);
+    let tls_insecure = args.get_bool_flag(&["insecure"]);
+    let ca_cert = args.get_flag_string(&["ca-cert", "ca_cert"]);
 
     if args.subcommand().is_none() {
         let (mut tui_app, rx) = tui::AxonTuiApp::spawn(server, http_server, token, tenant);
@@ -1184,9 +1192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         println!("No log file found at {}", log_file.display());
                     } else {
                         let tail = webergency_stack_core::obs::read_last_lines_filtered(
-                            &log_file,
-                            lines,
-                            None,
+                            &log_file, lines, None,
                         )?;
                         for line in tail {
                             println!("{}", line);
@@ -1252,11 +1258,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ConfigValue::Object(m)
                     })
                     .collect();
-                print_config_value_formatted(
-                    &ConfigValue::Array(items),
-                    out_fmt,
-                    Some("filename"),
-                );
+                print_config_value_formatted(&ConfigValue::Array(items), out_fmt, Some("filename"));
             } else if list.is_empty() {
                 println!("No backups found in {}", backups_dir.display());
             } else {
@@ -1489,73 +1491,117 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         "health" => {
-            let healthz = match query_http(&http_server, "/healthz") {
-                Ok(b) => b.trim().to_string(),
-                Err(e) => format!("FAILED ({})", e),
+            let probe_cp = build_control_plane_client(
+                &http_server,
+                None,
+                None,
+                tls_insecure,
+                ca_cert.as_deref(),
+            );
+            let healthz = match probe_cp.request_raw("GET", "/healthz", None) {
+                Ok(r) => String::from_utf8_lossy(&r.body).trim().to_string(),
+                Err(e) => format!("FAILED ({e})"),
             };
-            let readyz = match query_http(&http_server, "/readyz") {
-                Ok(b) => b.trim().to_string(),
-                Err(e) => format!("FAILED ({})", e),
+            let readyz = match probe_cp.request_raw("GET", "/readyz", None) {
+                Ok(r) => String::from_utf8_lossy(&r.body).trim().to_string(),
+                Err(e) => format!("FAILED ({e})"),
             };
             if out_fmt != OutputFormat::Table {
                 let mut m = BTreeMap::new();
                 m.insert("http_server".to_string(), ConfigValue::String(http_server));
                 m.insert("healthz".to_string(), ConfigValue::String(healthz));
                 m.insert("readyz".to_string(), ConfigValue::String(readyz));
-                print_config_value_formatted(
-                    &ConfigValue::Object(m),
-                    out_fmt,
-                    Some("healthz"),
-                );
+                print_config_value_formatted(&ConfigValue::Object(m), out_fmt, Some("healthz"));
             } else {
                 let mut kv = KeyValueList::new();
                 kv.add("/healthz", healthz);
                 kv.add("/readyz", readyz);
-                print_kv_section(&format!("Axon Broker Probes (http://{})", http_server), &kv);
+                print_kv_section(
+                    &format!(
+                        "Axon Broker Probes ({})",
+                        normalize_http_base_url(&http_server)
+                    ),
+                    &kv,
+                );
             }
             return Ok(());
         }
 
         "metrics" => {
+            let cp = build_control_plane_client(
+                &http_server,
+                Some(&token),
+                tenant.as_deref(),
+                tls_insecure,
+                ca_cert.as_deref(),
+            );
             if out_fmt == OutputFormat::Table {
                 println!(
-                    "Fetching Prometheus metrics from http://{}/metrics...",
-                    http_server
+                    "Fetching Prometheus metrics from {}/metrics...",
+                    cp.base_url()
                 );
             }
-            let metrics = query_http_auth(&http_server, "/metrics", Some(&token))?;
+            let metrics = cp.get_text("/metrics")?;
             println!("{}", metrics);
+            return Ok(());
+        }
+
+        "drain" => {
+            let cp = build_control_plane_client(
+                &http_server,
+                Some(&token),
+                tenant.as_deref(),
+                tls_insecure,
+                ca_cert.as_deref(),
+            );
+            let resp = cp.request_raw("POST", "/admin/drain", None)?;
+            if !resp.is_success() {
+                return Err(extract_error_message(&resp).into());
+            }
+            let status_txt = String::from_utf8_lossy(&resp.body).trim().to_string();
+            if out_fmt != OutputFormat::Table {
+                let mut m = BTreeMap::new();
+                m.insert("status".to_string(), ConfigValue::String(status_txt));
+                print_config_value_formatted(&ConfigValue::Object(m), out_fmt, Some("status"));
+            } else {
+                println!("{status_txt}");
+            }
             return Ok(());
         }
 
         _ => {}
     }
 
-    let mut client = SimpleClient::connect(&server, &token, tenant.as_deref())?;
+    let cp = build_control_plane_client(
+        &http_server,
+        Some(&token),
+        tenant.as_deref(),
+        tls_insecure,
+        ca_cert.as_deref(),
+    );
 
     match cmd {
-        "install" | "service" | "backup" | "backups" | "restore" | "uninstall" | "health"
-        | "metrics" => unreachable!(),
-
         "status" => {
-            let req = json_codec::to_vec(&json!({ "action": "cluster_status" }));
-            let resp = client.request(StandardOpcode::Admin, req)?;
-            let status: ConfigValue = json_codec::from_slice(&resp.payload)?;
+            let status: ConfigValue = match cp.get_json("/api/cluster") {
+                Ok(v) => v,
+                Err(_) => {
+                    let mut client = SimpleClient::connect(&server, &token, tenant.as_deref())?;
+                    let req = json_codec::to_vec(&json!({ "action": "cluster_status" }));
+                    let resp = client.request(StandardOpcode::Admin, req)?;
+                    json_codec::from_slice(&resp.payload)?
+                }
+            };
             print_value_with_format("Axon Cluster Status", &status, out_fmt);
+            return Ok(());
         }
 
         "queue" => {
             let action = args.positional(0).unwrap_or("list");
             match action {
-                "list" => match query_http_auth(&http_server, "/api/queues", Some(&token)) {
-                    Ok(body) => {
-                        if let Ok(v) = json_codec::from_str::<ConfigValue>(&body) {
-                            print_value_with_format("Queues", &v, out_fmt);
-                        } else {
-                            println!("{}", body);
-                        }
-                    }
+                "list" => match cp.get_json::<ConfigValue>("/api/queues") {
+                    Ok(v) => print_value_with_format("Queues", &v, out_fmt),
                     Err(_) => {
+                        let mut client = SimpleClient::connect(&server, &token, tenant.as_deref())?;
                         let req = json_codec::to_vec(&json!({ "action": "cluster_status" }));
                         let resp = client.request(StandardOpcode::Admin, req)?;
                         let status: ConfigValue = json_codec::from_slice(&resp.payload)?;
@@ -1590,43 +1636,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(p) = partitions {
                         req_val["partitions"] = ConfigValue::Integer(p as i64);
                     }
-                    let resp = client
-                        .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
-                    println!("Queue created: {}", String::from_utf8_lossy(&resp.payload));
+                    match cp.post_json::<ConfigValue, ConfigValue>("/api/queues", &req_val) {
+                        Ok(res) => println!("Queue created: {}", json_codec::to_string(&res)),
+                        Err(_) => {
+                            let mut client =
+                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
+                            let resp = client
+                                .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
+                            println!("Queue created: {}", String::from_utf8_lossy(&resp.payload));
+                        }
+                    }
                 }
                 "delete" => {
                     let name = args.positional(1).unwrap_or_default();
-                    let req = json_codec::to_vec(&json!({
-                        "action": "delete_queue",
-                        "name": name
-                    }));
-                    let resp = client.request(StandardOpcode::Admin, req)?;
-                    println!("Queue deleted: {}", String::from_utf8_lossy(&resp.payload));
+                    let body = json!({ "name": name });
+                    match cp.delete_json_with_body::<ConfigValue, ConfigValue>("/api/queues", &body)
+                    {
+                        Ok(res) => println!("Queue deleted: {}", json_codec::to_string(&res)),
+                        Err(_) => {
+                            let mut client =
+                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
+                            let req = json_codec::to_vec(&json!({
+                                "action": "delete_queue",
+                                "name": name
+                            }));
+                            let resp = client.request(StandardOpcode::Admin, req)?;
+                            println!("Queue deleted: {}", String::from_utf8_lossy(&resp.payload));
+                        }
+                    }
+                }
+                "purge" => {
+                    let name = args.positional(1).unwrap_or_default();
+                    let body = json!({ "name": name });
+                    match cp.post_json::<ConfigValue, ConfigValue>("/admin/dlq/purge", &body) {
+                        Ok(res) => println!("Queue purged: {}", json_codec::to_string(&res)),
+                        Err(_) => {
+                            let mut client =
+                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
+                            let req = json_codec::to_vec(&json!({
+                                "action": "purge_queue",
+                                "name": name
+                            }));
+                            let resp = client.request(StandardOpcode::Admin, req)?;
+                            println!("Queue purged: {}", String::from_utf8_lossy(&resp.payload));
+                        }
+                    }
                 }
                 other => {
-                    eprintln!("Unknown queue action: {other}. Expected: list, create, delete");
+                    eprintln!(
+                        "Unknown queue action: {other}. Expected: list, create, delete, purge"
+                    );
                 }
             }
+            return Ok(());
         }
 
         "tenant" => {
             let action = args.positional(0).unwrap_or("list");
             match action {
                 "list" => {
-                    let body = query_http_auth(&http_server, "/api/tenants", Some(&token))?;
-                    if let Ok(v) = json_codec::from_str::<ConfigValue>(&body) {
-                        print_value_with_format("Tenants & Quotas", &v, out_fmt);
-                    } else {
-                        println!("{}", body);
-                    }
+                    let v: ConfigValue = cp.get_json("/api/tenants")?;
+                    print_value_with_format("Tenants & Quotas", &v, out_fmt);
                 }
                 "list-acl" | "list_acl" | "listacl" => {
-                    let body = query_http_auth(&http_server, "/api/roles", Some(&token))?;
-                    if let Ok(v) = json_codec::from_str::<ConfigValue>(&body) {
-                        print_value_with_format("ACL Rules & Roles", &v, out_fmt);
-                    } else {
-                        println!("{}", body);
-                    }
+                    let v: ConfigValue = cp.get_json("/api/roles")?;
+                    print_value_with_format("ACL Rules & Roles", &v, out_fmt);
                 }
                 "set-quota" | "set_quota" => {
                     let tenant_name = args.positional(1).unwrap_or("default");
@@ -1640,7 +1714,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .get_u64("max-rate")
                         .or_else(|| args.get_u64("max_rate"));
 
-                    let req = json_codec::to_vec(&json!({
+                    let req_val = json!({
                         "action": "set_tenant_quotas",
                         "tenant_id": tenant_name,
                         "quotas": {
@@ -1650,12 +1724,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "max_connections": max_connections.unwrap_or(100) as i64,
                             "max_inflight_leases": 500i64
                         }
-                    }));
-                    let resp = client.request(StandardOpcode::Admin, req)?;
-                    println!(
-                        "Tenant quotas updated: {}",
-                        String::from_utf8_lossy(&resp.payload)
-                    );
+                    });
+                    match cp.post_json::<ConfigValue, ConfigValue>("/api/tenants", &req_val) {
+                        Ok(res) => {
+                            println!("Tenant quotas updated: {}", json_codec::to_string(&res))
+                        }
+                        Err(_) => {
+                            let mut client =
+                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
+                            let resp = client
+                                .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
+                            println!(
+                                "Tenant quotas updated: {}",
+                                String::from_utf8_lossy(&resp.payload)
+                            );
+                        }
+                    }
                 }
                 "set-acl" | "set_acl" => {
                     let tenant_name = args.positional(1).unwrap_or("default");
@@ -1667,47 +1751,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     let pattern = args.get_flag(&["pattern"]).unwrap_or("*");
 
-                    let req = json_codec::to_vec(&json!({
+                    let req_val = json!({
                         "action": "set_acl",
                         "tenant_id": tenant_name,
                         "role": role,
                         "permissions": permissions,
                         "pattern": pattern
-                    }));
-                    let resp = client.request(StandardOpcode::Admin, req)?;
-                    println!(
-                        "Tenant ACL updated: {}",
-                        String::from_utf8_lossy(&resp.payload)
-                    );
+                    });
+                    match cp.post_json::<ConfigValue, ConfigValue>("/api/roles", &req_val) {
+                        Ok(res) => println!("Tenant ACL updated: {}", json_codec::to_string(&res)),
+                        Err(_) => {
+                            let mut client =
+                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
+                            let resp = client
+                                .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
+                            println!(
+                                "Tenant ACL updated: {}",
+                                String::from_utf8_lossy(&resp.payload)
+                            );
+                        }
+                    }
                 }
                 "delete-acl" | "delete_acl" => {
                     let tenant_name = args.positional(1).unwrap_or("default");
-                    let req = json_codec::to_vec(&json!({
+                    let req_val = json!({
                         "action": "delete_tenant_acl",
                         "tenant_id": tenant_name
-                    }));
-                    let resp = client.request(StandardOpcode::Admin, req)?;
-                    println!(
-                        "Tenant ACL deleted: {}",
-                        String::from_utf8_lossy(&resp.payload)
-                    );
+                    });
+                    match cp
+                        .delete_json_with_body::<ConfigValue, ConfigValue>("/api/roles", &req_val)
+                    {
+                        Ok(res) => println!("Tenant ACL deleted: {}", json_codec::to_string(&res)),
+                        Err(_) => {
+                            let mut client =
+                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
+                            let resp = client
+                                .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
+                            println!(
+                                "Tenant ACL deleted: {}",
+                                String::from_utf8_lossy(&resp.payload)
+                            );
+                        }
+                    }
                 }
                 other => {
                     eprintln!("Unknown tenant action: {other}");
                 }
             }
+            return Ok(());
         }
 
         "apikey" | "api-key" => {
             let action = args.positional(0).unwrap_or("list");
             match action {
                 "list" => {
-                    let body = query_http_auth(&http_server, "/api/apikeys", Some(&token))?;
-                    if let Ok(v) = json_codec::from_str::<ConfigValue>(&body) {
-                        print_value_with_format("API Keys", &v, out_fmt);
-                    } else {
-                        println!("{}", body);
-                    }
+                    let v: ConfigValue = cp.get_json("/api/apikeys")?;
+                    print_value_with_format("API Keys", &v, out_fmt);
                 }
                 "create" => {
                     let name = args
@@ -1726,15 +1825,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         })
                         .unwrap_or_default();
 
-                    let req = json_codec::to_vec(&json!({
+                    let req_val = json!({
                         "action": "create_api_key",
                         "name": name,
                         "tenant_id": target_tenant,
                         "role": role,
                         "permissions": permissions
-                    }));
-                    let resp = client.request(StandardOpcode::Admin, req)?;
-                    let v: ConfigValue = json_codec::from_slice(&resp.payload)?;
+                    });
+                    let v: ConfigValue = match cp.post_json("/api/apikeys", &req_val) {
+                        Ok(res) => res,
+                        Err(_) => {
+                            let mut client =
+                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
+                            let resp = client
+                                .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
+                            json_codec::from_slice(&resp.payload)?
+                        }
+                    };
                     print_value_with_format("Created API Key", &v, out_fmt);
                 }
                 "revoke" | "delete" | "remove" => {
@@ -1749,29 +1856,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(ref t) = tenant {
                         req_val["tenant_id"] = ConfigValue::String(t.clone());
                     }
-                    let resp = client
-                        .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
-                    println!(
-                        "API key revoked: {}",
-                        String::from_utf8_lossy(&resp.payload)
-                    );
+                    match cp
+                        .delete_json_with_body::<ConfigValue, ConfigValue>("/api/apikeys", &req_val)
+                    {
+                        Ok(res) => println!("API key revoked: {}", json_codec::to_string(&res)),
+                        Err(_) => {
+                            let mut client =
+                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
+                            let resp = client
+                                .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
+                            println!(
+                                "API key revoked: {}",
+                                String::from_utf8_lossy(&resp.payload)
+                            );
+                        }
+                    }
                 }
                 other => {
                     eprintln!("Unknown apikey action: {other}. Expected: list, create, revoke");
                 }
             }
+            return Ok(());
         }
 
         "user" | "users" => {
             let action = args.positional(0).unwrap_or("list");
             match action {
                 "list" => {
-                    let body = query_http_auth(&http_server, "/api/users", Some(&token))?;
-                    if let Ok(v) = json_codec::from_str::<ConfigValue>(&body) {
-                        print_value_with_format("Users", &v, out_fmt);
-                    } else {
-                        println!("{}", body);
-                    }
+                    let v: ConfigValue = cp.get_json("/api/users")?;
+                    print_value_with_format("Users", &v, out_fmt);
                 }
                 "create" => {
                     let name = args
@@ -1794,19 +1907,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         })
                         .unwrap_or_default();
 
-                    let req = json_codec::to_vec(&json!({
+                    let req_val = json!({
                         "action": "create_user",
                         "name": name,
                         "password": password,
                         "tenant_id": target_tenant,
                         "role": role,
                         "permissions": permissions
-                    }));
-                    let resp = client.request(StandardOpcode::Admin, req)?;
-                    println!(
-                        "User created: {}",
-                        String::from_utf8_lossy(&resp.payload)
-                    );
+                    });
+                    match cp.post_json::<ConfigValue, ConfigValue>("/api/users", &req_val) {
+                        Ok(res) => println!("User created: {}", json_codec::to_string(&res)),
+                        Err(_) => {
+                            let mut client =
+                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
+                            let resp = client
+                                .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
+                            println!("User created: {}", String::from_utf8_lossy(&resp.payload));
+                        }
+                    }
                 }
                 "remove" | "delete" => {
                     let name = args
@@ -1820,18 +1938,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(ref t) = tenant {
                         req_val["tenant_id"] = ConfigValue::String(t.clone());
                     }
-                    let resp = client
-                        .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
-                    println!(
-                        "User removed: {}",
-                        String::from_utf8_lossy(&resp.payload)
-                    );
+                    match cp
+                        .delete_json_with_body::<ConfigValue, ConfigValue>("/api/users", &req_val)
+                    {
+                        Ok(res) => println!("User removed: {}", json_codec::to_string(&res)),
+                        Err(_) => {
+                            let mut client =
+                                SimpleClient::connect(&server, &token, tenant.as_deref())?;
+                            let resp = client
+                                .request(StandardOpcode::Admin, json_codec::to_vec(&req_val))?;
+                            println!("User removed: {}", String::from_utf8_lossy(&resp.payload));
+                        }
+                    }
                 }
                 other => {
                     eprintln!("Unknown user action: {other}. Expected: list, create, remove");
                 }
             }
+            return Ok(());
         }
+
+        _ => {}
+    }
+
+    let mut client = SimpleClient::connect(&server, &token, tenant.as_deref())?;
+
+    match cmd {
+        "install" | "service" | "backup" | "backups" | "restore" | "uninstall" | "health"
+        | "metrics" | "drain" | "status" | "queue" | "tenant" | "apikey" | "api-key" | "user"
+        | "users" => unreachable!(),
 
         "pubsub" => {
             let action = args.positional(0).unwrap_or("pub");
@@ -1976,10 +2111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         "backoff_ms": backoff as i64
                                     }));
                                     let _ = client.request(StandardOpcode::Nack, nack_req)?;
-                                    println!(
-                                        "NACKed Job #{} with backoff {}ms",
-                                        msg_id, backoff
-                                    );
+                                    println!("NACKed Job #{} with backoff {}ms", msg_id, backoff);
                                 }
                             }
                         }
@@ -2007,8 +2139,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(k) = key {
                         req_val["key"] = ConfigValue::String(k);
                     }
-                    let resp = client
-                        .request(StandardOpcode::Publish, json_codec::to_vec(&req_val))?;
+                    let resp =
+                        client.request(StandardOpcode::Publish, json_codec::to_vec(&req_val))?;
                     println!(
                         "Appended to stream: {}",
                         String::from_utf8_lossy(&resp.payload)
@@ -2079,51 +2211,76 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "replay" => {
                     let dlq_queue = args.positional(1).unwrap_or("dlq");
                     let target_queue = args.positional(2).unwrap_or("jobs");
+                    let body = json!({
+                        "dlq_name": dlq_queue,
+                        "target_queue": target_queue
+                    });
+                    if let Ok(res) =
+                        cp.post_json::<ConfigValue, ConfigValue>("/admin/dlq/replay", &body)
+                    {
+                        println!("DLQ replay: {}", json_codec::to_string(&res));
+                    } else {
+                        println!(
+                            "Replaying messages from {} to {}...",
+                            dlq_queue, target_queue
+                        );
+                        let sub_req = json_codec::to_vec(&json!({
+                            "queue": dlq_queue,
+                            "pattern": ""
+                        }));
+                        let _ = client.request(StandardOpcode::Subscribe, sub_req)?;
 
-                    println!(
-                        "Replaying messages from {} to {}...",
-                        dlq_queue, target_queue
-                    );
-                    let sub_req = json_codec::to_vec(&json!({
-                        "queue": dlq_queue,
-                        "pattern": ""
-                    }));
-                    let _ = client.request(StandardOpcode::Subscribe, sub_req)?;
+                        let mut replayed = 0;
+                        while let Ok(f) = client.read_frame_timeout(Duration::from_millis(800)) {
+                            if f.opcode == StandardOpcode::Deliver && f.payload.len() >= 10 {
+                                let q_len =
+                                    u16::from_be_bytes([f.payload[0], f.payload[1]]) as usize;
+                                let m_start = 2 + q_len;
+                                if f.payload.len() >= m_start + 8 {
+                                    let msg_id = u64::from_be_bytes(
+                                        f.payload[m_start..m_start + 8].try_into().unwrap(),
+                                    );
+                                    let msg_body = &f.payload[m_start + 8..];
 
-                    let mut replayed = 0;
-                    while let Ok(f) = client.read_frame_timeout(Duration::from_millis(800)) {
-                        if f.opcode == StandardOpcode::Deliver && f.payload.len() >= 10 {
-                            let q_len = u16::from_be_bytes([f.payload[0], f.payload[1]]) as usize;
-                            let m_start = 2 + q_len;
-                            if f.payload.len() >= m_start + 8 {
-                                let msg_id = u64::from_be_bytes(
-                                    f.payload[m_start..m_start + 8].try_into().unwrap(),
-                                );
-                                let body = &f.payload[m_start + 8..];
+                                    let pub_req = json_codec::to_vec(&json!({
+                                        "queue": target_queue,
+                                        "payload": String::from_utf8_lossy(msg_body).to_string()
+                                    }));
+                                    let _ = client.request(StandardOpcode::Publish, pub_req)?;
 
-                                let pub_req = json_codec::to_vec(&json!({
-                                    "queue": target_queue,
-                                    "payload": String::from_utf8_lossy(body).to_string()
-                                }));
-                                let _ = client.request(StandardOpcode::Publish, pub_req)?;
-
-                                let ack_req = json_codec::to_vec(&json!({
-                                    "queue": dlq_queue,
-                                    "message_id": msg_id as i64
-                                }));
-                                let _ = client.request(StandardOpcode::Ack, ack_req)?;
-                                replayed += 1;
+                                    let ack_req = json_codec::to_vec(&json!({
+                                        "queue": dlq_queue,
+                                        "message_id": msg_id as i64
+                                    }));
+                                    let _ = client.request(StandardOpcode::Ack, ack_req)?;
+                                    replayed += 1;
+                                }
+                            } else {
+                                break;
                             }
-                        } else {
-                            break;
+                        }
+                        println!(
+                            "Successfully replayed {} messages from {} to {}",
+                            replayed, dlq_queue, target_queue
+                        );
+                    }
+                }
+                "purge" => {
+                    let dlq_queue = args.positional(1).unwrap_or("dlq");
+                    let body = json!({ "name": dlq_queue });
+                    match cp.post_json::<ConfigValue, ConfigValue>("/admin/dlq/purge", &body) {
+                        Ok(res) => println!("DLQ purged: {}", json_codec::to_string(&res)),
+                        Err(_) => {
+                            let req = json_codec::to_vec(&json!({
+                                "action": "purge_queue",
+                                "name": dlq_queue
+                            }));
+                            let resp = client.request(StandardOpcode::Admin, req)?;
+                            println!("DLQ purged: {}", String::from_utf8_lossy(&resp.payload));
                         }
                     }
-                    println!(
-                        "Successfully replayed {} messages from {} to {}",
-                        replayed, dlq_queue, target_queue
-                    );
                 }
-                other => eprintln!("Unknown dlq action: {other}"),
+                other => eprintln!("Unknown dlq action: {other}. Expected: inspect, replay, purge"),
             }
         }
 
@@ -2188,11 +2345,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "status".to_string(),
                     ConfigValue::String("SUCCESS".to_string()),
                 );
-                print_config_value_formatted(
-                    &ConfigValue::Object(m),
-                    out_fmt,
-                    Some("status"),
-                );
+                print_config_value_formatted(&ConfigValue::Object(m), out_fmt, Some("status"));
             } else {
                 println!();
                 println!();

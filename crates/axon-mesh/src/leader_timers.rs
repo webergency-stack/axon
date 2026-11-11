@@ -16,7 +16,11 @@ impl LeaderTimerLoop {
         }
     }
 
-    pub fn start(&self, raft: webergency_stack_core::consensus::Raft<MeshTypeConfig>, interval_ms: u64) {
+    pub fn start(
+        &self,
+        raft: webergency_stack_core::consensus::Raft<MeshTypeConfig>,
+        interval_ms: u64,
+    ) {
         let running = self.running.clone();
         running.store(true, Ordering::SeqCst);
 

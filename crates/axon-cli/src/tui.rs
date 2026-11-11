@@ -17,7 +17,7 @@ use webergency_stack_core::cli::tui::{
 use webergency_stack_core::codec::{ConfigValue, json as json_codec};
 use webergency_stack_core::json;
 
-use crate::{SimpleClient, StandardOpcode, query_http, query_http_auth};
+use crate::{SimpleClient, StandardOpcode, build_control_plane_client};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AxonView {
@@ -483,7 +483,11 @@ impl AxonTuiApp {
                     1 => a.queue_type.cmp(&b.queue_type),
                     2 => a.messages.cmp(&b.messages),
                     3 => a.partitions.unwrap_or(0).cmp(&b.partitions.unwrap_or(0)),
-                    4 => a.dlq.as_deref().unwrap_or("").cmp(b.dlq.as_deref().unwrap_or("")),
+                    4 => a
+                        .dlq
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(b.dlq.as_deref().unwrap_or("")),
                     _ => a.overflow.cmp(&b.overflow),
                 };
                 if self.queues_vp.sort_dir == SortDirection::Desc {
@@ -520,7 +524,11 @@ impl AxonTuiApp {
                     0 => a.name.cmp(&b.name),
                     1 => a.queue_type.cmp(&b.queue_type),
                     2 => a.messages.cmp(&b.messages),
-                    _ => a.dlq.as_deref().unwrap_or("").cmp(b.dlq.as_deref().unwrap_or("")),
+                    _ => a
+                        .dlq
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(b.dlq.as_deref().unwrap_or("")),
                 };
                 if self.work_dlq_vp.sort_dir == SortDirection::Desc {
                     ord.reverse()
@@ -1247,9 +1255,7 @@ impl AxonTuiApp {
                 let tenant_id = form.get_value("tenant_id").unwrap_or_default();
                 let role = form.get_value("role").unwrap_or_default();
                 let permissions = split_csv(&form.get_value("permissions").unwrap_or_default());
-                let pattern = form
-                    .get_value("pattern")
-                    .unwrap_or_else(|| "*".to_string());
+                let pattern = form.get_value("pattern").unwrap_or_else(|| "*".to_string());
                 self.send_worker(WorkerCommand::AddAclRule {
                     tenant_id,
                     role,
@@ -1402,10 +1408,7 @@ impl AxonTuiApp {
             .collect();
 
         let status_badge = if self.snapshot.connected {
-            format!(
-                "\x1b[1;32m● ONLINE\x1b[0m \x1b[90m({})\x1b[0m",
-                self.server
-            )
+            format!("\x1b[1;32m● ONLINE\x1b[0m \x1b[90m({})\x1b[0m", self.server)
         } else {
             format!(
                 "\x1b[1;31m○ OFFLINE\x1b[0m \x1b[90m({})\x1b[0m",
@@ -1605,7 +1608,11 @@ impl AxonTuiApp {
 
         inspector_lines.push(InteractiveLine::plain(""));
         inspector_lines.push(build_action_buttons_line(&[
-            ("[n] Create Queue", "\x1b[1;32m", AxonAction::OpenCreateQueueForm),
+            (
+                "[n] Create Queue",
+                "\x1b[1;32m",
+                AxonAction::OpenCreateQueueForm,
+            ),
             ("[p] Publish", "\x1b[1;36m", AxonAction::OpenPublishForm),
             ("[d] Delete", "\x1b[1;31m", AxonAction::ConfirmDeleteQueue),
         ]));
@@ -1747,8 +1754,16 @@ impl AxonTuiApp {
 
         right_lines.push(InteractiveLine::plain(""));
         right_lines.push(build_action_buttons_line(&[
-            ("[r] Replay DLQ", "\x1b[1;33m", AxonAction::OpenReplayDlqForm),
-            ("[c] Claim Task", "\x1b[1;32m", AxonAction::ClaimWorkQueueTask),
+            (
+                "[r] Replay DLQ",
+                "\x1b[1;33m",
+                AxonAction::OpenReplayDlqForm,
+            ),
+            (
+                "[c] Claim Task",
+                "\x1b[1;32m",
+                AxonAction::ClaimWorkQueueTask,
+            ),
             ("[p] Enqueue Job", "\x1b[1;36m", AxonAction::OpenPublishForm),
         ]));
         right_lines.push(InteractiveLine::plain(""));
@@ -2583,7 +2598,10 @@ impl TuiApplication for AxonTuiApp {
                         ActiveModal::Help => {
                             if !matches!(
                                 ke.code,
-                                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?') | KeyCode::Char('q')
+                                KeyCode::Esc
+                                    | KeyCode::Enter
+                                    | KeyCode::Char('?')
+                                    | KeyCode::Char('q')
                             ) {
                                 self.modal = Some(ActiveModal::Help);
                             }
@@ -2605,30 +2623,28 @@ impl TuiApplication for AxonTuiApp {
                             target,
                             prompt,
                             mut yes_selected,
-                        } => {
-                            match handle_confirm_key(ke.code, &mut yes_selected) {
-                                ConfirmResult::Yes => {
-                                    self.modal = Some(ActiveModal::Confirm {
-                                        kind,
-                                        title,
-                                        target,
-                                        prompt,
-                                        yes_selected,
-                                    });
-                                    return self.execute_action(AxonAction::ConfirmYes);
-                                }
-                                ConfirmResult::Dismiss => {}
-                                ConfirmResult::None => {
-                                    self.modal = Some(ActiveModal::Confirm {
-                                        kind,
-                                        title,
-                                        target,
-                                        prompt,
-                                        yes_selected,
-                                    });
-                                }
+                        } => match handle_confirm_key(ke.code, &mut yes_selected) {
+                            ConfirmResult::Yes => {
+                                self.modal = Some(ActiveModal::Confirm {
+                                    kind,
+                                    title,
+                                    target,
+                                    prompt,
+                                    yes_selected,
+                                });
+                                return self.execute_action(AxonAction::ConfirmYes);
                             }
-                        }
+                            ConfirmResult::Dismiss => {}
+                            ConfirmResult::None => {
+                                self.modal = Some(ActiveModal::Confirm {
+                                    kind,
+                                    title,
+                                    target,
+                                    prompt,
+                                    yes_selected,
+                                });
+                            }
+                        },
                         ActiveModal::Form { kind, mut form } => {
                             let res = handle_key_form_generic(&mut form, ke.code, |f| {
                                 if f.validate() {
@@ -2897,9 +2913,7 @@ fn split_csv(input: &str) -> Vec<String> {
         .collect()
 }
 
-fn build_action_buttons_line(
-    buttons: &[(&str, &str, AxonAction)],
-) -> InteractiveLine<AxonAction> {
+fn build_action_buttons_line(buttons: &[(&str, &str, AxonAction)]) -> InteractiveLine<AxonAction> {
     let mut text = String::from(" ");
     let mut cursor_x = 1usize;
     let mut spans = Vec::new();
@@ -2925,12 +2939,7 @@ fn worker_loop(
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCommand::Refresh => {
-                let snap = fetch_broker_snapshot(
-                    &server,
-                    &http_server,
-                    &token,
-                    tenant.as_deref(),
-                );
+                let snap = fetch_broker_snapshot(&server, &http_server, &token, tenant.as_deref());
                 let _ = ev_tx.send(WorkerEvent::Snapshot(Box::new(snap)));
             }
             WorkerCommand::UpdateConfig {
@@ -2943,28 +2952,14 @@ fn worker_loop(
                 http_server = h;
                 token = t;
                 tenant = tn;
-                let snap = fetch_broker_snapshot(
-                    &server,
-                    &http_server,
-                    &token,
-                    tenant.as_deref(),
-                );
+                let snap = fetch_broker_snapshot(&server, &http_server, &token, tenant.as_deref());
                 let _ = ev_tx.send(WorkerEvent::Snapshot(Box::new(snap)));
             }
             other => {
-                let ev = execute_worker_command(
-                    &server,
-                    &token,
-                    tenant.as_deref(),
-                    other,
-                );
+                let ev =
+                    execute_worker_command(&server, &http_server, &token, tenant.as_deref(), other);
                 let _ = ev_tx.send(ev);
-                let snap = fetch_broker_snapshot(
-                    &server,
-                    &http_server,
-                    &token,
-                    tenant.as_deref(),
-                );
+                let snap = fetch_broker_snapshot(&server, &http_server, &token, tenant.as_deref());
                 let _ = ev_tx.send(WorkerEvent::Snapshot(Box::new(snap)));
             }
         }
@@ -2973,20 +2968,18 @@ fn worker_loop(
 
 fn execute_worker_command(
     server: &str,
+    http_server: &str,
     token: &str,
     tenant: Option<&str>,
     cmd: WorkerCommand,
 ) -> WorkerEvent {
-    let mut client = match SimpleClient::connect(server, token, tenant) {
-        Ok(c) => c,
-        Err(e) => {
-            return WorkerEvent::ActionResult {
-                success: false,
-                message: format!("Connection error: {}", e),
-                created_token: None,
-                claimed_task: None,
-            };
-        }
+    let cp = build_control_plane_client(http_server, Some(token), tenant, false, None);
+    let tcp_admin = |req_val: &ConfigValue| -> Result<Vec<u8>, String> {
+        let mut client = SimpleClient::connect(server, token, tenant).map_err(|e| e.to_string())?;
+        let resp = client
+            .request(StandardOpcode::Admin, json_codec::to_vec(req_val))
+            .map_err(|e| e.to_string())?;
+        Ok(resp.payload)
     };
 
     match cmd {
@@ -3011,8 +3004,12 @@ fn execute_worker_command(
             if let Some(p) = partitions {
                 req_val["partitions"] = ConfigValue::Integer(p as i64);
             }
-            match client.request(StandardOpcode::Admin, json_codec::to_vec(&req_val)) {
-                Ok(_) => WorkerEvent::ActionResult {
+            let res = cp
+                .post_json::<ConfigValue, ConfigValue>("/api/queues", &req_val)
+                .map(|_| ())
+                .or_else(|_| tcp_admin(&req_val).map(|_| ()));
+            match res {
+                Ok(()) => WorkerEvent::ActionResult {
                     success: true,
                     message: format!("Created queue '{}'", name),
                     created_token: None,
@@ -3031,8 +3028,12 @@ fn execute_worker_command(
                 "action": "delete_queue",
                 "name": name.clone()
             });
-            match client.request(StandardOpcode::Admin, json_codec::to_vec(&req_val)) {
-                Ok(_) => WorkerEvent::ActionResult {
+            let res = cp
+                .delete_json_with_body::<ConfigValue, ConfigValue>("/api/queues", &req_val)
+                .map(|_| ())
+                .or_else(|_| tcp_admin(&req_val).map(|_| ()));
+            match res {
+                Ok(()) => WorkerEvent::ActionResult {
                     success: true,
                     message: format!("Deleted queue '{}'", name),
                     created_token: None,
@@ -3052,6 +3053,17 @@ fn execute_worker_command(
             payload,
             retain,
         } => {
+            let mut client = match SimpleClient::connect(server, token, tenant) {
+                Ok(c) => c,
+                Err(e) => {
+                    return WorkerEvent::ActionResult {
+                        success: false,
+                        message: format!("Connection error: {}", e),
+                        created_token: None,
+                        claimed_task: None,
+                    };
+                }
+            };
             let req_val = json!({
                 "queue": queue.clone(),
                 "topic": topic,
@@ -3082,10 +3094,13 @@ fn execute_worker_command(
                 "dlq_name": dlq_queue.clone(),
                 "target_queue": target_queue.clone()
             });
-            match client.request(StandardOpcode::Admin, json_codec::to_vec(&req_val)) {
-                Ok(resp) => {
+            let res = cp
+                .post_json::<ConfigValue, ConfigValue>("/admin/dlq/replay", &req_val)
+                .map(|v| json_codec::to_string(&v))
+                .or_else(|_| tcp_admin(&req_val).map(|b| String::from_utf8_lossy(&b).to_string()));
+            match res {
+                Ok(detail) => {
                     let summary = format!("Replayed '{}' -> '{}'", dlq_queue, target_queue);
-                    let detail = String::from_utf8_lossy(&resp.payload).to_string();
                     WorkerEvent::ActionResult {
                         success: true,
                         message: summary.clone(),
@@ -3102,6 +3117,17 @@ fn execute_worker_command(
             }
         }
         WorkerCommand::ClaimTask { queue, auto_ack } => {
+            let mut client = match SimpleClient::connect(server, token, tenant) {
+                Ok(c) => c,
+                Err(e) => {
+                    return WorkerEvent::ActionResult {
+                        success: false,
+                        message: format!("Connection error: {}", e),
+                        created_token: None,
+                        claimed_task: None,
+                    };
+                }
+            };
             let sub_val = json!({
                 "queue": queue.clone(),
                 "pattern": ""
@@ -3129,8 +3155,8 @@ fn execute_worker_command(
                                 "queue": queue.clone(),
                                 "message_id": msg_id as i64
                             });
-                            let _ = client
-                                .request(StandardOpcode::Ack, json_codec::to_vec(&ack_val));
+                            let _ =
+                                client.request(StandardOpcode::Ack, json_codec::to_vec(&ack_val));
                         }
                         let summary = format!("Job #{} from '{}': {}", msg_id, queue, body);
                         WorkerEvent::ActionResult {
@@ -3173,8 +3199,12 @@ fn execute_worker_command(
                     "max_inflight_leases": 500i64
                 }
             });
-            match client.request(StandardOpcode::Admin, json_codec::to_vec(&req_val)) {
-                Ok(_) => WorkerEvent::ActionResult {
+            let res = cp
+                .post_json::<ConfigValue, ConfigValue>("/api/tenants", &req_val)
+                .map(|_| ())
+                .or_else(|_| tcp_admin(&req_val).map(|_| ()));
+            match res {
+                Ok(()) => WorkerEvent::ActionResult {
                     success: true,
                     message: format!("Updated quotas for tenant '{}'", tenant_id),
                     created_token: None,
@@ -3201,8 +3231,12 @@ fn execute_worker_command(
                 "permissions": permissions,
                 "pattern": pattern
             });
-            match client.request(StandardOpcode::Admin, json_codec::to_vec(&req_val)) {
-                Ok(_) => WorkerEvent::ActionResult {
+            let res = cp
+                .post_json::<ConfigValue, ConfigValue>("/api/roles", &req_val)
+                .map(|_| ())
+                .or_else(|_| tcp_admin(&req_val).map(|_| ()));
+            match res {
+                Ok(()) => WorkerEvent::ActionResult {
                     success: true,
                     message: format!("Added ACL rule for {}/{}", tenant_id, role),
                     created_token: None,
@@ -3221,8 +3255,12 @@ fn execute_worker_command(
                 "action": "delete_tenant_acl",
                 "tenant_id": tenant_id.clone()
             });
-            match client.request(StandardOpcode::Admin, json_codec::to_vec(&req_val)) {
-                Ok(_) => WorkerEvent::ActionResult {
+            let res = cp
+                .delete_json_with_body::<ConfigValue, ConfigValue>("/api/roles", &req_val)
+                .map(|_| ())
+                .or_else(|_| tcp_admin(&req_val).map(|_| ()));
+            match res {
+                Ok(()) => WorkerEvent::ActionResult {
                     success: true,
                     message: format!("Deleted ACLs for tenant '{}'", tenant_id),
                     created_token: None,
@@ -3249,12 +3287,16 @@ fn execute_worker_command(
                 "role": role,
                 "permissions": permissions
             });
-            match client.request(StandardOpcode::Admin, json_codec::to_vec(&req_val)) {
-                Ok(resp) => {
-                    let parsed = json_codec::from_slice::<ConfigValue>(&resp.payload).ok();
-                    let tok = parsed
-                        .as_ref()
-                        .and_then(|v| v["api_key"].as_str().map(|s| s.to_string()));
+            let res = cp
+                .post_json::<ConfigValue, ConfigValue>("/api/apikeys", &req_val)
+                .or_else(|_| {
+                    tcp_admin(&req_val).and_then(|b| {
+                        json_codec::from_slice::<ConfigValue>(&b).map_err(|e| e.to_string())
+                    })
+                });
+            match res {
+                Ok(parsed) => {
+                    let tok = parsed["api_key"].as_str().map(|s| s.to_string());
                     WorkerEvent::ActionResult {
                         success: true,
                         message: format!("Created API key '{}'", name),
@@ -3275,8 +3317,12 @@ fn execute_worker_command(
                 "action": "revoke_api_key",
                 "id_or_name": id_or_name.clone()
             });
-            match client.request(StandardOpcode::Admin, json_codec::to_vec(&req_val)) {
-                Ok(_) => WorkerEvent::ActionResult {
+            let res = cp
+                .delete_json_with_body::<ConfigValue, ConfigValue>("/api/apikeys", &req_val)
+                .map(|_| ())
+                .or_else(|_| tcp_admin(&req_val).map(|_| ()));
+            match res {
+                Ok(()) => WorkerEvent::ActionResult {
                     success: true,
                     message: format!("Revoked API key '{}'", id_or_name),
                     created_token: None,
@@ -3305,8 +3351,12 @@ fn execute_worker_command(
                 "role": role,
                 "permissions": permissions
             });
-            match client.request(StandardOpcode::Admin, json_codec::to_vec(&req_val)) {
-                Ok(_) => WorkerEvent::ActionResult {
+            let res = cp
+                .post_json::<ConfigValue, ConfigValue>("/api/users", &req_val)
+                .map(|_| ())
+                .or_else(|_| tcp_admin(&req_val).map(|_| ()));
+            match res {
+                Ok(()) => WorkerEvent::ActionResult {
                     success: true,
                     message: format!("Created user '{}'", name),
                     created_token: None,
@@ -3325,8 +3375,12 @@ fn execute_worker_command(
                 "action": "remove_user",
                 "name": name.clone()
             });
-            match client.request(StandardOpcode::Admin, json_codec::to_vec(&req_val)) {
-                Ok(_) => WorkerEvent::ActionResult {
+            let res = cp
+                .delete_json_with_body::<ConfigValue, ConfigValue>("/api/users", &req_val)
+                .map(|_| ())
+                .or_else(|_| tcp_admin(&req_val).map(|_| ()));
+            match res {
+                Ok(()) => WorkerEvent::ActionResult {
                     success: true,
                     message: format!("Removed user '{}'", name),
                     created_token: None,
@@ -3355,19 +3409,22 @@ pub fn fetch_broker_snapshot(
     token: &str,
     tenant: Option<&str>,
 ) -> BrokerSnapshot {
+    let probe_cp = build_control_plane_client(http_server, None, None, false, None);
+    let cp = build_control_plane_client(http_server, Some(token), tenant, false, None);
+
     let mut snap = BrokerSnapshot {
-        healthz: query_http(http_server, "/healthz")
-            .map(|s| s.trim().to_string())
+        healthz: probe_cp
+            .request_raw("GET", "/healthz", None)
+            .map(|r| String::from_utf8_lossy(&r.body).trim().to_string())
             .unwrap_or_else(|_| "UNREACHABLE".to_string()),
-        readyz: query_http(http_server, "/readyz")
-            .map(|s| s.trim().to_string())
+        readyz: probe_cp
+            .request_raw("GET", "/readyz", None)
+            .map(|r| String::from_utf8_lossy(&r.body).trim().to_string())
             .unwrap_or_else(|_| "UNREACHABLE".to_string()),
         ..Default::default()
     };
 
-    if let Ok(body) = query_http_auth(http_server, "/api/queues", Some(token))
-        && let Ok(ConfigValue::Array(arr)) = json_codec::from_str::<ConfigValue>(&body)
-    {
+    if let Ok(ConfigValue::Array(arr)) = cp.get_json::<ConfigValue>("/api/queues") {
         snap.connected = true;
         for item in arr {
             snap.queues.push(QueueSummary {
@@ -3380,14 +3437,15 @@ pub fn fetch_broker_snapshot(
                 messages: item["messages"].as_usize().unwrap_or(0),
                 partitions: item["partitions"].as_usize(),
                 dlq: item["dlq"].as_str().map(|s| s.to_string()),
-                overflow: item["overflow"].as_str().unwrap_or("DropOldest").to_string(),
+                overflow: item["overflow"]
+                    .as_str()
+                    .unwrap_or("DropOldest")
+                    .to_string(),
             });
         }
     }
 
-    if let Ok(body) = query_http_auth(http_server, "/api/tenants", Some(token))
-        && let Ok(val) = json_codec::from_str::<ConfigValue>(&body)
-    {
+    if let Ok(val) = cp.get_json::<ConfigValue>("/api/tenants") {
         snap.connected = true;
         let mut usage_map = std::collections::BTreeMap::new();
         if let Some(arr) = val["storage_usage"].as_array() {
@@ -3432,8 +3490,7 @@ pub fn fetch_broker_snapshot(
         });
     }
 
-    if let Ok(body) = query_http_auth(http_server, "/api/roles", Some(token))
-        && let Ok(val) = json_codec::from_str::<ConfigValue>(&body)
+    if let Ok(val) = cp.get_json::<ConfigValue>("/api/roles")
         && let Some(rules) = val["rules"].as_array()
     {
         for r in rules {
@@ -3454,9 +3511,7 @@ pub fn fetch_broker_snapshot(
         }
     }
 
-    if let Ok(body) = query_http_auth(http_server, "/api/apikeys", Some(token))
-        && let Ok(ConfigValue::Array(arr)) = json_codec::from_str::<ConfigValue>(&body)
-    {
+    if let Ok(ConfigValue::Array(arr)) = cp.get_json::<ConfigValue>("/api/apikeys") {
         for k in arr {
             let perms = k["permissions"]
                 .as_array()
@@ -3478,9 +3533,7 @@ pub fn fetch_broker_snapshot(
         }
     }
 
-    if let Ok(body) = query_http_auth(http_server, "/api/users", Some(token))
-        && let Ok(ConfigValue::Array(arr)) = json_codec::from_str::<ConfigValue>(&body)
-    {
+    if let Ok(ConfigValue::Array(arr)) = cp.get_json::<ConfigValue>("/api/users") {
         for u in arr {
             let perms = u["permissions"]
                 .as_array()
@@ -3502,37 +3555,38 @@ pub fn fetch_broker_snapshot(
         }
     }
 
-    if let Ok(mut client) = SimpleClient::connect(server, token, tenant) {
-        snap.connected = true;
+    let cluster_val = cp.get_json::<ConfigValue>("/api/cluster").ok().or_else(|| {
+        let mut client = SimpleClient::connect(server, token, tenant).ok()?;
         let req = json_codec::to_vec(&json!({ "action": "cluster_status" }));
-        if let Ok(resp) = client.request(StandardOpcode::Admin, req)
-            && let Ok(val) = json_codec::from_slice::<ConfigValue>(&resp.payload)
-        {
-            let info = if val.get("cluster_info").is_some() {
-                &val["cluster_info"]
-            } else {
-                &val
-            };
-            snap.node_id = info["node_id"].as_u64().unwrap_or(1);
-            snap.leader_id = info["leader"].as_u64();
-            if let Some(mem) = info["membership"].as_array() {
-                snap.membership = mem.iter().filter_map(|v| v.as_u64()).collect();
-            }
-            if let Some(ts) = info["total_shards"].as_usize() {
-                snap.total_shards = ts;
-            }
-            if let Some(shards) = info["shards"].as_array() {
-                for s in shards {
-                    let reps = s["replica_node_ids"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|v| v.as_u64()).collect())
-                        .unwrap_or_default();
-                    snap.shards.push(ShardSummary {
-                        shard_id: s["shard_id"].as_usize().unwrap_or(0),
-                        leader_node_id: s["leader_node_id"].as_u64().unwrap_or(1),
-                        replica_node_ids: reps,
-                    });
-                }
+        let resp = client.request(StandardOpcode::Admin, req).ok()?;
+        json_codec::from_slice::<ConfigValue>(&resp.payload).ok()
+    });
+    if let Some(val) = cluster_val {
+        snap.connected = true;
+        let info = if val.get("cluster_info").is_some() {
+            &val["cluster_info"]
+        } else {
+            &val
+        };
+        snap.node_id = info["node_id"].as_u64().unwrap_or(1);
+        snap.leader_id = info["leader"].as_u64();
+        if let Some(mem) = info["membership"].as_array() {
+            snap.membership = mem.iter().filter_map(|v| v.as_u64()).collect();
+        }
+        if let Some(ts) = info["total_shards"].as_usize() {
+            snap.total_shards = ts;
+        }
+        if let Some(shards) = info["shards"].as_array() {
+            for s in shards {
+                let reps = s["replica_node_ids"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_u64()).collect())
+                    .unwrap_or_default();
+                snap.shards.push(ShardSummary {
+                    shard_id: s["shard_id"].as_usize().unwrap_or(0),
+                    leader_node_id: s["leader_node_id"].as_u64().unwrap_or(1),
+                    replica_node_ids: reps,
+                });
             }
         }
     }
@@ -3677,21 +3731,42 @@ mod tests {
         let _ = app.render(120, 34);
 
         // 1. Open Help modal via '?'
-        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE)));
+        app.on_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('?'),
+            KeyModifiers::NONE,
+        )));
         let help_frame = strip_ansi(&app.render(120, 34));
         assert!(help_frame.contains("Keyboard & Mouse Shortcuts"));
         app.on_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         assert!(app.modal.is_none());
 
         // 2. Open Command Palette via ':' and filter for "Raft"
-        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE)));
+        app.on_event(Event::Key(KeyEvent::new(
+            KeyCode::Char(':'),
+            KeyModifiers::NONE,
+        )));
         let pal_frame = strip_ansi(&app.render(120, 34));
         assert!(pal_frame.contains("Axon Command Palette"));
-        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE)));
-        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)));
-        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE)));
-        app.on_event(Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE)));
-        app.on_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        app.on_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('R'),
+            KeyModifiers::NONE,
+        )));
+        app.on_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+        )));
+        app.on_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('f'),
+            KeyModifiers::NONE,
+        )));
+        app.on_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('t'),
+            KeyModifiers::NONE,
+        )));
+        app.on_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
         assert_eq!(app.view, AxonView::ClusterRaft);
 
         // 3. Open Create Queue form, test validation & submission

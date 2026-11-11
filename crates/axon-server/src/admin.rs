@@ -527,6 +527,46 @@ impl FromJson for ClusterInfo {
     }
 }
 
+struct AdminWriteResp(MeshResponse);
+
+impl AdminWriteResp {
+    fn response(&self) -> &MeshResponse {
+        &self.0
+    }
+}
+
+async fn admin_raft_write(
+    raft: &Raft<MeshTypeConfig>,
+    cmd: MeshCommand,
+) -> Result<AdminWriteResp, String> {
+    for attempt in 0..15 {
+        match raft.client_write(cmd.clone()).await {
+            Ok(resp) => return Ok(AdminWriteResp(resp.response().clone())),
+            Err(webergency_stack_core::consensus::error::RaftError::APIError(
+                webergency_stack_core::consensus::error::ClientWriteError::ForwardToLeader(f),
+            )) => {
+                if let Some(ref leader_node) = f.leader_node
+                    && let Ok(res) = axon_mesh::network::forward_raft_client_write_tcp(
+                        &leader_node.addr,
+                        "",
+                        cmd.clone(),
+                    )
+                    .await
+                {
+                    return Ok(AdminWriteResp(res));
+                }
+                if attempt < 14 {
+                    webergency_stack_core::rt::sleep(std::time::Duration::from_millis(35)).await;
+                    continue;
+                }
+                return Err(format!("ForwardToLeader(leader_id={:?})", f.leader_id));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("Leader unavailable".to_string())
+}
+
 pub async fn handle_admin_request(
     raft: &Raft<MeshTypeConfig>,
     req: AdminRequest,
@@ -551,7 +591,7 @@ pub async fn handle_admin_request(
                 dlq,
                 partitions,
             };
-            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            let resp = admin_raft_write(raft, cmd).await?;
             match resp.response() {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -567,7 +607,7 @@ pub async fn handle_admin_request(
         }
         AdminRequest::DeleteQueue { name } => {
             let cmd = MeshCommand::DeleteQueue { name };
-            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            let resp = admin_raft_write(raft, cmd).await?;
             match resp.response() {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -591,7 +631,7 @@ pub async fn handle_admin_request(
                 target_queue: target_queue.clone(),
                 limit: limit.unwrap_or(usize::MAX),
             };
-            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            let resp = admin_raft_write(raft, cmd).await?;
             match resp.response() {
                 MeshResponse::Replayed { count } => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -612,7 +652,7 @@ pub async fn handle_admin_request(
             let cmd = MeshCommand::PurgeQueue {
                 queue_name: name.clone(),
             };
-            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            let resp = admin_raft_write(raft, cmd).await?;
             match resp.response() {
                 MeshResponse::Purged { count } => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -721,7 +761,7 @@ pub async fn handle_admin_request(
                 permissions,
                 pattern,
             };
-            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            let resp = admin_raft_write(raft, cmd).await?;
             match resp.response() {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -737,7 +777,7 @@ pub async fn handle_admin_request(
         }
         AdminRequest::DeleteAcl { role } => {
             let cmd = MeshCommand::DeleteAcl { role };
-            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            let resp = admin_raft_write(raft, cmd).await?;
             match resp.response() {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -753,7 +793,7 @@ pub async fn handle_admin_request(
         }
         AdminRequest::DeleteTenantAcl { tenant_id } => {
             let cmd = MeshCommand::DeleteTenantAcl { tenant_id };
-            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            let resp = admin_raft_write(raft, cmd).await?;
             match resp.response() {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -769,7 +809,7 @@ pub async fn handle_admin_request(
         }
         AdminRequest::SetTenantQuotas { tenant_id, quotas } => {
             let cmd = MeshCommand::UpsertTenantQuotas { tenant_id, quotas };
-            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            let resp = admin_raft_write(raft, cmd).await?;
             match resp.response() {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -814,7 +854,7 @@ pub async fn handle_admin_request(
                 token_hash,
                 created_at_ms: now_ms,
             };
-            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            let resp = admin_raft_write(raft, cmd).await?;
             match resp.response() {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -840,7 +880,7 @@ pub async fn handle_admin_request(
                 id_or_name: id_or_name.clone(),
                 tenant_id,
             };
-            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            let resp = admin_raft_write(raft, cmd).await?;
             match resp.response() {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -874,7 +914,7 @@ pub async fn handle_admin_request(
                 password_hash,
                 created_at_ms: now_ms,
             };
-            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            let resp = admin_raft_write(raft, cmd).await?;
             match resp.response() {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),
@@ -893,7 +933,7 @@ pub async fn handle_admin_request(
                 name: name.clone(),
                 tenant_id,
             };
-            let resp = raft.client_write(cmd).await.map_err(|e| e.to_string())?;
+            let resp = admin_raft_write(raft, cmd).await?;
             match resp.response() {
                 MeshResponse::Ok => Ok(AdminResponse {
                     status: "ok".to_string(),

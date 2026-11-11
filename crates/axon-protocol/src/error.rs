@@ -39,7 +39,11 @@ impl fmt::Display for AxonCodecError {
                 expected, computed
             ),
             Self::FrameTooLarge { len, max } => {
-                write!(f, "Frame too large: {} bytes exceeds max allowed {}", len, max)
+                write!(
+                    f,
+                    "Frame too large: {} bytes exceeds max allowed {}",
+                    len, max
+                )
             }
             Self::PayloadTruncated(len) => write!(
                 f,

@@ -1,7 +1,8 @@
-use axon_protocol::bytes::Bytes;
-use axon_protocol::json::{CodecError, FromJson, ToJson, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use webergency_stack_core::codec::{Bytes, ConfigValue as Value, FromJson, ToJson};
+use webergency_stack_core::error::CodecError;
+use webergency_stack_core::json;
 
 use crate::processor::pubsub::{OverflowPolicy, PubSubProcessor};
 use crate::processor::stream::{MultiConsumerProcessor, StreamRecord, StreamSnapshot};
@@ -13,7 +14,9 @@ use crate::processor::work_queue::{
 pub enum QueueRouterError {
     QueueNotFound(String),
     QueueAlreadyExists(String),
-    CapacityReached { max: usize },
+    CapacityReached {
+        max: usize,
+    },
     TypeMismatch {
         expected: &'static str,
         found: &'static str,

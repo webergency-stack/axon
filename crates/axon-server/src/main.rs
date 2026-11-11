@@ -14,7 +14,6 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 
 async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-
     let args: Vec<String> = env::args().collect();
 
     // Check for flags
@@ -261,10 +260,9 @@ pattern = "*"
 
     let shutdown = webergency_stack_core::sys::ShutdownCoordinator::new();
     shutdown.install_signal_handlers();
-    let token = shutdown.subscribe();
-    while !token.is_shutting_down() {
-        webergency_stack_core::rt::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    shutdown.bridge_cancellation_token(server.cancel_token.clone());
+    let shutdown_token = shutdown.subscribe();
+    shutdown_token.wait_async().await;
     log::info!("Shutdown signal received. Shutting down Axon broker...");
 
     server.shutdown().await;

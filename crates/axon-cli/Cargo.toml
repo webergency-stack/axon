@@ -6,4 +6,4 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-webergency-stack-core = { workspace = true }
+webergency-stack-core = { workspace = true, features = ["cli", "tui", "storage", "sys"] }

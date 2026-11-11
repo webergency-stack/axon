@@ -1,7 +1,8 @@
-use axon_protocol::bytes::Bytes;
-use axon_protocol::json::{CodecError, FromJson, ToJson, Value, json};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use webergency_stack_core::codec::{Bytes, ConfigValue as Value, FromJson, ToJson};
+use webergency_stack_core::error::CodecError;
+use webergency_stack_core::json;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkItem {
@@ -583,11 +584,8 @@ impl ToJson for SingleConsumerSnapshot {
             .iter()
             .map(|(k, (w, deps))| json!([k, [w, deps]]))
             .collect();
-        let dependents_arr: Vec<Value> = self
-            .dependents
-            .iter()
-            .map(|(k, v)| json!([k, v]))
-            .collect();
+        let dependents_arr: Vec<Value> =
+            self.dependents.iter().map(|(k, v)| json!([k, v])).collect();
         json!({
             "ready": self.ready,
             "delayed": self.delayed,
@@ -652,7 +650,9 @@ impl FromJson for SingleConsumerSnapshot {
         if let Some(Value::Array(arr)) = val.get("waiting_deps") {
             for item in arr {
                 let Value::Array(pair) = item else {
-                    return Err(CodecError::message("expected [k, [w, deps]] in waiting_deps"));
+                    return Err(CodecError::message(
+                        "expected [k, [w, deps]] in waiting_deps",
+                    ));
                 };
                 if pair.len() != 2 {
                     return Err(CodecError::message("expected len 2 in waiting_deps"));
@@ -661,7 +661,9 @@ impl FromJson for SingleConsumerSnapshot {
                     return Err(CodecError::message("expected [w, deps] in waiting_deps"));
                 };
                 if inner.len() != 2 {
-                    return Err(CodecError::message("expected [w, deps] len 2 in waiting_deps"));
+                    return Err(CodecError::message(
+                        "expected [w, deps] len 2 in waiting_deps",
+                    ));
                 }
                 waiting_deps.push((
                     u64::from_json(&pair[0])?,

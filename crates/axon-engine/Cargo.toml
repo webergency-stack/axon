@@ -6,8 +6,6 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-axon-protocol.workspace = true
-axon-storage.workspace = true
-webergency-stack-core.workspace = true
+webergency-stack-core = { workspace = true, features = ["security"] }
 
 [dev-dependencies]

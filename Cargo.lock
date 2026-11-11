@@ -13,8 +13,6 @@ dependencies = [
 name = "axon-engine"
 version = "0.1.0"
 dependencies = [
- "axon-protocol",
- "axon-storage",
  "webergency-stack-core",
 ]
 

@@ -9,6 +9,6 @@ license.workspace = true
 axon-protocol.workspace = true
 axon-storage.workspace = true
 axon-engine.workspace = true
-webergency-stack-core.workspace = true
+webergency-stack-core = { workspace = true, features = ["consensus"] }
 
 [dev-dependencies]

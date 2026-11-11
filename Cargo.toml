@@ -16,7 +16,7 @@ authors = ["Webergency Team"]
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-webergency-stack-core = { path = "../core" }
+webergency-stack-core = { path = "../core", default-features = false }
 axon-protocol = { path = "crates/axon-protocol" }
 axon-storage = { path = "crates/axon-storage" }
 axon-engine = { path = "crates/axon-engine" }

@@ -3,7 +3,9 @@ use std::fmt::{self, Debug};
 use std::ops::RangeBounds;
 use std::sync::Arc;
 
-use webergency_stack_core::consensus::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage};
+use webergency_stack_core::consensus::storage::{
+    LogFlushed, LogState, RaftLogReader, RaftLogStorage,
+};
 use webergency_stack_core::consensus::{LogId, RaftLogId, RaftTypeConfig, StorageError, Vote};
 use webergency_stack_core::rt::AsyncRwLock;
 
@@ -85,11 +87,7 @@ where
     async fn get_log_state(&mut self) -> Result<LogState<C>, StorageError<C::NodeId>> {
         let log = self.log.read().await;
         let last_purged = *self.last_purged.read().await;
-        let last_log_id = log
-            .values()
-            .last()
-            .map(|e| *e.get_log_id())
-            .or(last_purged);
+        let last_log_id = log.values().last().map(|e| *e.get_log_id()).or(last_purged);
 
         Ok(LogState {
             last_purged_log_id: last_purged,

@@ -1,4 +1,4 @@
-use axon_protocol::bytes::Bytes;
+use webergency_stack_core::codec::Bytes;
 
 use axon_engine::processor::pubsub::OverflowPolicy;
 use axon_engine::processor::work_queue::NackOutcome;
@@ -273,7 +273,7 @@ fn test_jwt_authentication_valid_and_expired() {
         iss: Some("axon-auth".to_string()),
     };
     let token = webergency_stack_core::security::auth::jwt::encode_hs256(
-        &axon_protocol::json::to_string(&claims).unwrap(),
+        &webergency_stack_core::codec::json::to_string(&claims),
         secret,
     );
 
@@ -291,7 +291,7 @@ fn test_jwt_authentication_valid_and_expired() {
         iss: Some("axon-auth".to_string()),
     };
     let expired_token = webergency_stack_core::security::auth::jwt::encode_hs256(
-        &axon_protocol::json::to_string(&expired_claims).unwrap(),
+        &webergency_stack_core::codec::json::to_string(&expired_claims),
         secret,
     );
 
@@ -606,7 +606,7 @@ fn test_quota_manager_enforcement() {
 #[test]
 fn test_stream_key_compaction_and_materialized_view() {
     use axon_engine::MultiConsumerProcessor;
-    use axon_protocol::bytes::Bytes;
+    use webergency_stack_core::codec::Bytes;
 
     let mut stream = MultiConsumerProcessor::new();
 
@@ -653,7 +653,7 @@ fn test_stream_key_compaction_and_materialized_view() {
 #[test]
 fn test_work_queue_job_dag_flows_and_recurring_schedule() {
     use axon_engine::SingleConsumerProcessor;
-    use axon_protocol::bytes::Bytes;
+    use webergency_stack_core::codec::Bytes;
 
     let mut q = SingleConsumerProcessor::new();
 

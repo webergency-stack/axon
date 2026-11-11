@@ -1,4 +1,6 @@
-use axon_protocol::json::{CodecError, FromJson, ToJson, Value, json};
+use webergency_stack_core::codec::{ConfigValue as Value, FromJson, ToJson};
+use webergency_stack_core::error::CodecError;
+use webergency_stack_core::json;
 use webergency_stack_core::security::crypto::{Sha256, constant_time_eq, to_hex};
 
 use crate::auth::AuthIdentity;
@@ -316,8 +318,9 @@ impl AclEngine {
     }
 
     pub fn upsert_api_key(&mut self, entry: AxonApiKeyEntry) {
-        self.api_keys
-            .retain(|k| k.id != entry.id && !(k.name == entry.name && k.tenant_id == entry.tenant_id));
+        self.api_keys.retain(|k| {
+            k.id != entry.id && !(k.name == entry.name && k.tenant_id == entry.tenant_id)
+        });
         self.api_keys.push(entry);
         self.acl_epoch += 1;
     }
@@ -452,17 +455,14 @@ impl AclEngine {
         }
 
         // Caller must have UserManage or TenantAdmin within their own tenant
-        let can_manage = self.is_authorized_tenant(
-            caller_tenant,
-            caller_roles,
-            Permission::UserManage,
-            "*",
-        ) || self.is_authorized_tenant(
-            caller_tenant,
-            caller_roles,
-            Permission::TenantAdmin,
-            "*",
-        );
+        let can_manage =
+            self.is_authorized_tenant(caller_tenant, caller_roles, Permission::UserManage, "*")
+                || self.is_authorized_tenant(
+                    caller_tenant,
+                    caller_roles,
+                    Permission::TenantAdmin,
+                    "*",
+                );
         if !can_manage {
             return false;
         }
@@ -500,12 +500,8 @@ impl AclEngine {
         }
 
         // A user_manager who is not tenant_admin cannot grant tenant_admin
-        let is_tenant_admin = self.is_authorized_tenant(
-            caller_tenant,
-            caller_roles,
-            Permission::TenantAdmin,
-            "*",
-        );
+        let is_tenant_admin =
+            self.is_authorized_tenant(caller_tenant, caller_roles, Permission::TenantAdmin, "*");
         if !is_tenant_admin {
             if matches!(
                 lower_role.as_str(),

@@ -1,16 +1,20 @@
-pub mod bytes;
+pub mod bytes {
+    pub use webergency_stack_core::codec::bytes::*;
+}
 pub mod codec;
 pub mod error;
 pub mod frame;
 pub mod json;
 pub mod log;
 pub mod opcodes;
-pub mod sync;
+pub mod sync {
+    pub use webergency_stack_core::rt::CancellationToken;
+}
 
 pub use bytes::{Buf, BufMut, Bytes, BytesMut};
 pub use codec::{
-    AsyncStream, AxonFrameCodec, DEFAULT_MAX_FRAME_SIZE, Decoder, Encoder, Framed, FramedRead,
-    FramedWrite,
+    AsyncReadStream, AsyncStream, AsyncWriteStream, AxonFrameCodec, DEFAULT_MAX_FRAME_SIZE,
+    Decoder, Encoder, Framed, FramedRead, FramedWrite,
 };
 pub use error::AxonCodecError;
 pub use frame::{AxonFrame, CompactFrame, FrameFlags, StandardFrame};

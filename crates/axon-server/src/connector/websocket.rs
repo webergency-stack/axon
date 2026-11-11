@@ -1,9 +1,9 @@
-use std::io;
-use std::net::SocketAddr;
 use axon_protocol::bytes::BytesMut;
 use axon_protocol::codec::{AsyncStream, Decoder, Encoder, Framed};
 use axon_protocol::log;
 use axon_protocol::sync::CancellationToken;
+use std::io;
+use std::net::SocketAddr;
 use webergency_stack_core::net::ws::{
     WsMessage, build_upgrade_request, build_upgrade_response, compute_accept_key, decode_frame,
     encode_frame, parse_upgrade_request,
@@ -108,7 +108,9 @@ where
 }
 
 /// Connects as a client to a WebSocket endpoint.
-pub async fn connect_async(url: &str) -> Result<(Framed<TcpStream, WebSocketCodec>, ()), io::Error> {
+pub async fn connect_async(
+    url: &str,
+) -> Result<(Framed<TcpStream, WebSocketCodec>, ()), io::Error> {
     let clean = url
         .trim_start_matches("ws://")
         .trim_start_matches("http://");
@@ -140,7 +142,7 @@ pub async fn connect_async(url: &str) -> Result<(Framed<TcpStream, WebSocketCode
 pub struct WebSocketConnector {
     config: WebSocketConfig,
     context: ConnectionContext,
-    tls_acceptor: Option<crate::tls::TlsAcceptor>,
+    tls_acceptor: Option<webergency_stack_core::net::tls::TlsAcceptor>,
 }
 
 impl WebSocketConnector {
@@ -152,7 +154,10 @@ impl WebSocketConnector {
         }
     }
 
-    pub fn with_tls(mut self, tls_acceptor: Option<crate::tls::TlsAcceptor>) -> Self {
+    pub fn with_tls(
+        mut self,
+        tls_acceptor: Option<webergency_stack_core::net::tls::TlsAcceptor>,
+    ) -> Self {
         self.tls_acceptor = tls_acceptor;
         self
     }

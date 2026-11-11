@@ -1,11 +1,12 @@
 pub mod admin;
 pub mod config;
 pub mod connector;
-pub mod tls;
+pub mod http_routes;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axon_engine::processor::pubsub::OverflowPolicy;
 use axon_engine::{
@@ -21,10 +22,14 @@ use axon_protocol::sync::CancellationToken;
 use webergency_stack_core::consensus::storage::FileRaftLogStore;
 use webergency_stack_core::consensus::{BasicNode, Config, Raft};
 use webergency_stack_core::net::TcpListener;
-use webergency_stack_core::rt::{AsyncRwLock as RwLock, JoinHandle, broadcast, select, spawn};
+use webergency_stack_core::rt::{
+    AsyncRwLock as RwLock, JoinHandle, broadcast, select, spawn, timeout,
+};
+use webergency_stack_core::sys::PidFileLock;
 
 use crate::config::ServerConfig;
 use crate::connector::connection::{BrokerEvent, ConnectionContext, ConnectionHandler};
+use crate::http_routes::{AxonHttpState, spawn_http_server};
 
 pub struct AxonServer {
     pub node_id: u64,
@@ -41,12 +46,8 @@ pub struct AxonServer {
     pub mqtt_addr: Option<SocketAddr>,
     pub http_addr: Option<SocketAddr>,
     pub cluster_addr: Option<SocketAddr>,
-    ht_handle: Option<JoinHandle<()>>,
-    lb_handle: Option<JoinHandle<()>>,
-    ws_handle: Option<JoinHandle<()>>,
-    mqtt_handle: Option<JoinHandle<()>>,
-    http_handle: Option<JoinHandle<()>>,
-    cluster_handle: Option<JoinHandle<()>>,
+    connector_handles: Mutex<Vec<JoinHandle<()>>>,
+    pid_lock: Mutex<Option<PidFileLock>>,
 }
 
 impl AxonServer {
@@ -55,6 +56,11 @@ impl AxonServer {
         hub: Option<MeshNetworkHub>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let node_id = config.node_id;
+
+        // 0a. Ensure data_dir exists and acquire exclusive per-data_dir PID lockfile
+        std::fs::create_dir_all(&config.data_dir)?;
+        let pid_path = std::path::Path::new(&config.data_dir).join("axon-server.pid");
+        let pid_lock = PidFileLock::acquire(&pid_path)?;
 
         // 0. In-process storage verification & automated backward-compatible migration
         let storage_report = axon_storage::inspect_storage(&config.data_dir)?;
@@ -123,13 +129,9 @@ impl AxonServer {
         let sessions = Arc::new(RwLock::new(SessionRegistry::new()));
         let quotas = Arc::new(RwLock::new(axon_engine::quotas::QuotaManager::new()));
 
-        let mut state_machine = AxonStateMachine::new(
-            router.clone(),
-            sessions,
-            acl_engine.clone(),
-            quotas.clone(),
-        )
-        .with_persistence_dir(&raft_dir);
+        let mut state_machine =
+            AxonStateMachine::new(router.clone(), sessions, acl_engine.clone(), quotas.clone())
+                .with_persistence_dir(&raft_dir);
 
         // Step A: Load persisted snapshot if present
         let snap_loaded = state_machine.load_snapshot_from_disk().await?;
@@ -153,7 +155,12 @@ impl AxonServer {
                         && r.permissions == perms
                 });
                 if !already_exists {
-                    acls_guard.add_rule(AclRule::new_tenant(tenant, &acl.role, perms, &acl.pattern));
+                    acls_guard.add_rule(AclRule::new_tenant(
+                        tenant,
+                        &acl.role,
+                        perms,
+                        &acl.pattern,
+                    ));
                 }
             }
         }
@@ -175,7 +182,8 @@ impl AxonServer {
                     _ => OverflowPolicy::RejectPublish,
                 };
 
-                let mut qc = QueueConfig::new(&q.name, q_type).with_capacity(q.max_messages, policy);
+                let mut qc =
+                    QueueConfig::new(&q.name, q_type).with_capacity(q.max_messages, policy);
                 qc.max_bytes = q.max_bytes;
                 if let Some(ref dlq) = q.dlq {
                     qc = qc.with_dlq(dlq);
@@ -215,9 +223,9 @@ impl AxonServer {
         let network_hub = Arc::new(mesh_hub.clone());
 
         let raft_cfg = Config {
-            election_timeout_min: 100,
-            election_timeout_max: 200,
-            heartbeat_interval: 30,
+            election_timeout_min: 220,
+            election_timeout_max: 380,
+            heartbeat_interval: 35,
             ..Default::default()
         };
 
@@ -312,7 +320,7 @@ impl AxonServer {
             let ht_acceptor = if let Some(tls_cfg) = ht_tls
                 && tls_cfg.enabled
             {
-                Some(crate::tls::create_tls_acceptor(tls_cfg)?)
+                Some(tls_cfg.build_acceptor()?)
             } else {
                 None
             };
@@ -364,7 +372,7 @@ impl AxonServer {
             let lb_acceptor = if let Some(tls_cfg) = lb_tls
                 && tls_cfg.enabled
             {
-                Some(crate::tls::create_tls_acceptor(tls_cfg)?)
+                Some(tls_cfg.build_acceptor()?)
             } else {
                 None
             };
@@ -419,7 +427,7 @@ impl AxonServer {
             let ws_acceptor = if let Some(tls_cfg) = ws_tls
                 && tls_cfg.enabled
             {
-                Some(crate::tls::create_tls_acceptor(tls_cfg)?)
+                Some(tls_cfg.build_acceptor()?)
             } else {
                 None
             };
@@ -471,7 +479,7 @@ impl AxonServer {
             let mqtt_acceptor = if let Some(tls_cfg) = mqtt_tls
                 && tls_cfg.enabled
             {
-                Some(crate::tls::create_tls_acceptor(tls_cfg)?)
+                Some(tls_cfg.build_acceptor()?)
             } else {
                 None
             };
@@ -523,22 +531,22 @@ impl AxonServer {
             mqtt_handle = Some(handle);
         }
 
-        // 12. Start HTTP Metrics & Health Server (if enabled)
+        // 12. Start HTTP/HTTPS Metrics, Health & Admin Server (if enabled)
         let mut http_addr = None;
         let mut http_handle = None;
         if let Some(ref http_cfg) = config.connectors.http
             && http_cfg.enabled
         {
-            let server = crate::connector::HttpServer::new(
-                http_cfg.listen_addr.clone(),
-                raft.clone(),
-                state_machine.clone(),
-                is_draining.clone(),
-                http_cfg.admin_token.clone(),
-            )
-            .with_auth_provider(auth_provider.clone())
-            .with_cancel_token(cancel_token.clone());
-            let (addr, handle) = server.run().await?;
+            let http_state = AxonHttpState {
+                raft: raft.clone(),
+                state_machine: state_machine.clone(),
+                start_time: Instant::now(),
+                is_draining: is_draining.clone(),
+                admin_token: http_cfg.admin_token.clone(),
+                auth_provider: Some(auth_provider.clone()),
+            };
+            let (addr, handle) =
+                spawn_http_server(http_cfg, http_state, cancel_token.clone()).await?;
             http_addr = Some(addr);
             http_handle = Some(handle);
         }
@@ -593,6 +601,21 @@ impl AxonServer {
             }
         }
 
+        let mut handles = Vec::with_capacity(6);
+        for h in [
+            ht_handle,
+            lb_handle,
+            ws_handle,
+            mqtt_handle,
+            http_handle,
+            cluster_handle,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            handles.push(h);
+        }
+
         Ok(Self {
             node_id,
             config,
@@ -608,12 +631,8 @@ impl AxonServer {
             mqtt_addr,
             http_addr,
             cluster_addr,
-            ht_handle,
-            lb_handle,
-            ws_handle,
-            mqtt_handle,
-            http_handle,
-            cluster_handle,
+            connector_handles: Mutex::new(handles),
+            pid_lock: Mutex::new(Some(pid_lock)),
         })
     }
 
@@ -644,16 +663,34 @@ impl AxonServer {
     pub async fn shutdown(&self) {
         self.cancel_token.cancel();
         self.leader_timers.stop();
-        let _ = self.state_machine.save_snapshot_to_disk().await;
+
+        let handles: Vec<JoinHandle<()>> = self
+            .connector_handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+            .collect();
+        if !handles.is_empty() {
+            let _ = timeout(Duration::from_secs(5), async move {
+                for handle in handles {
+                    let _ = handle.await;
+                }
+            })
+            .await;
+        }
+
+        if let Err(err) = self.state_machine.save_snapshot_to_disk().await {
+            log::warn!(
+                "Failed to persist state machine snapshot on shutdown: {}",
+                err
+            );
+        }
         let _ = self.raft.shutdown().await;
-        let _ = (
-            &self.ht_handle,
-            &self.lb_handle,
-            &self.ws_handle,
-            &self.mqtt_handle,
-            &self.http_handle,
-            &self.cluster_handle,
-        );
+        let _ = self
+            .pid_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
     }
 }
 

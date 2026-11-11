@@ -242,8 +242,17 @@ async fn setup_three_node_cluster() -> (AxonServer, AxonServer, AxonServer, Mesh
 
     s1.raft.initialize(members).await.unwrap();
 
-    // Wait for leader election
-    sleep(Duration::from_millis(300)).await;
+    // Wait for leader election to propagate across all 3 Raft nodes
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let l1 = s1.raft.metrics().borrow().current_leader;
+        let l2 = s2.raft.metrics().borrow().current_leader;
+        let l3 = s3.raft.metrics().borrow().current_leader;
+        if l1.is_some() && l2.is_some() && l3.is_some() {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
 
     (s1, s2, s3, hub)
 }
@@ -872,7 +881,7 @@ fn test_ae7_delayed_tasks_deduplication_and_websocket_gateway() {
         let (ws_stream, _) = axon_server::connector::websocket::connect_async(&ws_url)
             .await
             .expect("WebSocket handshake failed");
-        let (mut ws_sink, mut ws_source) = ws_stream.split();
+        let (mut ws_sink, mut ws_source) = ws_stream.try_split().unwrap();
 
         // 2. Authenticate over WebSocket
         let mut codec = AxonFrameCodec::new(65536);
@@ -1093,7 +1102,7 @@ fn test_ae7_delayed_tasks_deduplication_and_websocket_gateway() {
 #[test]
 fn test_ae8_mtls_authentication_and_enforcement() {
     Runtime::new().unwrap().block_on(async {
-        use webergency_stack_core::net::tls::TlsClientConfig;
+        use webergency_stack_core::net::tls::{TlsClientConfig, TlsConnector};
         use webergency_stack_core::security::crypto::ed25519::Ed25519Keypair;
         use webergency_stack_core::security::crypto::x509::{
             RootCertStore, X509Certificate, generate_ca_signed_ed25519_cert,
@@ -1181,8 +1190,9 @@ fn test_ae8_mtls_authentication_and_enforcement() {
 
             let no_client_cert_config = TlsClientConfig::with_root_store(root_store);
 
-            let handshake_res =
-                axon_server::tls::connect_tls(ht_addr, "localhost", &no_client_cert_config).await;
+            let handshake_res = TlsConnector::new(no_client_cert_config)
+                .connect(TcpStream::connect(ht_addr).await.unwrap(), "localhost")
+                .await;
             match handshake_res {
                 Ok(mut tls_stream) => {
                     let mut buf = [0u8; 128];
@@ -1205,9 +1215,10 @@ fn test_ae8_mtls_authentication_and_enforcement() {
                 .add_pem_bundle(&std::fs::read_to_string(&ca_path).unwrap())
                 .unwrap();
 
-            let client_certs =
-                X509Certificate::from_pem_bundle(&std::fs::read_to_string(&client_cert_path).unwrap())
-                    .unwrap();
+            let client_certs = X509Certificate::from_pem_bundle(
+                &std::fs::read_to_string(&client_cert_path).unwrap(),
+            )
+            .unwrap();
             let client_cert_chain: Vec<Vec<u8>> =
                 client_certs.into_iter().map(|c| c.raw_der).collect();
             let client_key =
@@ -1217,7 +1228,8 @@ fn test_ae8_mtls_authentication_and_enforcement() {
             let client_config = TlsClientConfig::with_root_store(root_store)
                 .with_client_cert(client_cert_chain, client_key);
 
-            let tls_stream = axon_server::tls::connect_tls(ht_addr, "localhost", &client_config)
+            let tls_stream = TlsConnector::new(client_config)
+                .connect(TcpStream::connect(ht_addr).await.unwrap(), "localhost")
                 .await
                 .expect("mTLS handshake must succeed!");
 
@@ -1661,6 +1673,7 @@ fn test_ae10_http_health_and_prometheus_metrics() {
                     enabled: true,
                     listen_addr: "127.0.0.1:0".into(),
                     admin_token: None,
+                    tls: None,
                 }),
                 tls: None,
             },
@@ -1764,6 +1777,7 @@ fn test_ae11_protocol_handshake_and_node_drain_for_rolling_updates() {
                     enabled: true,
                     listen_addr: "127.0.0.1:0".into(),
                     admin_token: None,
+                    tls: None,
                 }),
                 tls: None,
             },
@@ -1834,16 +1848,28 @@ fn test_ae11_protocol_handshake_and_node_drain_for_rolling_updates() {
             String::from_utf8_lossy(&buf).to_string()
         }
 
-        let ready_res = send_http(http_addr, "GET /readyz HTTP/1.1\r\n\r\n").await;
+        let ready_res = send_http(
+            http_addr,
+            "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(ready_res.starts_with("HTTP/1.1 200 OK"));
 
         // 3. Trigger /admin/drain for rolling zero-downtime update
-        let drain_res = send_http(http_addr, "POST /admin/drain HTTP/1.1\r\n\r\n").await;
+        let drain_res = send_http(
+            http_addr,
+            "POST /admin/drain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(drain_res.starts_with("HTTP/1.1 200 OK"));
         assert!(drain_res.contains("DRAINING_STARTED"));
 
         // 4. Verify /readyz immediately signals 503 DRAINING so load balancers divert traffic
-        let draining_ready = send_http(http_addr, "GET /readyz HTTP/1.1\r\n\r\n").await;
+        let draining_ready = send_http(
+            http_addr,
+            "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(draining_ready.starts_with("HTTP/1.1 503 Service Unavailable"));
         assert!(draining_ready.contains("DRAINING"));
 
@@ -1910,6 +1936,7 @@ fn test_ae12_dashboard_heatmap_dlq_replay_purge_and_cron() {
                     enabled: true,
                     listen_addr: "127.0.0.1:0".into(),
                     admin_token: None,
+                    tls: None,
                 }),
                 tls: None,
             },
@@ -2114,6 +2141,7 @@ fn test_ae13_admin_endpoint_security_and_token_protection() {
                     enabled: true,
                     listen_addr: "127.0.0.1:0".into(),
                     admin_token: Some("s3cr3t_t0k3n".into()),
+                    tls: None,
                 }),
                 tls: None,
             },
@@ -2191,6 +2219,7 @@ fn test_ae13_admin_endpoint_security_and_token_protection() {
                     enabled: true,
                     listen_addr: "127.0.0.1:0".into(),
                     admin_token: None,
+                    tls: None,
                 }),
                 tls: None,
             },
@@ -2274,6 +2303,7 @@ fn test_ae14_in_process_auto_migration_on_startup() {
                     enabled: true,
                     listen_addr: "127.0.0.1:0".into(),
                     admin_token: None,
+                    tls: None,
                 }),
                 tls: None,
             },
@@ -2321,6 +2351,7 @@ fn test_admin_rest_api_tenants_queues_roles() {
                     enabled: true,
                     listen_addr: "127.0.0.1:0".into(),
                     admin_token: Some(admin_token.into()),
+                    tls: None,
                 }),
                 tls: None,
             },
@@ -2685,6 +2716,7 @@ fn test_ae16_fine_grained_api_keys_users_and_super_roles() {
                     enabled: true,
                     listen_addr: "127.0.0.1:0".into(),
                     admin_token: Some(super_admin_token.into()),
+                    tls: None,
                 }),
                 tls: None,
             },
@@ -3036,6 +3068,7 @@ fn test_ae17_cold_restart_preserves_queues_messages_streams_and_rbac() {
                     enabled: true,
                     listen_addr: "127.0.0.1:0".into(),
                     admin_token: Some("master-admin-token".into()),
+                    tls: None,
                 }),
                 tls: None,
             },
@@ -3250,5 +3283,339 @@ fn test_ae17_cold_restart_preserves_queues_messages_streams_and_rbac() {
         assert!(all_queues3.contains("static.stream"));
 
         server3.shutdown().await;
+    });
+}
+
+#[test]
+fn test_u9_pid_file_lock_multi_node_isolation_and_duplicate_data_dir_rejection() {
+    Runtime::new().unwrap().block_on(async {
+        let dir1 = TempDir::new();
+        let dir2 = TempDir::new();
+        let hub = MeshNetworkHub::new();
+
+        let make_cfg =
+            |node_id: u64, data_dir: &std::path::Path, port: u16, peers: Vec<PeerConfig>| {
+                ServerConfig {
+                    node_id,
+                    data_dir: data_dir.to_str().unwrap().to_string(),
+                    cluster: ClusterConfig {
+                        secret: "test-cluster-secret-32-bytes-long".into(),
+                        peers,
+                        listen_addr: format!("127.0.0.1:{port}"),
+                        shards: 360,
+                    },
+                    connectors: ConnectorsConfig {
+                        high_throughput: None,
+                        low_bandwidth: None,
+                        websocket: None,
+                        mqtt: None,
+                        http: None,
+                        tls: None,
+                    },
+                    tenants: vec![],
+                    auth: AuthConfig::default(),
+                    acls: vec![],
+                    queues: vec![],
+                    auto_migrate: false,
+                }
+            };
+
+        let s1 = AxonServer::start(
+            make_cfg(
+                901,
+                dir1.path(),
+                0,
+                vec![PeerConfig {
+                    node_id: 902,
+                    addr: "127.0.0.1:94902".into(),
+                }],
+            ),
+            Some(hub.clone()),
+        )
+        .await
+        .expect("node 901 must start cleanly with its own data_dir PidFileLock");
+
+        let s2 = AxonServer::start(
+            make_cfg(
+                902,
+                dir2.path(),
+                0,
+                vec![PeerConfig {
+                    node_id: 901,
+                    addr: "127.0.0.1:94901".into(),
+                }],
+            ),
+            Some(hub.clone()),
+        )
+        .await
+        .expect("node 902 must start concurrently with its own data_dir PidFileLock");
+
+        assert!(dir1.path().join("axon-server.pid").exists());
+        assert!(dir2.path().join("axon-server.pid").exists());
+
+        // Attempting to start a second server on dir1 while s1 is alive MUST fail fast!
+        let dup_res =
+            AxonServer::start(make_cfg(903, dir1.path(), 0, vec![]), Some(hub.clone())).await;
+        match dup_res {
+            Ok(_) => {
+                panic!("Duplicate AxonServer on active data_dir must be rejected by PidFileLock")
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("PID file lock") || msg.contains("axon-server.pid"),
+                    "Expected PID lock error, got: {msg}"
+                );
+            }
+        }
+
+        s1.shutdown().await;
+        s2.shutdown().await;
+
+        // After s1 shuts down and releases its PidFileLock, restarting on dir1 succeeds!
+        let s1_restarted = AxonServer::start(make_cfg(901, dir1.path(), 0, vec![]), Some(hub))
+            .await
+            .expect("Restarting AxonServer after clean shutdown must re-acquire PidFileLock");
+        s1_restarted.shutdown().await;
+    });
+}
+
+#[test]
+fn test_u9_https_management_surface_and_control_plane_client_roundtrip() {
+    Runtime::new().unwrap().block_on(async {
+        use webergency_stack_core::codec::ConfigValue;
+        use webergency_stack_core::net::http::ControlPlaneClient;
+        use webergency_stack_core::net::tls::TlsClientConfig;
+        use webergency_stack_core::rt::spawn_blocking;
+        use webergency_stack_core::security::crypto::ed25519::Ed25519Keypair;
+        use webergency_stack_core::security::crypto::x509::{
+            RootCertStore, generate_ca_signed_ed25519_cert, generate_self_signed_ed25519_cert,
+            keypair_to_pkcs8_pem,
+        };
+
+        let tmp = TempDir::new();
+        let ca_key = Ed25519Keypair::generate().unwrap();
+        let (_ca_der, ca_pem) =
+            generate_self_signed_ed25519_cert("Axon HTTPS Test Root CA", &[], &ca_key);
+        let srv_key = Ed25519Keypair::generate().unwrap();
+        let (_srv_der, srv_pem) = generate_ca_signed_ed25519_cert(
+            "localhost",
+            &["localhost", "127.0.0.1"],
+            false,
+            "Axon HTTPS Test Root CA",
+            &srv_key,
+            &ca_key,
+        );
+
+        let cert_path = tmp.path().join("https-server.crt");
+        let key_path = tmp.path().join("https-server.key");
+        std::fs::write(&cert_path, &srv_pem).unwrap();
+        std::fs::write(&key_path, keypair_to_pkcs8_pem(&srv_key)).unwrap();
+
+        let admin_tok = "https-admin-secret-token";
+        let config = ServerConfig {
+            node_id: 910,
+            data_dir: tmp.path().join("data").to_str().unwrap().into(),
+            cluster: ClusterConfig {
+                secret: "test-cluster-secret-32-bytes-long".into(),
+                peers: vec![],
+                listen_addr: "127.0.0.1:0".into(),
+                shards: 360,
+            },
+            connectors: ConnectorsConfig {
+                high_throughput: None,
+                low_bandwidth: None,
+                websocket: None,
+                mqtt: None,
+                http: Some(HttpMetricsConfig {
+                    enabled: true,
+                    listen_addr: "127.0.0.1:0".into(),
+                    admin_token: Some(admin_tok.into()),
+                    tls: Some(TlsConfig {
+                        enabled: true,
+                        cert_path: cert_path.to_str().unwrap().into(),
+                        key_path: key_path.to_str().unwrap().into(),
+                        ca_cert_path: None,
+                        require_client_cert: false,
+                    }),
+                }),
+                tls: None,
+            },
+            tenants: vec![],
+            auth: AuthConfig::default(),
+            acls: vec![],
+            queues: vec![],
+            auto_migrate: false,
+        };
+
+        let server = AxonServer::start(config, Some(MeshNetworkHub::new()))
+            .await
+            .expect("HTTPS AxonServer must start cleanly");
+        sleep(Duration::from_millis(120)).await;
+
+        let https_addr = server.http_addr().expect("HTTPS listener bound");
+        let base_url = format!("https://localhost:{}", https_addr.port());
+
+        let mut roots = RootCertStore::new();
+        roots.add_pem_bundle(&ca_pem).unwrap();
+        let tls_cfg = TlsClientConfig::with_root_store(roots);
+
+        let cp = ControlPlaneClient::new(&base_url, Some(admin_tok))
+            .with_tls_config(tls_cfg)
+            .with_header("X-Axon-Admin-Token", admin_tok)
+            .with_timeout(Duration::from_secs(5));
+
+        spawn_blocking(move || {
+            let ready = cp.get_text("/readyz").expect("GET /readyz over HTTPS");
+            assert_eq!(ready.trim(), "READY");
+
+            let create_req = webergency_stack_core::json!({
+                "name": "https.orders",
+                "queue_type": "work_queue"
+            });
+            let created: ConfigValue = cp
+                .post_json("/api/queues", &create_req)
+                .expect("POST /api/queues over HTTPS");
+            assert_eq!(created["status"].as_str(), Some("ok"));
+
+            let queues: ConfigValue = cp
+                .get_json("/api/queues")
+                .expect("GET /api/queues over HTTPS");
+            let queues_str = webergency_stack_core::codec::json::to_string(&queues);
+            assert!(queues_str.contains("https.orders"), "queues={queues_str}");
+
+            let metrics = cp.get_text("/metrics").expect("GET /metrics over HTTPS");
+            assert!(metrics.contains("axon_raft_node_id 910"));
+            assert!(metrics.contains("https.orders"));
+
+            // GET /admin/drain with valid auth -> 405 Method Not Allowed + Allow: POST
+            let get_drain = cp
+                .request_raw("GET", "/admin/drain", None)
+                .expect("GET /admin/drain raw over HTTPS");
+            assert_eq!(get_drain.status_code, 405);
+            let has_allow_post = get_drain
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("allow") && v.contains("POST"));
+            assert!(
+                has_allow_post,
+                "Expected Allow: POST header on 405 response"
+            );
+
+            // POST /admin/drain -> 200 OK DRAINING_STARTED, followed by 503 DRAINING on /readyz
+            let post_drain = cp
+                .request_raw("POST", "/admin/drain", None)
+                .expect("POST /admin/drain over HTTPS");
+            assert_eq!(post_drain.status_code, 200);
+            assert!(String::from_utf8_lossy(&post_drain.body).contains("DRAINING_STARTED"));
+
+            let ready_after = cp
+                .request_raw("GET", "/readyz", None)
+                .expect("GET /readyz after drain");
+            assert_eq!(ready_after.status_code, 503);
+            assert_eq!(
+                String::from_utf8_lossy(&ready_after.body).trim(),
+                "DRAINING"
+            );
+        })
+        .await
+        .unwrap();
+
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn test_u9_unset_admin_token_connect_info_loopback_and_413_body_limit() {
+    Runtime::new().unwrap().block_on(async {
+        use axon_server::http_routes::{AxonHttpState, build_http_router};
+        use std::net::SocketAddr;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use webergency_stack_core::net::http::web::headers::HeaderValue;
+        use webergency_stack_core::net::http::web::request::{Method, Request, Uri};
+        use webergency_stack_core::net::http::web::status::StatusCode;
+
+        let tmp = TempDir::new();
+        let config = ServerConfig {
+            node_id: 920,
+            data_dir: tmp.path().to_str().unwrap().into(),
+            cluster: ClusterConfig {
+                secret: "test-cluster-secret-32-bytes-long".into(),
+                peers: vec![],
+                listen_addr: "127.0.0.1:0".into(),
+                shards: 360,
+            },
+            connectors: ConnectorsConfig {
+                high_throughput: None,
+                low_bandwidth: None,
+                websocket: None,
+                mqtt: None,
+                http: Some(HttpMetricsConfig {
+                    enabled: true,
+                    listen_addr: "127.0.0.1:0".into(),
+                    admin_token: None,
+                    tls: None,
+                }),
+                tls: None,
+            },
+            tenants: vec![],
+            auth: AuthConfig::default(),
+            acls: vec![],
+            queues: vec![],
+            auto_migrate: false,
+        };
+
+        let server = AxonServer::start(config, Some(MeshNetworkHub::new()))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(100)).await;
+
+        let router = build_http_router(AxonHttpState {
+            raft: server.raft.clone(),
+            state_machine: server.state_machine.clone(),
+            start_time: Instant::now(),
+            is_draining: Arc::new(AtomicBool::new(false)),
+            admin_token: None,
+            auth_provider: None,
+        });
+
+        // 1. Simulated loopback ConnectInfo (127.0.0.1:5000) without token -> 200 OK
+        let mut req_loopback = Request::new(Method::POST, Uri::new("/admin/queues"))
+            .with_connect_info("127.0.0.1:5000".parse::<SocketAddr>().unwrap());
+        req_loopback.body = br#"{"name":"local.only","queue_type":"pubsub"}"#.to_vec();
+        let resp_ok = router.dispatch(req_loopback).await;
+        assert_eq!(resp_ok.status, StatusCode::OK);
+
+        // 2. Simulated non-loopback ConnectInfo (10.0.0.8:5000) without token -> 403 Forbidden
+        let mut req_remote = Request::new(Method::POST, Uri::new("/admin/queues"))
+            .with_connect_info("10.0.0.8:5000".parse::<SocketAddr>().unwrap());
+        req_remote.body = br#"{"name":"remote.blocked","queue_type":"pubsub"}"#.to_vec();
+        let resp_forbidden = router.dispatch(req_remote).await;
+        assert_eq!(resp_forbidden.status, StatusCode::FORBIDDEN);
+
+        // 3. Loopback peer carrying X-Forwarded-For proxy header -> 403 Forbidden
+        let mut req_proxied = Request::new(Method::POST, Uri::new("/admin/queues"))
+            .with_connect_info("127.0.0.1:5000".parse::<SocketAddr>().unwrap());
+        req_proxied
+            .headers_mut()
+            .insert("X-Forwarded-For", HeaderValue::new("10.0.0.8"));
+        req_proxied.body = br#"{"name":"proxied.blocked"}"#.to_vec();
+        let resp_proxied = router.dispatch(req_proxied).await;
+        assert_eq!(resp_proxied.status, StatusCode::FORBIDDEN);
+
+        // 4. Oversized Content-Length (> 8 MiB WebServerConfig cap) rejected on live socket with 413!
+        let http_addr = server.http_addr().unwrap();
+        let mut stream = TcpStream::connect(http_addr).await.unwrap();
+        let oversized_headers = "POST /admin/queues HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 20000000\r\nConnection: close\r\n\r\n";
+        stream.write_all(oversized_headers.as_bytes()).await.unwrap();
+        let mut raw_resp = String::new();
+        read_to_string(&mut stream, &mut raw_resp).await.unwrap();
+        assert!(
+            raw_resp.starts_with("HTTP/1.1 413"),
+            "Expected 413 Payload Too Large, got: {raw_resp}"
+        );
+
+        server.shutdown().await;
     });
 }

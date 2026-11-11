@@ -1,4 +1,5 @@
-use std::io::Cursor;
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use webergency_stack_core::rt::AsyncRwLock as RwLock;
 
@@ -9,7 +10,8 @@ use webergency_stack_core::consensus::storage::{
     RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine, Snapshot, SnapshotMeta,
 };
 use webergency_stack_core::consensus::{
-    BasicNode, Entry, EntryPayload, LogId, RaftLogId, StorageError, StoredMembership,
+    BasicNode, ConsensusError, Entry, EntryPayload, LogId, RaftLogId, StorageError,
+    StoredMembership,
 };
 
 use axon_engine::processor::pubsub::OverflowPolicy;
@@ -86,15 +88,110 @@ impl FromJson for AxonFullSnapshot {
     }
 }
 
-#[derive(Debug, Clone)]
+fn write_file_durable(path: &Path, bytes: &[u8]) -> Result<(), ConsensusError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("snapshot");
+    let tmp_path = parent.join(format!("{file_name}.tmp"));
+
+    let mut file = std::fs::File::create(&tmp_path).map_err(|e| {
+        ConsensusError::io_ctx(format!("Failed to create {}", tmp_path.display()), e)
+    })?;
+    file.write_all(bytes).map_err(|e| {
+        ConsensusError::io_ctx(format!("Failed to write {}", tmp_path.display()), e)
+    })?;
+    file.sync_all().map_err(|e| {
+        ConsensusError::io_ctx(format!("Failed to fsync {}", tmp_path.display()), e)
+    })?;
+    drop(file);
+
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        ConsensusError::io_ctx(
+            format!(
+                "Failed to rename {} -> {}",
+                tmp_path.display(),
+                path.display()
+            ),
+            e,
+        )
+    })?;
+
+    let dir_file = std::fs::File::open(parent).map_err(|e| {
+        ConsensusError::io_ctx(
+            format!("Failed to open parent directory {}", parent.display()),
+            e,
+        )
+    })?;
+    dir_file.sync_all().map_err(|e| {
+        ConsensusError::io_ctx(
+            format!("Failed to fsync parent directory {}", parent.display()),
+            e,
+        )
+    })?;
+
+    Ok(())
+}
+
+fn persist_snapshot_files(
+    dir: &Path,
+    snap_bytes: &[u8],
+    last_applied_log: Option<LogId<u64>>,
+    last_membership: &StoredMembership<u64, BasicNode>,
+) -> Result<(), ConsensusError> {
+    std::fs::create_dir_all(dir).map_err(|e| {
+        ConsensusError::io_ctx(
+            format!("Failed to create snapshot directory {}", dir.display()),
+            e,
+        )
+    })?;
+
+    let snap_path = dir.join("snapshot.json");
+    write_file_durable(&snap_path, snap_bytes)?;
+
+    let mut meta_map = std::collections::BTreeMap::new();
+    meta_map.insert("last_applied_log".to_string(), last_applied_log.to_json());
+    meta_map.insert("last_membership".to_string(), last_membership.to_json());
+    let meta_json = webergency_stack_core::codec::to_json_string(&ConfigValue::Object(meta_map));
+
+    let meta_path = dir.join("snapshot_meta.json");
+    write_file_durable(&meta_path, meta_json.as_bytes())?;
+
+    Ok(())
+}
+
+#[derive(Clone)]
 pub struct AxonSnapshotBuilder {
     data: Vec<u8>,
     last_applied_log: Option<LogId<u64>>,
     last_membership: StoredMembership<u64, BasicNode>,
+    persistence_dir: Option<PathBuf>,
+    current_snapshot: Arc<RwLock<Option<Snapshot<MeshTypeConfig>>>>,
+}
+
+impl std::fmt::Debug for AxonSnapshotBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AxonSnapshotBuilder")
+            .field("data_len", &self.data.len())
+            .field("last_applied_log", &self.last_applied_log)
+            .field("persistence_dir", &self.persistence_dir)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RaftSnapshotBuilder<MeshTypeConfig> for AxonSnapshotBuilder {
     async fn build_snapshot(&mut self) -> Result<Snapshot<MeshTypeConfig>, StorageError<u64>> {
+        if let Some(ref dir) = self.persistence_dir {
+            persist_snapshot_files(
+                dir,
+                &self.data,
+                self.last_applied_log,
+                &self.last_membership,
+            )
+            .map_err(StorageError::new)?;
+        }
+
         let meta = SnapshotMeta {
             last_log_id: self.last_applied_log,
             last_membership: self.last_membership.clone(),
@@ -103,6 +200,11 @@ impl RaftSnapshotBuilder<MeshTypeConfig> for AxonSnapshotBuilder {
                 self.last_applied_log.map(|l| l.index).unwrap_or(0)
             ),
         };
+
+        *self.current_snapshot.write().await = Some(Snapshot {
+            meta: meta.clone(),
+            snapshot: Box::new(Cursor::new(self.data.clone())),
+        });
 
         Ok(Snapshot {
             meta,
@@ -164,12 +266,10 @@ impl AxonStateMachine {
         self
     }
 
-    pub async fn save_snapshot_to_disk(&self) -> Result<(), String> {
+    pub async fn save_snapshot_to_disk(&self) -> Result<(), ConsensusError> {
         let Some(ref dir) = self.persistence_dir else {
             return Ok(());
         };
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("Failed to create snapshot directory {}: {e}", dir.display()))?;
 
         let last_applied_log = *self.last_applied_log.read().await;
         let last_membership = self.last_membership.read().await.clone();
@@ -197,27 +297,11 @@ impl AxonStateMachine {
             snapshot: full_snapshot,
         };
 
-        let snap_bytes = axon_protocol::json::to_vec(&envelope)
-            .map_err(|e| format!("Failed to serialize snapshot envelope: {e}"))?;
+        let snap_bytes = axon_protocol::json::to_vec(&envelope).map_err(|e| {
+            ConsensusError::Storage(format!("Failed to serialize snapshot envelope: {e}"))
+        })?;
 
-        let snap_path = dir.join("snapshot.json");
-        let snap_tmp = dir.join("snapshot.json.tmp");
-        std::fs::write(&snap_tmp, &snap_bytes)
-            .map_err(|e| format!("Failed to write {}: {e}", snap_tmp.display()))?;
-        std::fs::rename(&snap_tmp, &snap_path)
-            .map_err(|e| format!("Failed to rename {}: {e}", snap_path.display()))?;
-
-        let mut meta_map = std::collections::BTreeMap::new();
-        meta_map.insert("last_applied_log".to_string(), last_applied_log.to_json());
-        meta_map.insert("last_membership".to_string(), last_membership.to_json());
-        let meta_json = webergency_stack_core::codec::to_json_string(&ConfigValue::Object(meta_map));
-
-        let meta_path = dir.join("snapshot_meta.json");
-        let meta_tmp = dir.join("snapshot_meta.json.tmp");
-        std::fs::write(&meta_tmp, meta_json.as_bytes())
-            .map_err(|e| format!("Failed to write {}: {e}", meta_tmp.display()))?;
-        std::fs::rename(&meta_tmp, &meta_path)
-            .map_err(|e| format!("Failed to rename {}: {e}", meta_path.display()))?;
+        persist_snapshot_files(dir, &snap_bytes, last_applied_log, &last_membership)?;
 
         let meta = SnapshotMeta {
             last_log_id: last_applied_log,
@@ -321,7 +405,9 @@ impl AxonStateMachine {
                     self.apply(entries)
                         .await
                         .map_err(|e| format!("Failed to apply Raft WAL entries: {e}"))?;
-                    let _ = self.save_snapshot_to_disk().await;
+                    self.save_snapshot_to_disk()
+                        .await
+                        .map_err(|e| format!("Failed to persist snapshot after WAL replay: {e}"))?;
                 }
             }
             return Ok(true);
@@ -854,13 +940,7 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
 
     async fn applied_state(
         &mut self,
-    ) -> Result<
-        (
-            Option<LogId<u64>>,
-            StoredMembership<u64, BasicNode>,
-        ),
-        StorageError<u64>,
-    > {
+    ) -> Result<(Option<LogId<u64>>, StoredMembership<u64, BasicNode>), StorageError<u64>> {
         let last_applied = *self.last_applied_log.read().await;
         let last_membership = self.last_membership.read().await.clone();
         Ok((last_applied, last_membership))
@@ -929,12 +1009,13 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
         };
 
         let data = axon_protocol::json::to_vec(&envelope).unwrap_or_default();
-        let _ = self.save_snapshot_to_disk().await;
 
         AxonSnapshotBuilder {
             data,
             last_applied_log,
             last_membership,
+            persistence_dir: self.persistence_dir.clone(),
+            current_snapshot: self.current_snapshot.clone(),
         }
     }
 
@@ -951,12 +1032,13 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
     ) -> Result<(), StorageError<u64>> {
         let snap_bytes = snapshot.into_inner();
         if !snap_bytes.is_empty() {
-            let full_snapshot_opt =
-                if let Ok(envelope) = axon_protocol::json::from_slice::<SnapshotEnvelope>(&snap_bytes) {
-                    Some(envelope.snapshot)
-                } else {
-                    axon_protocol::json::from_slice::<AxonFullSnapshot>(&snap_bytes).ok()
-                };
+            let full_snapshot_opt = if let Ok(envelope) =
+                axon_protocol::json::from_slice::<SnapshotEnvelope>(&snap_bytes)
+            {
+                Some(envelope.snapshot)
+            } else {
+                axon_protocol::json::from_slice::<AxonFullSnapshot>(&snap_bytes).ok()
+            };
 
             if let Some(full_snapshot) = full_snapshot_opt {
                 self.router
@@ -982,7 +1064,9 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
         *last_membership = meta.last_membership.clone();
         drop(last_membership);
 
-        let _ = self.save_snapshot_to_disk().await;
+        self.save_snapshot_to_disk()
+            .await
+            .map_err(StorageError::new)?;
         Ok(())
     }
 
@@ -991,5 +1075,75 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
     ) -> Result<Option<Snapshot<MeshTypeConfig>>, StorageError<u64>> {
         let snap = self.current_snapshot.read().await.clone();
         Ok(snap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use webergency_stack_core::rt::block_on;
+
+    #[test]
+    fn test_durable_snapshot_persistence_and_io_error_propagation() {
+        block_on(async {
+            let base =
+                std::env::temp_dir().join(format!("axon-sm-durable-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+
+            // 1. Valid persistence directory writes snapshot.json and snapshot_meta.json durably
+            let snap_dir = base.join("valid_snap");
+            let mut sm = AxonStateMachine::default().with_persistence_dir(&snap_dir);
+            sm.apply_command(MeshCommand::UpsertQueue {
+                name: "durable.jobs".to_string(),
+                queue_type: "single_consumer".to_string(),
+                max_messages: 1000,
+                max_bytes: 1024 * 1024,
+                overflow_policy: "reject".to_string(),
+                dlq: None,
+                partitions: None,
+            })
+            .await;
+
+            let mut builder = sm.get_snapshot_builder().await;
+            let built = builder.build_snapshot().await.expect("build_snapshot ok");
+            assert!(snap_dir.join("snapshot.json").exists());
+            assert!(snap_dir.join("snapshot_meta.json").exists());
+            assert!(!snap_dir.join("snapshot.json.tmp").exists());
+            assert!(!snap_dir.join("snapshot_meta.json.tmp").exists());
+
+            // Reload into fresh state machine
+            let mut sm_reloaded = AxonStateMachine::default().with_persistence_dir(&snap_dir);
+            assert!(sm_reloaded.load_snapshot_from_disk().await.unwrap());
+            assert!(
+                sm_reloaded
+                    .router()
+                    .read()
+                    .await
+                    .get_queue("durable.jobs")
+                    .is_some()
+            );
+
+            // 2. Unwritable persistence path (pointing beneath a regular file) MUST propagate StorageError
+            let blocker_file = base.join("not_a_directory");
+            std::fs::write(&blocker_file, b"regular file").unwrap();
+            let invalid_dir = blocker_file.join("nested");
+
+            let mut bad_sm = AxonStateMachine::default().with_persistence_dir(&invalid_dir);
+            let mut bad_builder = bad_sm.get_snapshot_builder().await;
+            let build_err = bad_builder
+                .build_snapshot()
+                .await
+                .expect_err("build_snapshot must propagate disk I/O error");
+            assert!(build_err.message.contains("consensus I/O error"));
+
+            let install_err = bad_sm
+                .install_snapshot(&built.meta, built.snapshot)
+                .await
+                .expect_err("install_snapshot must propagate disk I/O error");
+            assert!(install_err.message.contains("consensus I/O error"));
+
+            let _ = std::fs::remove_dir_all(&base);
+        });
     }
 }

@@ -22,25 +22,44 @@ pub async fn write_or_forward(
     hub: &MeshNetworkHub,
     cmd: MeshCommand,
 ) -> Result<MeshResponse, String> {
-    match raft.client_write(cmd.clone()).await {
-        Ok(resp) => Ok(resp.response().clone()),
-        Err(webergency_stack_core::consensus::error::RaftError::APIError(
-            webergency_stack_core::consensus::error::ClientWriteError::ForwardToLeader(f),
-        )) => {
-            if let Some(leader_id) = f.leader_id {
-                if let Some(leader_raft) = hub.get(leader_id).await {
-                    let res = leader_raft
-                        .client_write(cmd)
+    for attempt in 0..15 {
+        match raft.client_write(cmd.clone()).await {
+            Ok(resp) => return Ok(resp.response().clone()),
+            Err(webergency_stack_core::consensus::error::RaftError::APIError(
+                webergency_stack_core::consensus::error::ClientWriteError::ForwardToLeader(f),
+            )) => {
+                let leader_id = f
+                    .leader_id
+                    .or_else(|| raft.metrics().borrow().current_leader);
+                if let Some(lid) = leader_id {
+                    if let Some(leader_raft) = hub.get(lid).await {
+                        match leader_raft.client_write(cmd.clone()).await {
+                            Ok(res) => return Ok(res.response().clone()),
+                            Err(_) if attempt < 14 => {}
+                            Err(e) => return Err(e.to_string()),
+                        }
+                    } else if let Some(ref leader_node) = f.leader_node {
+                        match network::forward_raft_client_write_tcp(
+                            &leader_node.addr,
+                            "",
+                            cmd.clone(),
+                        )
                         .await
-                        .map_err(|e| e.to_string())?;
-                    return Ok(res.response().clone());
-                } else if let Some(ref leader_node) = f.leader_node {
-                    return network::forward_raft_client_write_tcp(&leader_node.addr, "", cmd)
-                        .await;
+                        {
+                            Ok(res) => return Ok(res),
+                            Err(_) if attempt < 14 => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
                 }
+                if attempt < 14 {
+                    webergency_stack_core::rt::sleep(std::time::Duration::from_millis(35)).await;
+                    continue;
+                }
+                return Err("Leader unavailable for write forwarding".to_string());
             }
-            Err("Leader unavailable for write forwarding".to_string())
+            Err(e) => return Err(e.to_string()),
         }
-        Err(e) => Err(e.to_string()),
     }
+    Err("Leader unavailable for write forwarding".to_string())
 }

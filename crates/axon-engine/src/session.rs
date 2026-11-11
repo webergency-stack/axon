@@ -1,7 +1,8 @@
-use axon_protocol::bytes::Bytes;
-use axon_protocol::json::{CodecError, FromJson, ToJson, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use webergency_stack_core::codec::{Bytes, ConfigValue as Value, FromJson, ToJson};
+use webergency_stack_core::error::CodecError;
+use webergency_stack_core::json;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SessionError {
@@ -52,7 +53,9 @@ impl FromJson for SessionState {
             "Connected" => Ok(Self::Connected),
             "DisconnectedInGrace" => Ok(Self::DisconnectedInGrace),
             "Terminated" => Ok(Self::Terminated),
-            other => Err(CodecError::message(format!("Unknown SessionState: {other}"))),
+            other => Err(CodecError::message(format!(
+                "Unknown SessionState: {other}"
+            ))),
         }
     }
 }

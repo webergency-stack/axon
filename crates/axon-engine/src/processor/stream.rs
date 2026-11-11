@@ -1,7 +1,8 @@
-use axon_protocol::bytes::Bytes;
-use axon_protocol::json::{CodecError, FromJson, ToJson, Value, json};
-use webergency_stack_core::codec::crc32::Hasher;
 use std::collections::HashMap;
+use webergency_stack_core::codec::crc32::Hasher;
+use webergency_stack_core::codec::{Bytes, ConfigValue as Value, FromJson, ToJson};
+use webergency_stack_core::error::CodecError;
+use webergency_stack_core::json;
 
 pub const DEFAULT_STREAM_PARTITIONS: usize = 12;
 

@@ -6,11 +6,14 @@ impl TempDir {
     fn new() -> Self {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("axon-wal-test-{}-{}", std::process::id(), id));
+        let path =
+            std::env::temp_dir().join(format!("axon-wal-test-{}-{}", std::process::id(), id));
         let _ = std::fs::create_dir_all(&path);
         Self(path)
     }
-    fn path(&self) -> &std::path::Path { &self.0 }
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
 }
 impl Drop for TempDir {
     fn drop(&mut self) {

@@ -83,6 +83,7 @@ pub struct HttpMetricsConfig {
     pub enabled: bool,
     pub listen_addr: String,
     pub admin_token: Option<String>,
+    pub tls: Option<TlsConfig>,
 }
 
 fn default_http_listen_addr() -> String {
@@ -96,6 +97,58 @@ pub struct TlsConfig {
     pub key_path: String,
     pub ca_cert_path: Option<String>,
     pub require_client_cert: bool,
+}
+
+impl TlsConfig {
+    pub fn build_acceptor(
+        &self,
+    ) -> Result<
+        webergency_stack_core::net::tls::TlsAcceptor,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        use std::io;
+        use std::sync::Arc;
+        use webergency_stack_core::net::tls::{TlsAcceptor, TlsServerConfig};
+        use webergency_stack_core::security::crypto::x509::{
+            RootCertStore, X509Certificate, parse_pkcs8_ed25519_pem,
+        };
+
+        let cert_pem = std::fs::read_to_string(&self.cert_path)?;
+        let certs = X509Certificate::from_pem_bundle(&cert_pem)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if certs.is_empty() {
+            return Err("No certificates found in certificate file".into());
+        }
+        let cert_chain_der: Vec<Vec<u8>> = certs.into_iter().map(|c| c.raw_der).collect();
+
+        let key_pem = std::fs::read_to_string(&self.key_path)?;
+        let keypair = parse_pkcs8_ed25519_pem(&key_pem)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+        let mut server_config = TlsServerConfig::new(cert_chain_der, keypair);
+
+        if self.require_client_cert {
+            let ca_path = self
+                .ca_cert_path
+                .as_ref()
+                .ok_or("require_client_cert is true but ca_cert_path is not provided")?;
+            let ca_pem = std::fs::read_to_string(ca_path)?;
+            let mut root_store = RootCertStore::new();
+            root_store
+                .add_pem_bundle(&ca_pem)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            server_config = server_config.with_client_auth(Arc::new(root_store), true);
+        } else if let Some(ref ca_path) = self.ca_cert_path {
+            let ca_pem = std::fs::read_to_string(ca_path)?;
+            let mut root_store = RootCertStore::new();
+            root_store
+                .add_pem_bundle(&ca_pem)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            server_config = server_config.with_client_auth(Arc::new(root_store), false);
+        }
+
+        Ok(TlsAcceptor::new(server_config))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -422,6 +475,7 @@ impl ToJson for HttpMetricsConfig {
         map.insert("enabled".to_string(), self.enabled.to_json());
         map.insert("listen_addr".to_string(), self.listen_addr.to_json());
         map.insert("admin_token".to_string(), self.admin_token.to_json());
+        map.insert("tls".to_string(), self.tls.to_json());
         ConfigValue::Object(map)
     }
 }
@@ -442,6 +496,10 @@ impl FromJson for HttpMetricsConfig {
             },
             admin_token: match obj.get("admin_token") {
                 Some(v) => Option::<String>::from_json(v)?,
+                None => None,
+            },
+            tls: match obj.get("tls") {
+                Some(v) => Option::<TlsConfig>::from_json(v)?,
                 None => None,
             },
         })

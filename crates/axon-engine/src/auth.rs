@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::fmt;
-use axon_protocol::json::{CodecError, FromJson, ToJson, Value, json};
-use webergency_stack_core::security::auth::jwt::decode_hs256;
 use webergency_stack_core::codec::crc32::crc32;
+use webergency_stack_core::codec::{ConfigValue as Value, FromJson, ToJson};
+use webergency_stack_core::error::CodecError;
+use webergency_stack_core::json;
+use webergency_stack_core::security::auth::jwt::decode_hs256;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthError {
@@ -164,10 +166,9 @@ impl AuthProvider {
     pub fn authenticate_jwt(&self, token: &str) -> Result<AuthIdentity, AuthError> {
         let secret = self.jwt_secret.as_ref().ok_or(AuthError::InvalidToken)?;
 
-        let payload_str = decode_hs256(token, secret)
-            .map_err(|e| AuthError::Jwt(e.to_string()))?;
+        let payload_str = decode_hs256(token, secret).map_err(|e| AuthError::Jwt(e.to_string()))?;
 
-        let claims: Claims = axon_protocol::json::from_str(&payload_str)
+        let claims: Claims = webergency_stack_core::codec::json::from_str(&payload_str)
             .map_err(|e| AuthError::Jwt(format!("Invalid JSON payload: {}", e)))?;
 
         if let Some(exp) = claims.exp {
@@ -180,16 +181,10 @@ impl AuthProvider {
             }
         }
 
-        let tenant_id = claims
-            .tenant_id
-            .unwrap_or_else(default_tenant_id);
-        let roles = claims.roles.unwrap_or_else(|| {
-            claims
-                .role
-                .clone()
-                .map(|r| vec![r])
-                .unwrap_or_default()
-        });
+        let tenant_id = claims.tenant_id.unwrap_or_else(default_tenant_id);
+        let roles = claims
+            .roles
+            .unwrap_or_else(|| claims.role.clone().map(|r| vec![r]).unwrap_or_default());
         let primary_role = roles
             .first()
             .cloned()

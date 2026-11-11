@@ -116,7 +116,7 @@ impl ConnectionHandler {
     {
         let codec = AxonFrameCodec::new(max_frame_size);
         let framed = Framed::new(stream, codec);
-        let (mut frame_sink, mut frame_stream) = framed.split();
+        let (mut frame_sink, mut frame_stream) = framed.try_split()?;
 
         // Priority outbound channels: control preempts data
         let (control_tx, mut control_rx) = mpsc::channel::<AxonFrame>(64);
@@ -255,7 +255,7 @@ impl ConnectionHandler {
         S: AsyncStream,
     {
         let ws_stream = crate::connector::websocket::accept_async(stream).await?;
-        let (mut ws_sink, mut ws_source) = ws_stream.split();
+        let (mut ws_sink, mut ws_source) = ws_stream.try_split()?;
 
         let (control_tx, mut control_rx) = mpsc::channel::<AxonFrame>(64);
         let (data_tx, mut data_rx) = mpsc::channel::<AxonFrame>(1024);
@@ -1213,9 +1213,7 @@ impl ConnectionHandler {
         let sub_ack = StandardFrame::new(
             StandardOpcode::SubAck,
             correlation_id,
-            Bytes::from(
-                json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default(),
-            ),
+            Bytes::from(json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default()),
         );
         let _ = control_tx.send(AxonFrame::Standard(sub_ack)).await;
 
@@ -1323,9 +1321,7 @@ impl ConnectionHandler {
         let cmd_ack = StandardFrame::new(
             StandardOpcode::CmdAck,
             correlation_id,
-            Bytes::from(
-                json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default(),
-            ),
+            Bytes::from(json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default()),
         );
         let _ = control_tx.send(AxonFrame::Standard(cmd_ack)).await;
     }
@@ -1416,9 +1412,7 @@ impl ConnectionHandler {
         let cmd_ack = StandardFrame::new(
             StandardOpcode::CmdAck,
             correlation_id,
-            Bytes::from(
-                json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default(),
-            ),
+            Bytes::from(json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default()),
         );
         let _ = control_tx.send(AxonFrame::Standard(cmd_ack)).await;
     }
@@ -1462,9 +1456,7 @@ impl ConnectionHandler {
         let cmd_ack = StandardFrame::new(
             StandardOpcode::CmdAck,
             correlation_id,
-            Bytes::from(
-                json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default(),
-            ),
+            Bytes::from(json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default()),
         );
         let _ = control_tx.send(AxonFrame::Standard(cmd_ack)).await;
     }
@@ -1594,9 +1586,7 @@ impl ConnectionHandler {
         let cmd_ack = StandardFrame::new(
             StandardOpcode::CmdAck,
             correlation_id,
-            Bytes::from(
-                json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default(),
-            ),
+            Bytes::from(json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default()),
         );
         let _ = control_tx.send(AxonFrame::Standard(cmd_ack)).await;
     }

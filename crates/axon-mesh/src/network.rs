@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use webergency_stack_core::net::TcpStream;
-use webergency_stack_core::rt::{AsyncRwLock as RwLock, mpsc, spawn, spawn_blocking};
+use webergency_stack_core::rt::{AsyncRwLock as RwLock, mpsc, spawn};
 
 use webergency_stack_core::consensus::BasicNode;
 use webergency_stack_core::consensus::error::{NetworkError, RaftError, RpcError};
@@ -14,7 +14,7 @@ use webergency_stack_core::net::lanes::{
     CURRENT_LANE_RPC_VERSION, ClusterMtlsConfig, LANE_RPC_MAGIC_V1, LANE_RPC_MAGIC_V2,
     LANE_RPC_MAGIC_V3, MultiLanePool, decode_rpc_payload, encode_rpc_binary,
 };
-use webergency_stack_core::net::tls::TrafficCipher;
+use webergency_stack_core::net::tls::TlsAcceptor;
 
 use crate::types::MeshTypeConfig;
 
@@ -168,77 +168,6 @@ async fn execute_raft_rpc(
     }
 }
 
-async fn read_tls_exact(
-    reader: &mut TcpStream,
-    cipher: &mut TrafficCipher,
-    plain_buf: &mut Vec<u8>,
-    plain_pos: &mut usize,
-    out: &mut [u8],
-) -> std::io::Result<()> {
-    let mut filled = 0;
-    while filled < out.len() {
-        if *plain_pos < plain_buf.len() {
-            let avail = plain_buf.len() - *plain_pos;
-            let take = (out.len() - filled).min(avail);
-            out[filled..filled + take].copy_from_slice(&plain_buf[*plain_pos..*plain_pos + take]);
-            *plain_pos += take;
-            filled += take;
-            if *plain_pos == plain_buf.len() {
-                plain_buf.clear();
-                *plain_pos = 0;
-            }
-            continue;
-        }
-
-        let mut hdr = [0u8; 5];
-        reader.read_exact(&mut hdr).await?;
-        let rec_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
-        if rec_len > 16384 + 256 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "TLS 1.3 record exceeds maximum allowed size",
-            ));
-        }
-        let mut body = vec![0u8; rec_len];
-        reader.read_exact(&mut body).await?;
-
-        let (inner_type, plain) = cipher
-            .decrypt_record(&hdr, &body)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-
-        match inner_type {
-            0x17 => {
-                *plain_buf = plain;
-                *plain_pos = 0;
-            }
-            0x15 => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "TLS close_notify or alert received on cluster lane",
-                ));
-            }
-            _ => continue,
-        }
-    }
-
-    Ok(())
-}
-
-async fn write_tls_all(
-    writer: &mut TcpStream,
-    cipher: &mut TrafficCipher,
-    rec_buf: &mut Vec<u8>,
-    mut data: &[u8],
-) -> std::io::Result<()> {
-    while !data.is_empty() {
-        let chunk_len = data.len().min(16384);
-        cipher.encrypt_record_into(0x17, &data[..chunk_len], rec_buf);
-        writer.write_all(rec_buf).await?;
-        data = &data[chunk_len..];
-    }
-    writer.flush().await
-}
-
 pub async fn handle_raft_tcp_connection(
     stream: TcpStream,
     expected_secret: String,
@@ -257,68 +186,29 @@ pub async fn handle_raft_tcp_connection_with_mtls(
     let _ = stream.set_nodelay(true);
 
     // 1. Enforce mandatory mutual TLS 1.3 (mTLS) handshake with client certificate verification
-    let std_stream = stream.try_clone_std()?;
-    drop(stream);
-    std_stream.set_nonblocking(false)?;
-    let (std_stream, mut read_cipher, mut write_cipher, _suite, peer_cert) =
-        spawn_blocking(move || mtls.accept_stream(std_stream))
-            .await
-            .map_err(std::io::Error::other)??;
+    let acceptor = TlsAcceptor::from_arc(mtls.server_config.clone());
+    let tls_stream = acceptor.accept(stream).await?;
 
-    if peer_cert.is_none() {
+    if tls_stream.peer_certificate.is_none() {
         return Err("Cluster mTLS client certificate is required".into());
     }
 
-    std_stream.set_nonblocking(true)?;
-    let mut read_half = TcpStream::from_std(std_stream)?;
-    let mut write_half = read_half.try_clone()?;
-
-    let mut plain_buf = Vec::new();
-    let mut plain_pos = 0usize;
-    let mut write_rec_buf = Vec::with_capacity(16384 + 32);
+    let (mut read_half, mut write_half) = tls_stream.try_split_io()?;
 
     let mut magic_buf = [0u8; 4];
-    read_tls_exact(
-        &mut read_half,
-        &mut read_cipher,
-        &mut plain_buf,
-        &mut plain_pos,
-        &mut magic_buf,
-    )
-    .await?;
+    read_half.read_exact(&mut magic_buf).await?;
     let magic = u32::from_be_bytes(magic_buf);
 
     if magic == RAFT_TCP_MAGIC_V3 {
         let mut ver_buf = [0u8; 1];
-        read_tls_exact(
-            &mut read_half,
-            &mut read_cipher,
-            &mut plain_buf,
-            &mut plain_pos,
-            &mut ver_buf,
-        )
-        .await?;
+        read_half.read_exact(&mut ver_buf).await?;
 
         let mut sec_len_buf = [0u8; 2];
-        read_tls_exact(
-            &mut read_half,
-            &mut read_cipher,
-            &mut plain_buf,
-            &mut plain_pos,
-            &mut sec_len_buf,
-        )
-        .await?;
+        read_half.read_exact(&mut sec_len_buf).await?;
         let sec_len = u16::from_be_bytes(sec_len_buf) as usize;
 
         let mut sec_buf = vec![0u8; sec_len];
-        read_tls_exact(
-            &mut read_half,
-            &mut read_cipher,
-            &mut plain_buf,
-            &mut plain_pos,
-            &mut sec_buf,
-        )
-        .await?;
+        read_half.read_exact(&mut sec_buf).await?;
 
         if sec_buf != expected_secret.as_bytes() {
             let err_msg = b"Unauthorized: invalid cluster secret";
@@ -327,13 +217,8 @@ pub async fn handle_raft_tcp_connection_with_mtls(
             err_frame.push(1u8);
             err_frame.extend_from_slice(&(err_msg.len() as u32).to_be_bytes());
             err_frame.extend_from_slice(err_msg);
-            let _ = write_tls_all(
-                &mut write_half,
-                &mut write_cipher,
-                &mut write_rec_buf,
-                &err_frame,
-            )
-            .await;
+            let _ = write_half.write_all(&err_frame).await;
+            let _ = write_half.flush().await;
             return Ok(());
         }
 
@@ -355,14 +240,8 @@ pub async fn handle_raft_tcp_connection_with_mtls(
                     }
                 }
 
-                if write_tls_all(
-                    &mut write_half,
-                    &mut write_cipher,
-                    &mut write_rec_buf,
-                    &batch_buf,
-                )
-                .await
-                .is_err()
+                if write_half.write_all(&batch_buf).await.is_err()
+                    || write_half.flush().await.is_err()
                 {
                     break;
                 }
@@ -372,16 +251,7 @@ pub async fn handle_raft_tcp_connection_with_mtls(
         // Persistent V3 pipelined frame reader loop — dispatches each RPC concurrently!
         loop {
             let mut req_hdr = [0u8; 15];
-            if read_tls_exact(
-                &mut read_half,
-                &mut read_cipher,
-                &mut plain_buf,
-                &mut plain_pos,
-                &mut req_hdr,
-            )
-            .await
-            .is_err()
-            {
+            if read_half.read_exact(&mut req_hdr).await.is_err() {
                 break;
             }
             let req_id = u64::from_be_bytes(req_hdr[0..8].try_into().unwrap());
@@ -390,17 +260,7 @@ pub async fn handle_raft_tcp_connection_with_mtls(
             let payload_len = u32::from_be_bytes(req_hdr[11..15].try_into().unwrap()) as usize;
 
             let mut payload = vec![0u8; payload_len];
-            if payload_len > 0
-                && read_tls_exact(
-                    &mut read_half,
-                    &mut read_cipher,
-                    &mut plain_buf,
-                    &mut plain_pos,
-                    &mut payload,
-                )
-                .await
-                .is_err()
-            {
+            if payload_len > 0 && read_half.read_exact(&mut payload).await.is_err() {
                 break;
             }
 

@@ -1,17 +1,28 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::time::Instant;
-use axon_protocol::json::{CodecError, FromJson, ToJson, Value, json};
+use webergency_stack_core::codec::{ConfigValue as Value, FromJson, ToJson};
+use webergency_stack_core::error::CodecError;
+use webergency_stack_core::json;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum QuotaError {
-    ConnectionLimitExceeded { tenant: String, max: usize },
+    ConnectionLimitExceeded {
+        tenant: String,
+        max: usize,
+    },
     RateLimitExceeded {
         tenant: String,
         max_bytes_per_sec: u64,
     },
-    StorageQuotaExceeded { tenant: String, max_bytes: usize },
-    QueueLimitReached { tenant: String, max: usize },
+    StorageQuotaExceeded {
+        tenant: String,
+        max_bytes: usize,
+    },
+    QueueLimitReached {
+        tenant: String,
+        max: usize,
+    },
 }
 
 impl fmt::Display for QuotaError {
@@ -303,11 +314,7 @@ pub struct QuotaSnapshot {
 
 impl ToJson for QuotaSnapshot {
     fn to_json(&self) -> Value {
-        let quotas_arr: Vec<Value> = self
-            .quotas
-            .iter()
-            .map(|(k, v)| json!([k, v]))
-            .collect();
+        let quotas_arr: Vec<Value> = self.quotas.iter().map(|(k, v)| json!([k, v])).collect();
         let storage_arr: Vec<Value> = self
             .storage_usage
             .iter()
@@ -331,7 +338,10 @@ impl FromJson for QuotaSnapshot {
                 if pair.len() != 2 {
                     return Err(CodecError::message("expected [k, v] of len 2 in quotas"));
                 }
-                quotas.push((String::from_json(&pair[0])?, TenantQuotas::from_json(&pair[1])?));
+                quotas.push((
+                    String::from_json(&pair[0])?,
+                    TenantQuotas::from_json(&pair[1])?,
+                ));
             }
         }
         let mut storage_usage = Vec::new();
@@ -341,7 +351,9 @@ impl FromJson for QuotaSnapshot {
                     return Err(CodecError::message("expected [k, v] in storage_usage"));
                 };
                 if pair.len() != 2 {
-                    return Err(CodecError::message("expected [k, v] of len 2 in storage_usage"));
+                    return Err(CodecError::message(
+                        "expected [k, v] of len 2 in storage_usage",
+                    ));
                 }
                 storage_usage.push((String::from_json(&pair[0])?, usize::from_json(&pair[1])?));
             }

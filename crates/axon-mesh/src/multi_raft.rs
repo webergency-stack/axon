@@ -235,9 +235,24 @@ mod tests {
             .unwrap();
 
             let mut members = BTreeMap::new();
-            members.insert(1, BasicNode { addr: String::new() });
-            members.insert(2, BasicNode { addr: String::new() });
-            members.insert(3, BasicNode { addr: String::new() });
+            members.insert(
+                1,
+                BasicNode {
+                    addr: String::new(),
+                },
+            );
+            members.insert(
+                2,
+                BasicNode {
+                    addr: String::new(),
+                },
+            );
+            members.insert(
+                3,
+                BasicNode {
+                    addr: String::new(),
+                },
+            );
 
             n1.initialize_all(members).await.unwrap();
             sleep(Duration::from_millis(250)).await;
@@ -282,15 +297,30 @@ mod tests {
 
             // Verify all 3 nodes replicated all 8 queues across the independent Raft groups
             assert_eq!(
-                n1.state_machine().router().read().await.queue_names().count(),
+                n1.state_machine()
+                    .router()
+                    .read()
+                    .await
+                    .queue_names()
+                    .count(),
                 8
             );
             assert_eq!(
-                n2.state_machine().router().read().await.queue_names().count(),
+                n2.state_machine()
+                    .router()
+                    .read()
+                    .await
+                    .queue_names()
+                    .count(),
                 8
             );
             assert_eq!(
-                n3.state_machine().router().read().await.queue_names().count(),
+                n3.state_machine()
+                    .router()
+                    .read()
+                    .await
+                    .queue_names()
+                    .count(),
                 8
             );
 

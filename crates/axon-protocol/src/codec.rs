@@ -29,31 +29,42 @@ pub trait Encoder<Item> {
     fn encode(&mut self, item: Item, dst: &mut BytesMut) -> Result<(), Self::Error>;
 }
 
-/// Async transport stream abstraction for `Framed`.
-pub trait AsyncStream: Sized + Send + 'static {
+/// Async read half transport trait for `FramedRead` and `Framed`.
+pub trait AsyncReadStream: Send + 'static {
     fn read<'a>(
         &'a mut self,
         buf: &'a mut [u8],
     ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>>;
+}
 
+/// Async write half transport trait for `FramedWrite` and `Framed`.
+pub trait AsyncWriteStream: Send + 'static {
     fn write_all<'a>(
         &'a mut self,
         buf: &'a [u8],
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
 
     fn flush<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
-
-    fn split_io(self) -> (Self, Self);
 }
 
-impl AsyncStream for webergency_stack_core::net::TcpStream {
+/// Async full-duplex transport stream abstraction for `Framed`.
+pub trait AsyncStream: AsyncReadStream + AsyncWriteStream + Sized {
+    type ReadHalf: AsyncReadStream;
+    type WriteHalf: AsyncWriteStream;
+
+    fn try_split_io(self) -> io::Result<(Self::ReadHalf, Self::WriteHalf)>;
+}
+
+impl AsyncReadStream for webergency_stack_core::net::TcpStream {
     fn read<'a>(
         &'a mut self,
         buf: &'a mut [u8],
     ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
         Box::pin(async move { webergency_stack_core::net::TcpStream::read(self, buf).await })
     }
+}
 
+impl AsyncWriteStream for webergency_stack_core::net::TcpStream {
     fn write_all<'a>(
         &'a mut self,
         buf: &'a [u8],
@@ -64,12 +75,78 @@ impl AsyncStream for webergency_stack_core::net::TcpStream {
     fn flush<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
         Box::pin(async move { webergency_stack_core::net::TcpStream::flush(self).await })
     }
+}
 
-    fn split_io(self) -> (Self, Self) {
-        let cloned = self
-            .try_clone()
-            .expect("Failed to clone TcpStream for full-duplex split");
-        (self, cloned)
+impl AsyncStream for webergency_stack_core::net::TcpStream {
+    type ReadHalf = Self;
+    type WriteHalf = Self;
+
+    fn try_split_io(self) -> io::Result<(Self::ReadHalf, Self::WriteHalf)> {
+        let writer = self.try_clone()?;
+        Ok((self, writer))
+    }
+}
+
+impl AsyncReadStream for webergency_stack_core::net::tls::AsyncTlsReadHalf {
+    fn read<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+        Box::pin(
+            async move { webergency_stack_core::net::tls::AsyncTlsReadHalf::read(self, buf).await },
+        )
+    }
+}
+
+impl AsyncWriteStream for webergency_stack_core::net::tls::AsyncTlsWriteHalf {
+    fn write_all<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            webergency_stack_core::net::tls::AsyncTlsWriteHalf::write_all(self, buf).await
+        })
+    }
+
+    fn flush<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(
+            async move { webergency_stack_core::net::tls::AsyncTlsWriteHalf::flush(self).await },
+        )
+    }
+}
+
+impl AsyncReadStream for webergency_stack_core::net::tls::AsyncTlsStream {
+    fn read<'a>(
+        &'a mut self,
+        buf: &'a mut [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<usize>> + Send + 'a>> {
+        Box::pin(
+            async move { webergency_stack_core::net::tls::AsyncTlsStream::read(self, buf).await },
+        )
+    }
+}
+
+impl AsyncWriteStream for webergency_stack_core::net::tls::AsyncTlsStream {
+    fn write_all<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            webergency_stack_core::net::tls::AsyncTlsStream::write_all(self, buf).await
+        })
+    }
+
+    fn flush<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move { webergency_stack_core::net::tls::AsyncTlsStream::flush(self).await })
+    }
+}
+
+impl AsyncStream for webergency_stack_core::net::tls::AsyncTlsStream {
+    type ReadHalf = webergency_stack_core::net::tls::AsyncTlsReadHalf;
+    type WriteHalf = webergency_stack_core::net::tls::AsyncTlsWriteHalf;
+
+    fn try_split_io(self) -> io::Result<(Self::ReadHalf, Self::WriteHalf)> {
+        webergency_stack_core::net::tls::AsyncTlsStream::try_split_io(self)
     }
 }
 
@@ -80,7 +157,7 @@ pub struct FramedWrite<S, C> {
     write_buf: BytesMut,
 }
 
-impl<S: AsyncStream, C> FramedWrite<S, C> {
+impl<S: AsyncWriteStream, C> FramedWrite<S, C> {
     pub async fn feed<I>(&mut self, item: I) -> Result<(), C::Error>
     where
         C: Encoder<I>,
@@ -121,7 +198,7 @@ pub struct FramedRead<S, C> {
     read_buf: BytesMut,
 }
 
-impl<S: AsyncStream, C: Decoder> FramedRead<S, C> {
+impl<S: AsyncReadStream, C: Decoder> FramedRead<S, C> {
     pub async fn next(&mut self) -> Option<Result<C::Item, C::Error>> {
         loop {
             match self.codec.decode(&mut self.read_buf) {
@@ -177,9 +254,14 @@ impl<S, C> Framed<S, C> {
     }
 }
 
+pub type FramedSplit<S, C> = (
+    FramedWrite<<S as AsyncStream>::WriteHalf, C>,
+    FramedRead<<S as AsyncStream>::ReadHalf, C>,
+);
+
 impl<S: AsyncStream, C: Clone> Framed<S, C> {
-    pub fn split(self) -> (FramedWrite<S, C>, FramedRead<S, C>) {
-        let (write_stream, read_stream) = self.stream.split_io();
+    pub fn try_split(self) -> io::Result<FramedSplit<S, C>> {
+        let (read_stream, write_stream) = self.stream.try_split_io()?;
         let writer = FramedWrite {
             stream: write_stream,
             codec: self.codec.clone(),
@@ -190,7 +272,7 @@ impl<S: AsyncStream, C: Clone> Framed<S, C> {
             codec: self.codec,
             read_buf: self.read_buf,
         };
-        (writer, reader)
+        Ok((writer, reader))
     }
 }
 

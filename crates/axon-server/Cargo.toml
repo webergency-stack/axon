@@ -13,7 +13,7 @@ axon-protocol = { workspace = true }
 axon-storage = { workspace = true }
 axon-engine = { workspace = true }
 axon-mesh = { workspace = true }
-webergency-stack-core = { workspace = true }
+webergency-stack-core = { workspace = true, features = ["consensus", "sys"] }
 
 [dev-dependencies]
 

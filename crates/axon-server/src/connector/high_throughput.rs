@@ -1,6 +1,6 @@
-use std::net::SocketAddr;
 use axon_protocol::log;
 use axon_protocol::sync::CancellationToken;
+use std::net::SocketAddr;
 use webergency_stack_core::net::TcpListener;
 use webergency_stack_core::rt::{select, spawn};
 
@@ -10,7 +10,7 @@ use crate::connector::connection::{ConnectionContext, ConnectionHandler};
 pub struct HighThroughputConnector {
     config: HighThroughputConfig,
     context: ConnectionContext,
-    tls_acceptor: Option<crate::tls::TlsAcceptor>,
+    tls_acceptor: Option<webergency_stack_core::net::tls::TlsAcceptor>,
 }
 
 impl HighThroughputConnector {
@@ -22,7 +22,10 @@ impl HighThroughputConnector {
         }
     }
 
-    pub fn with_tls(mut self, tls_acceptor: Option<crate::tls::TlsAcceptor>) -> Self {
+    pub fn with_tls(
+        mut self,
+        tls_acceptor: Option<webergency_stack_core::net::tls::TlsAcceptor>,
+    ) -> Self {
         self.tls_acceptor = tls_acceptor;
         self
     }
