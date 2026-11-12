@@ -2,7 +2,7 @@ use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use webergency_stack_core::rt::{AsyncMutex, AsyncRwLock as RwLock};
+use webergency_stack_core::rt::AsyncRwLock as RwLock;
 
 use axon_protocol::bytes::Bytes;
 use axon_protocol::json::{CodecError, FromJson, ToJson, Value, json};
@@ -19,7 +19,7 @@ use axon_engine::processor::pubsub::OverflowPolicy;
 use axon_engine::{
     AclEngine, AclRule, AclSnapshot, AxonApiKeyEntry, AxonUserEntry, NackOutcome, Permission,
     QueueConfig, QueueRouter, QueueRouterError, QueueRouterSnapshot, QueueType, QuotaManager,
-    QuotaSnapshot, SessionRegistry, SessionRegistrySnapshot, SessionState,
+    QuotaSnapshot, SessionRegistry, SessionRegistrySnapshot, SessionState, StorageTier,
 };
 
 use crate::dispatch::{ServerPush, SessionDispatcher};
@@ -137,6 +137,29 @@ fn write_file_durable(path: &Path, bytes: &[u8]) -> Result<(), ConsensusError> {
     Ok(())
 }
 
+fn persist_snapshot_meta_only(
+    dir: &Path,
+    last_applied_log: Option<LogId<u64>>,
+    last_membership: &StoredMembership<u64, BasicNode>,
+) -> Result<(), ConsensusError> {
+    std::fs::create_dir_all(dir).map_err(|e| {
+        ConsensusError::io_ctx(
+            format!("Failed to create snapshot directory {}", dir.display()),
+            e,
+        )
+    })?;
+
+    let mut meta_map = std::collections::BTreeMap::new();
+    meta_map.insert("last_applied_log".to_string(), last_applied_log.to_json());
+    meta_map.insert("last_membership".to_string(), last_membership.to_json());
+    let meta_json = webergency_stack_core::codec::to_json_string(&ConfigValue::Object(meta_map));
+
+    let meta_path = dir.join("snapshot_meta.json");
+    write_file_durable(&meta_path, meta_json.as_bytes())?;
+
+    Ok(())
+}
+
 fn persist_snapshot_files(
     dir: &Path,
     snap_bytes: &[u8],
@@ -153,30 +176,25 @@ fn persist_snapshot_files(
     let snap_path = dir.join("snapshot.json");
     write_file_durable(&snap_path, snap_bytes)?;
 
-    let mut meta_map = std::collections::BTreeMap::new();
-    meta_map.insert("last_applied_log".to_string(), last_applied_log.to_json());
-    meta_map.insert("last_membership".to_string(), last_membership.to_json());
-    let meta_json = webergency_stack_core::codec::to_json_string(&ConfigValue::Object(meta_map));
-
-    let meta_path = dir.join("snapshot_meta.json");
-    write_file_durable(&meta_path, meta_json.as_bytes())?;
-
-    Ok(())
+    persist_snapshot_meta_only(dir, last_applied_log, last_membership)
 }
 
 #[derive(Clone)]
 pub struct AxonSnapshotBuilder {
+    group_id: usize,
     data: Vec<u8>,
     last_applied_log: Option<LogId<u64>>,
     last_membership: StoredMembership<u64, BasicNode>,
     persistence_dir: Option<PathBuf>,
+    router: Arc<RwLock<QueueRouter>>,
     current_snapshot: Arc<RwLock<Option<Snapshot<MeshTypeConfig>>>>,
-    snapshot_gate: Arc<AsyncMutex<()>>,
+    snapshot_gate: Arc<RwLock<()>>,
 }
 
 impl std::fmt::Debug for AxonSnapshotBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AxonSnapshotBuilder")
+            .field("group_id", &self.group_id)
             .field("data_len", &self.data.len())
             .field("last_applied_log", &self.last_applied_log)
             .field("persistence_dir", &self.persistence_dir)
@@ -186,7 +204,7 @@ impl std::fmt::Debug for AxonSnapshotBuilder {
 
 impl RaftSnapshotBuilder<MeshTypeConfig> for AxonSnapshotBuilder {
     async fn build_snapshot(&mut self) -> Result<Snapshot<MeshTypeConfig>, StorageError<u64>> {
-        let _gate = self.snapshot_gate.lock().await;
+        let _gate = self.snapshot_gate.write().await;
 
         let should_persist = match *self.current_snapshot.read().await {
             None => true,
@@ -197,20 +215,33 @@ impl RaftSnapshotBuilder<MeshTypeConfig> for AxonSnapshotBuilder {
             last_log_id: self.last_applied_log,
             last_membership: self.last_membership.clone(),
             snapshot_id: format!(
-                "snapshot-{}",
+                "snapshot-g{}-{}",
+                self.group_id,
                 self.last_applied_log.map(|l| l.index).unwrap_or(0)
             ),
         };
 
         if should_persist {
             if let Some(ref dir) = self.persistence_dir {
-                persist_snapshot_files(
-                    dir,
-                    &self.data,
-                    self.last_applied_log,
-                    &self.last_membership,
-                )
-                .map_err(StorageError::new)?;
+                let _ = self.router.read().await.sync_all_stream_wals();
+                if self.group_id == 0 {
+                    persist_snapshot_files(
+                        dir,
+                        &self.data,
+                        self.last_applied_log,
+                        &self.last_membership,
+                    )
+                    .map_err(StorageError::new)?;
+                } else {
+                    if !self.data.is_empty()
+                        && let Some(root_dir) = dir.parent()
+                    {
+                        write_file_durable(&root_dir.join("snapshot.json"), &self.data)
+                            .map_err(StorageError::new)?;
+                    }
+                    persist_snapshot_meta_only(dir, self.last_applied_log, &self.last_membership)
+                        .map_err(StorageError::new)?;
+                }
             }
 
             *self.current_snapshot.write().await = Some(Snapshot {
@@ -228,6 +259,7 @@ impl RaftSnapshotBuilder<MeshTypeConfig> for AxonSnapshotBuilder {
 
 #[derive(Clone)]
 pub struct AxonStateMachine {
+    group_id: usize,
     router: Arc<RwLock<QueueRouter>>,
     sessions: Arc<RwLock<SessionRegistry>>,
     acls: Arc<RwLock<AclEngine>>,
@@ -237,14 +269,16 @@ pub struct AxonStateMachine {
     last_applied_log: Arc<RwLock<Option<LogId<u64>>>>,
     last_membership: Arc<RwLock<StoredMembership<u64, BasicNode>>>,
     current_snapshot: Arc<RwLock<Option<Snapshot<MeshTypeConfig>>>>,
-    snapshot_gate: Arc<AsyncMutex<()>>,
+    snapshot_gate: Arc<RwLock<()>>,
     persistence_dir: Option<std::path::PathBuf>,
     cluster_secret: Arc<str>,
 }
 
 impl std::fmt::Debug for AxonStateMachine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AxonStateMachine").finish_non_exhaustive()
+        f.debug_struct("AxonStateMachine")
+            .field("group_id", &self.group_id)
+            .finish_non_exhaustive()
     }
 }
 
@@ -267,6 +301,7 @@ impl AxonStateMachine {
         quotas: Arc<RwLock<QuotaManager>>,
     ) -> Self {
         Self {
+            group_id: 0,
             router,
             sessions,
             acls,
@@ -276,7 +311,7 @@ impl AxonStateMachine {
             last_applied_log: Arc::new(RwLock::new(None)),
             last_membership: Arc::new(RwLock::new(StoredMembership::default())),
             current_snapshot: Arc::new(RwLock::new(None)),
-            snapshot_gate: Arc::new(AsyncMutex::new(())),
+            snapshot_gate: Arc::new(RwLock::new(())),
             persistence_dir: None,
             cluster_secret: Arc::from(""),
         }
@@ -290,6 +325,43 @@ impl AxonStateMachine {
     pub fn with_cluster_secret(mut self, secret: impl Into<Arc<str>>) -> Self {
         self.cluster_secret = secret.into();
         self
+    }
+
+    /// Forks a sibling `AxonStateMachine` handle for Multi-Raft group `group_id`.
+    /// Shares all broker state (`router`, `sessions`, `acls`, `quotas`, `dispatcher`,
+    /// `snapshot_gate`) while isolating per-group Raft `last_applied_log` and `last_membership`.
+    pub fn fork_for_group(
+        &self,
+        group_id: usize,
+        persistence_dir: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            group_id,
+            router: self.router.clone(),
+            sessions: self.sessions.clone(),
+            acls: self.acls.clone(),
+            quotas: self.quotas.clone(),
+            dispatcher: self.dispatcher.clone(),
+            disconnected_grace_flag: self.disconnected_grace_flag.clone(),
+            last_applied_log: Arc::new(RwLock::new(None)),
+            last_membership: Arc::new(RwLock::new(StoredMembership::default())),
+            current_snapshot: Arc::new(RwLock::new(None)),
+            snapshot_gate: self.snapshot_gate.clone(),
+            persistence_dir,
+            cluster_secret: self.cluster_secret.clone(),
+        }
+    }
+
+    pub fn group_id(&self) -> usize {
+        self.group_id
+    }
+
+    pub async fn last_applied_index(&self) -> u64 {
+        self.last_applied_log
+            .read()
+            .await
+            .map(|l| l.index)
+            .unwrap_or(0)
     }
 
     pub fn cluster_secret(&self) -> &str {
@@ -442,6 +514,28 @@ impl AxonStateMachine {
             return Ok(());
         };
 
+        let _ = self.router.read().await.sync_all_stream_wals();
+
+        if self.group_id > 0 {
+            let last_applied_log = *self.last_applied_log.read().await;
+            let last_membership = self.last_membership.read().await.clone();
+            persist_snapshot_meta_only(dir, last_applied_log, &last_membership)?;
+            let meta = SnapshotMeta {
+                last_log_id: last_applied_log,
+                last_membership,
+                snapshot_id: format!(
+                    "snapshot-g{}-{}",
+                    self.group_id,
+                    last_applied_log.map(|l| l.index).unwrap_or(0)
+                ),
+            };
+            *self.current_snapshot.write().await = Some(Snapshot {
+                meta,
+                snapshot: Box::new(Cursor::new(Vec::new())),
+            });
+            return Ok(());
+        }
+
         let (last_applied_log, last_membership, envelope) =
             self.capture_snapshot_envelope_unlocked().await;
 
@@ -468,12 +562,43 @@ impl AxonStateMachine {
     }
 
     pub async fn save_snapshot_to_disk(&self) -> Result<(), ConsensusError> {
-        let _gate = self.snapshot_gate.lock().await;
+        let _gate = self.snapshot_gate.write().await;
         self.save_snapshot_to_disk_unlocked().await
     }
 
+    /// Restores only `last_applied_log` and `last_membership` from `snapshot_meta.json`
+    /// for non-zero Multi-Raft shard groups (`1..N-1`) after Group `0` loaded `snapshot.json`.
+    pub async fn load_group_meta_from_disk(&mut self) -> Result<bool, String> {
+        let _gate = self.snapshot_gate.write().await;
+        let Some(ref dir) = self.persistence_dir else {
+            return Ok(false);
+        };
+        let meta_path = dir.join("snapshot_meta.json");
+        if !meta_path.exists() {
+            return Ok(false);
+        }
+        let meta_str = std::fs::read_to_string(&meta_path)
+            .map_err(|e| format!("Failed to read {}: {e}", meta_path.display()))?;
+        if let Ok(val) = webergency_stack_core::codec::parse_json(&meta_str)
+            && let Some(obj) = val.as_object()
+        {
+            if let Some(la_val) = obj.get("last_applied_log")
+                && let Ok(la) = Option::<LogId<u64>>::from_json(la_val)
+            {
+                *self.last_applied_log.write().await = la;
+            }
+            if let Some(lm_val) = obj.get("last_membership")
+                && let Ok(lm) = StoredMembership::<u64, BasicNode>::from_json(lm_val)
+            {
+                *self.last_membership.write().await = lm;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub async fn load_snapshot_from_disk(&mut self) -> Result<bool, String> {
-        let _gate = self.snapshot_gate.lock().await;
+        let _gate = self.snapshot_gate.write().await;
 
         let Some(ref dir) = self.persistence_dir else {
             return Ok(false);
@@ -603,6 +728,81 @@ impl AxonStateMachine {
                 now_ms,
             } => {
                 let payload = Bytes::from(payload);
+                // Fast concurrent read-lock path for MultiConsumer streams and unbounded !retain PubSub
+                {
+                    let router = self.router.read().await;
+                    match router.get_queue(&queue) {
+                        None => return MeshResponse::Error(format!("Queue not found: {}", queue)),
+                        Some(q) if q.config().queue_type == QueueType::MultiConsumer => {
+                            let res = if let Some(pid) = partition {
+                                router
+                                    .publish_stream_partition_concurrent(
+                                        &queue,
+                                        pid,
+                                        payload,
+                                        if topic.is_empty() { None } else { Some(topic) },
+                                        now_ms,
+                                    )
+                                    .map(|off| (pid, off))
+                            } else if !topic.is_empty() {
+                                router.publish_stream_keyed_concurrent(
+                                    &queue, &topic, payload, now_ms,
+                                )
+                            } else {
+                                router
+                                    .publish_stream_concurrent(&queue, payload)
+                                    .map(|off| (0usize, off))
+                            };
+                            drop(router);
+                            return match res {
+                                Ok((pid, offset)) => {
+                                    self.dispatcher.notify_queue_watchers(
+                                        &queue,
+                                        ServerPush::StreamAvailable {
+                                            queue: Arc::from(queue.as_str()),
+                                        },
+                                    );
+                                    MeshResponse::Published {
+                                        offset,
+                                        deduplicated: false,
+                                        partition: pid,
+                                    }
+                                }
+                                Err(e) => MeshResponse::Error(e.to_string()),
+                            };
+                        }
+                        Some(q)
+                            if q.config().queue_type == QueueType::PubSub
+                                && !retain
+                                && q.config().overflow_policy == OverflowPolicy::DropOldest =>
+                        {
+                            let (msg_id, matched) = router
+                                .match_pubsub_ephemeral(&queue, &topic)
+                                .unwrap_or((0, Default::default()));
+                            drop(router);
+                            if !matched.is_empty() {
+                                let q_arc: Arc<str> = Arc::from(queue.as_str());
+                                let t_arc: Arc<str> = Arc::from(topic.as_str());
+                                self.dispatcher.deliver_pubsub_matched(
+                                    &matched, &q_arc, &t_arc, msg_id, &payload, false,
+                                );
+                                if self.has_disconnected_grace_sessions() {
+                                    let mut sessions = self.sessions.write().await;
+                                    for sub_id in &matched {
+                                        sessions.buffer_missed_message(sub_id, payload.clone());
+                                    }
+                                }
+                            }
+                            return MeshResponse::Published {
+                                offset: 0,
+                                deduplicated: false,
+                                partition: 0,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+
                 let mut router = self.router.write().await;
                 let q_type = router.get_queue(&queue).map(|q| q.config().queue_type);
                 if let Some(q_type) = q_type {
@@ -670,7 +870,7 @@ impl AxonStateMachine {
                         QueueType::MultiConsumer => {
                             let res = if let Some(pid) = partition {
                                 router
-                                    .publish_stream_partition(
+                                    .publish_stream_partition_concurrent(
                                         &queue,
                                         pid,
                                         payload,
@@ -679,10 +879,12 @@ impl AxonStateMachine {
                                     )
                                     .map(|off| (pid, off))
                             } else if !topic.is_empty() {
-                                router.publish_stream_keyed(&queue, &topic, payload, now_ms)
+                                router.publish_stream_keyed_concurrent(
+                                    &queue, &topic, payload, now_ms,
+                                )
                             } else {
                                 router
-                                    .publish_stream(&queue, payload)
+                                    .publish_stream_concurrent(&queue, payload)
                                     .map(|off| (0usize, off))
                             };
                             drop(router);
@@ -717,6 +919,33 @@ impl AxonStateMachine {
                 deliver_at_ms,
                 now_ms,
             } => {
+                {
+                    let router = self.router.read().await;
+                    match router.get_queue(&queue) {
+                        None => return MeshResponse::Error(format!("Queue not found: {}", queue)),
+                        Some(q) if q.queue_type() == QueueType::MultiConsumer => {
+                            let byte_payloads = payloads.into_iter().map(Bytes::from).collect();
+                            let published_count = router
+                                .publish_stream_batch_concurrent(&queue, byte_payloads)
+                                .map(|offsets| offsets.len() as u32)
+                                .unwrap_or(0);
+                            drop(router);
+                            if published_count > 0 {
+                                self.dispatcher.notify_queue_watchers(
+                                    &queue,
+                                    ServerPush::StreamAvailable {
+                                        queue: Arc::from(queue.as_str()),
+                                    },
+                                );
+                            }
+                            return MeshResponse::BatchPublished {
+                                count: published_count,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+
                 let mut router = self.router.write().await;
                 let q_type = router.get_queue(&queue).map(|q| q.queue_type());
                 if let Some(q_type) = q_type {
@@ -984,12 +1213,10 @@ impl AxonStateMachine {
                 offset,
                 partition,
             } => {
-                let mut router = self.router.write().await;
-                if let Some(axon_engine::QueueInstance::MultiConsumer { processor, .. }) =
-                    router.get_queue_mut(&queue)
-                {
-                    let _ = processor.commit_partition_offset(partition, &group_id, offset);
-                }
+                let router = self.router.read().await;
+                let _ = router.commit_stream_partition_offset_concurrent(
+                    &queue, partition, &group_id, offset,
+                );
                 MeshResponse::Ok
             }
 
@@ -1158,6 +1385,15 @@ impl AxonStateMachine {
                 MeshResponse::Ok
             }
 
+            MeshCommand::SetQueueStorageTier { name, storage_tier } => {
+                let tier = StorageTier::from_str_name(&storage_tier);
+                let router = self.router.read().await;
+                match router.set_queue_storage_tier(&name, tier) {
+                    Ok(()) => MeshResponse::Ok,
+                    Err(e) => MeshResponse::Error(e.to_string()),
+                }
+            }
+
             MeshCommand::DeleteQueue { name } => {
                 let mut router = self.router.write().await;
                 let _ = router.delete_queue(&name);
@@ -1306,7 +1542,7 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
     async fn applied_state(
         &mut self,
     ) -> Result<(Option<LogId<u64>>, StoredMembership<u64, BasicNode>), StorageError<u64>> {
-        let _gate = self.snapshot_gate.lock().await;
+        let _gate = self.snapshot_gate.write().await;
         let last_applied = *self.last_applied_log.read().await;
         let last_membership = self.last_membership.read().await.clone();
         Ok((last_applied, last_membership))
@@ -1317,18 +1553,152 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
         I: IntoIterator<Item = Entry<MeshTypeConfig>> + Send,
         I::IntoIter: Send,
     {
-        let _gate = self.snapshot_gate.lock().await;
+        let _gate = self.snapshot_gate.read().await;
 
-        let mut responses = Vec::new();
+        let mut iter = entries.into_iter().peekable();
+        let (lower, _) = iter.size_hint();
+        let mut responses = Vec::with_capacity(lower);
         let mut latest_log_id = None;
 
-        for entry in entries {
+        while let Some(entry) = iter.next() {
             let log_id = *entry.get_log_id();
             latest_log_id = Some(log_id);
 
             match entry.payload {
                 EntryPayload::Blank => {
                     responses.push(MeshResponse::Ok);
+                }
+                EntryPayload::Normal(MeshCommand::Publish {
+                    queue,
+                    topic,
+                    payload,
+                    retain: false,
+                    deliver_at_ms: None,
+                    job_id: None,
+                    priority: None,
+                    partition,
+                    repeat_every_ms: None,
+                    now_ms,
+                }) if topic.is_empty()
+                    && matches!(
+                        iter.peek().map(|e| &e.payload),
+                        Some(EntryPayload::Normal(MeshCommand::Publish {
+                            queue: q2,
+                            topic: t2,
+                            retain: false,
+                            deliver_at_ms: None,
+                            job_id: None,
+                            priority: None,
+                            partition: p2,
+                            repeat_every_ms: None,
+                            ..
+                        })) if q2 == &queue && t2.is_empty() && *p2 == partition
+                    ) =>
+                {
+                    let pid = partition.unwrap_or(0);
+                    let stream_meta = {
+                        let router = self.router.read().await;
+                        match router.get_queue(&queue) {
+                            Some(axon_engine::QueueInstance::MultiConsumer {
+                                config,
+                                processor,
+                            }) => Some((
+                                config.max_messages,
+                                processor.len(),
+                                processor.num_partitions(),
+                            )),
+                            _ => None,
+                        }
+                    };
+
+                    if let Some((max_msgs, cur_len, num_parts)) = stream_meta
+                        && pid < num_parts
+                        && cur_len.saturating_add(2) <= max_msgs
+                    {
+                        let mut batch_payloads = Vec::with_capacity(64);
+                        batch_payloads.push(Bytes::from(payload));
+
+                        while cur_len.saturating_add(batch_payloads.len()) < max_msgs {
+                            let matches_next = matches!(
+                                iter.peek().map(|e| &e.payload),
+                                Some(EntryPayload::Normal(MeshCommand::Publish {
+                                    queue: q2,
+                                    topic: t2,
+                                    retain: false,
+                                    deliver_at_ms: None,
+                                    job_id: None,
+                                    priority: None,
+                                    partition: p2,
+                                    repeat_every_ms: None,
+                                    ..
+                                })) if q2 == &queue && t2.is_empty() && *p2 == partition
+                            );
+                            if !matches_next {
+                                break;
+                            }
+                            let next_entry = iter.next().unwrap();
+                            latest_log_id = Some(*next_entry.get_log_id());
+                            if let EntryPayload::Normal(MeshCommand::Publish {
+                                payload: next_payload,
+                                ..
+                            }) = next_entry.payload
+                            {
+                                batch_payloads.push(Bytes::from(next_payload));
+                            }
+                        }
+
+                        let run_len = batch_payloads.len();
+                        let batch_res = {
+                            let router = self.router.read().await;
+                            router.publish_stream_batch_partition_concurrent(
+                                &queue,
+                                pid,
+                                batch_payloads,
+                                now_ms,
+                            )
+                        };
+                        match batch_res {
+                            Ok(offsets) => {
+                                if !offsets.is_empty() {
+                                    self.dispatcher.notify_queue_watchers(
+                                        &queue,
+                                        ServerPush::StreamAvailable {
+                                            queue: Arc::from(queue.as_str()),
+                                        },
+                                    );
+                                }
+                                for offset in offsets {
+                                    responses.push(MeshResponse::Published {
+                                        offset,
+                                        deduplicated: false,
+                                        partition: pid,
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                for _ in 0..run_len {
+                                    responses.push(MeshResponse::Error(msg.clone()));
+                                }
+                            }
+                        }
+                    } else {
+                        let resp = self
+                            .apply_command(MeshCommand::Publish {
+                                queue,
+                                topic,
+                                payload,
+                                retain: false,
+                                deliver_at_ms: None,
+                                job_id: None,
+                                priority: None,
+                                partition,
+                                repeat_every_ms: None,
+                                now_ms,
+                            })
+                            .await;
+                        responses.push(resp);
+                    }
                 }
                 EntryPayload::Normal(cmd) => {
                     let resp = self.apply_command(cmd).await;
@@ -1350,18 +1720,19 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        let _gate = self.snapshot_gate.lock().await;
+        let _gate = self.snapshot_gate.write().await;
 
         let (last_applied_log, last_membership, envelope) =
             self.capture_snapshot_envelope_unlocked().await;
-
         let data = axon_protocol::json::to_vec(&envelope).unwrap_or_default();
 
         AxonSnapshotBuilder {
+            group_id: self.group_id,
             data,
             last_applied_log,
             last_membership,
             persistence_dir: self.persistence_dir.clone(),
+            router: self.router.clone(),
             current_snapshot: self.current_snapshot.clone(),
             snapshot_gate: self.snapshot_gate.clone(),
         }
@@ -1378,7 +1749,7 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
         meta: &SnapshotMeta<u64, BasicNode>,
         snapshot: Box<Cursor<Vec<u8>>>,
     ) -> Result<(), StorageError<u64>> {
-        let _gate = self.snapshot_gate.lock().await;
+        let _gate = self.snapshot_gate.write().await;
 
         let snap_bytes = snapshot.into_inner();
         if !snap_bytes.is_empty() {
@@ -1424,7 +1795,7 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<Snapshot<MeshTypeConfig>>, StorageError<u64>> {
-        let _gate = self.snapshot_gate.lock().await;
+        let _gate = self.snapshot_gate.write().await;
         let snap = self.current_snapshot.read().await.clone();
         Ok(snap)
     }

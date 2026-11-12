@@ -649,11 +649,15 @@ pub async fn handle_admin_request_with_secret(
             max_bytes,
             overflow_policy,
             dlq,
+            storage_tier,
             partitions,
-            ..
         } => {
+            let is_stream = matches!(
+                queue_type.to_ascii_lowercase().as_str(),
+                "multi_consumer" | "multiconsumer" | "stream"
+            );
             let cmd = MeshCommand::UpsertQueue {
-                name,
+                name: name.clone(),
                 queue_type,
                 max_messages,
                 max_bytes,
@@ -663,11 +667,23 @@ pub async fn handle_admin_request_with_secret(
             };
             let resp = admin_raft_write(raft, cluster_secret, cmd).await?;
             match resp {
-                MeshResponse::Ok => Ok(AdminResponse {
-                    status: "ok".to_string(),
-                    message: Some("Queue created/updated successfully".to_string()),
-                    ..Default::default()
-                }),
+                MeshResponse::Ok => {
+                    if is_stream
+                        && let Some(tier) = storage_tier
+                        && !tier.trim().is_empty()
+                    {
+                        let tier_cmd = MeshCommand::SetQueueStorageTier {
+                            name,
+                            storage_tier: tier,
+                        };
+                        let _ = admin_raft_write(raft, cluster_secret, tier_cmd).await?;
+                    }
+                    Ok(AdminResponse {
+                        status: "ok".to_string(),
+                        message: Some("Queue created/updated successfully".to_string()),
+                        ..Default::default()
+                    })
+                }
                 MeshResponse::Error(err) => Err(err),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),

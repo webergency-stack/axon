@@ -156,6 +156,8 @@ impl<S: AsyncWriteStream, C> FramedWrite<S, C> {
     }
 }
 
+const DIRECT_READ_CHUNK_SIZE: usize = 65536;
+
 /// Read half of a split `Framed` transport.
 pub struct FramedRead<S, C> {
     stream: S,
@@ -164,6 +166,12 @@ pub struct FramedRead<S, C> {
 }
 
 impl<S: AsyncReadStream, C: Decoder> FramedRead<S, C> {
+    /// Synchronously decodes the next already-buffered frame in `read_buf` without reading from `stream`.
+    #[inline]
+    pub fn try_next(&mut self) -> Result<Option<C::Item>, C::Error> {
+        self.codec.decode(&mut self.read_buf)
+    }
+
     pub async fn next(&mut self) -> Option<Result<C::Item, C::Error>> {
         loop {
             match self.codec.decode(&mut self.read_buf) {
@@ -172,8 +180,8 @@ impl<S: AsyncReadStream, C: Decoder> FramedRead<S, C> {
                 Err(e) => return Some(Err(e)),
             }
 
-            let mut temp = [0u8; 8192];
-            match self.stream.read(&mut temp).await {
+            let chunk = self.read_buf.write_buf(DIRECT_READ_CHUNK_SIZE);
+            match self.stream.read(chunk).await {
                 Ok(0) => {
                     if self.read_buf.is_empty() {
                         return None;
@@ -188,7 +196,7 @@ impl<S: AsyncReadStream, C: Decoder> FramedRead<S, C> {
                     }
                 }
                 Ok(n) => {
-                    self.read_buf.extend_from_slice(&temp[..n]);
+                    self.read_buf.advance_mut(n);
                 }
                 Err(e) => return Some(Err(e.into())),
             }
@@ -209,8 +217,8 @@ impl<S, C> Framed<S, C> {
         Self {
             stream,
             codec,
-            read_buf: BytesMut::with_capacity(8192),
-            write_buf: BytesMut::with_capacity(8192),
+            read_buf: BytesMut::with_capacity(DIRECT_READ_CHUNK_SIZE),
+            write_buf: BytesMut::with_capacity(DIRECT_READ_CHUNK_SIZE),
         }
     }
 
@@ -250,8 +258,8 @@ impl<S: AsyncStream, C: Decoder> Framed<S, C> {
                 Err(e) => return Some(Err(e)),
             }
 
-            let mut temp = [0u8; 8192];
-            match self.stream.read(&mut temp).await {
+            let chunk = self.read_buf.write_buf(DIRECT_READ_CHUNK_SIZE);
+            match self.stream.read(chunk).await {
                 Ok(0) => {
                     if self.read_buf.is_empty() {
                         return None;
@@ -266,7 +274,7 @@ impl<S: AsyncStream, C: Decoder> Framed<S, C> {
                     }
                 }
                 Ok(n) => {
-                    self.read_buf.extend_from_slice(&temp[..n]);
+                    self.read_buf.advance_mut(n);
                 }
                 Err(e) => return Some(Err(e.into())),
             }
@@ -585,6 +593,54 @@ mod tests {
 
             let decoded_std = reader.next().await.unwrap().unwrap();
             assert_eq!(decoded_std, std_frame);
+        });
+    }
+
+    #[test]
+    fn framed_64kib_direct_socket_read_with_live_zero_copy_slices() {
+        block_on(async {
+            let framed = Framed::new(MemoryStream::default(), AxonFrameCodec::default());
+            let (mut writer, mut reader) = framed.try_split().unwrap();
+
+            // Feed 160 x 1 KiB frames (~162 KiB total -> spans 3 x 64 KiB direct socket reads)
+            let mut expected = Vec::with_capacity(160);
+            for i in 0..160u32 {
+                let mut body = vec![0u8; 1024];
+                body[0..4].copy_from_slice(&i.to_be_bytes());
+                body[1020..1024].copy_from_slice(&(i ^ 0xDEAD_BEEF).to_be_bytes());
+                let payload = Bytes::from(body);
+                expected.push((i, payload.clone()));
+                writer
+                    .feed(AxonFrame::Standard(StandardFrame::new(
+                        StandardOpcode::Publish,
+                        i,
+                        payload,
+                    )))
+                    .await
+                    .unwrap();
+            }
+            writer.flush::<AxonFrame>().await.unwrap();
+
+            // Hold decoded zero-copy `Bytes` slices alive across subsequent 64 KiB reads
+            let mut retained = Vec::with_capacity(160);
+            for _ in 0..160 {
+                match reader.next().await.unwrap().unwrap() {
+                    AxonFrame::Standard(f) => retained.push((f.correlation_id, f.payload)),
+                    other => panic!("expected Standard frame, got {other:?}"),
+                }
+            }
+            assert_eq!(retained, expected);
+
+            // Drop retained slices and verify unique-Arc buffer reuse on next read cycle
+            drop(retained);
+            let tail = AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::PubAck,
+                999,
+                Bytes::from_static(b"ok"),
+            ));
+            writer.send(tail.clone()).await.unwrap();
+            assert_eq!(reader.next().await.unwrap().unwrap(), tail);
+            assert!(reader.next().await.is_none());
         });
     }
 }

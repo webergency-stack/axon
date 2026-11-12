@@ -10,15 +10,58 @@ use webergency_stack_core::net::{
     MqttConnAck, MqttPacket, MqttProperties, MqttPubAck, MqttPublish, MqttQoS, MqttSubAck,
     MqttUnsubAck, MqttVersion, TopicAliasTable,
 };
-use webergency_stack_core::rt::{mpsc, select, spawn};
+use webergency_stack_core::rt::{mpsc, oneshot, select, spawn};
 
 use axon_engine::Permission;
 use axon_engine::processor::pubsub::matches_topic;
 use axon_mesh::dispatch::ServerPush;
 use axon_mesh::types::{MeshCommand, MeshResponse};
-use axon_mesh::write_or_forward;
 
 use crate::connector::connection::ConnectionContext;
+
+const MAX_MQTT_IN_FLIGHT: usize = 256;
+
+enum MqttPipeSlot {
+    Ready((MqttPacket, MqttVersion)),
+    InFlight(oneshot::Receiver<(MqttPacket, MqttVersion)>),
+    Barrier(oneshot::Sender<()>),
+}
+
+struct StagedMqttOp {
+    pid: u16,
+    pkt_ver: MqttVersion,
+    cmd: MeshCommand,
+    tx: oneshot::Sender<(MqttPacket, MqttVersion)>,
+}
+
+#[inline]
+fn flush_staged_mqtt_ops(
+    staged_ops: &mut Vec<StagedMqttOp>,
+    op_tx: &mpsc::Sender<Vec<StagedMqttOp>>,
+) {
+    if staged_ops.is_empty() {
+        return;
+    }
+    let batch = std::mem::replace(staged_ops, Vec::with_capacity(MAX_MQTT_IN_FLIGHT));
+    let _ = op_tx.try_send(batch);
+}
+
+async fn drain_mqtt_pipeline(
+    staged_ops: &mut Vec<StagedMqttOp>,
+    op_tx: &mpsc::Sender<Vec<StagedMqttOp>>,
+    in_flight_dispatched: &mut usize,
+    pipe_tx: &mpsc::Sender<MqttPipeSlot>,
+) {
+    flush_staged_mqtt_ops(staged_ops, op_tx);
+    if *in_flight_dispatched == 0 {
+        return;
+    }
+    let (btx, brx) = oneshot::channel();
+    if pipe_tx.send(MqttPipeSlot::Barrier(btx)).await.is_ok() {
+        let _ = brx.await;
+    }
+    *in_flight_dispatched = 0;
+}
 
 /// Codec for OASIS MQTT v3.1.1 and v5.0 packets backed by `webergency_stack_core::net::wire::mqtt`.
 #[derive(Debug, Clone)]
@@ -212,7 +255,7 @@ async fn ensure_mqtt_queue_exists(
             dlq: None,
             partitions: None,
         };
-        let _ = write_or_forward(&ctx.raft, &ctx.network_hub, upsert).await;
+        let _ = ctx.multi_raft.write_or_forward(upsert).await;
     }
 
     known_queues.insert(scoped_q.to_string());
@@ -258,8 +301,78 @@ where
     let (mut sink, mut stream_rx) = framed.try_split()?;
 
     let conn_id = ctx.state_machine.dispatcher().alloc_conn_id();
+    let shard_hint = ctx.conn_seq.fetch_add(1, Ordering::Relaxed) as usize;
     let (out_tx, mut out_rx) = mpsc::channel::<(MqttPacket, MqttVersion)>(1024);
     let (push_tx, mut push_rx) = mpsc::channel::<ServerPush>(4096);
+    let (mqtt_pipe_tx, mut mqtt_pipe_rx) = mpsc::channel::<MqttPipeSlot>(MAX_MQTT_IN_FLIGHT * 2);
+    let pipe_out_tx = out_tx.clone();
+    let mqtt_pipe_handle = spawn(async move {
+        while let Some(slot) = mqtt_pipe_rx.recv().await {
+            match slot {
+                MqttPipeSlot::Ready(pkt) => {
+                    if pipe_out_tx.send(pkt).await.is_err() {
+                        break;
+                    }
+                }
+                MqttPipeSlot::InFlight(rx) => {
+                    if let Ok(pkt) = rx.await
+                        && pipe_out_tx.send(pkt).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                MqttPipeSlot::Barrier(done) => {
+                    let _ = done.send(());
+                }
+            }
+        }
+    });
+    let (mqtt_op_tx, mut mqtt_op_rx) = mpsc::channel::<Vec<StagedMqttOp>>(MAX_MQTT_IN_FLIGHT * 8);
+    let driver_multi_raft = ctx.multi_raft.clone();
+    let mqtt_op_driver = spawn(async move {
+        while let Some(mut ops) = mqtt_op_rx.recv().await {
+            while ops.len() < MAX_MQTT_IN_FLIGHT * 2
+                && let Some(more) = mqtt_op_rx.try_recv()
+            {
+                ops.extend(more);
+            }
+            let mut cmds = Vec::with_capacity(ops.len());
+            let mut metas = Vec::with_capacity(ops.len());
+            for op in ops {
+                cmds.push(op.cmd);
+                metas.push((op.pid, op.pkt_ver, op.tx));
+            }
+            let batch_res = driver_multi_raft
+                .write_batch_or_forward_with_hint(cmds, Some(shard_hint))
+                .await;
+            match batch_res {
+                Ok(resps) => {
+                    for ((pid, pkt_ver, tx), resp) in metas.into_iter().zip(resps) {
+                        let reason_code =
+                            if matches!(resp, MeshResponse::Published { .. } | MeshResponse::Ok) {
+                                0x00
+                            } else {
+                                0x80
+                            };
+                        let puback = MqttPacket::PubAck(MqttPubAck {
+                            packet_id: pid,
+                            reason_code,
+                        });
+                        let _ = tx.send((puback, pkt_ver));
+                    }
+                }
+                Err(_) => {
+                    for (pid, pkt_ver, tx) in metas {
+                        let puback = MqttPacket::PubAck(MqttPubAck {
+                            packet_id: pid,
+                            reason_code: 0x80,
+                        });
+                        let _ = tx.send((puback, pkt_ver));
+                    }
+                }
+            }
+        }
+    });
     let shared_subs: Arc<std::sync::RwLock<Vec<(String, String, u8)>>> =
         Arc::new(std::sync::RwLock::new(Vec::new()));
     let negotiated_version = Arc::new(AtomicU8::new(mqtt_version_to_u8(MqttVersion::V5)));
@@ -285,7 +398,7 @@ where
                     if sink.feed(pkt).await.is_err() {
                         break;
                     }
-                    for _ in 0..63 {
+                    for _ in 0..(MAX_MQTT_IN_FLIGHT - 1) {
                         if let Some(next_direct) = out_rx.try_recv() {
                             if sink.feed(next_direct).await.is_err() {
                                 break;
@@ -379,9 +492,30 @@ where
     let mut grace_ms = 0u64;
     let mut topic_aliases = TopicAliasTable::new(64);
     let mut known_queues: HashSet<String> = HashSet::new();
+    let mut in_flight_dispatched: usize = 0;
+    let mut staged_mqtt_ops: Vec<StagedMqttOp> = Vec::new();
 
-    // Pure inbound MQTT reader loop (never cancelled by outbound broker events)
-    while let Some(frame_res) = stream_rx.next().await {
+    // Pure inbound MQTT reader loop: drains ready buffered packets before flushing staged QoS 1 writes
+    loop {
+        let frame_res = if staged_mqtt_ops.len() < MAX_MQTT_IN_FLIGHT {
+            match stream_rx.try_next() {
+                Ok(Some(item)) => Ok(item),
+                Ok(None) => {
+                    flush_staged_mqtt_ops(&mut staged_mqtt_ops, &mqtt_op_tx);
+                    match stream_rx.next().await {
+                        Some(res) => res,
+                        None => break,
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            flush_staged_mqtt_ops(&mut staged_mqtt_ops, &mqtt_op_tx);
+            match stream_rx.next().await {
+                Some(res) => res,
+                None => break,
+            }
+        };
         let (pkt, pkt_ver) = match frame_res {
             Ok(v) => v,
             Err(_) => break,
@@ -393,6 +527,14 @@ where
 
         match pkt {
             MqttPacket::Connect(conn) => {
+                drain_mqtt_pipeline(
+                    &mut staged_mqtt_ops,
+                    &mqtt_op_tx,
+                    &mut in_flight_dispatched,
+                    &mqtt_pipe_tx,
+                )
+                .await;
+
                 if ctx.is_draining.load(Ordering::Relaxed) {
                     let ack = MqttPacket::ConnAck(MqttConnAck {
                         session_present: false,
@@ -473,7 +615,10 @@ where
                     requested_grace_ms: grace_ms,
                     max_grace_ms: ctx.max_grace_period_ms,
                 };
-                let _ = write_or_forward(&ctx.raft, &ctx.network_hub, reg_cmd).await;
+                let _ = ctx
+                    .multi_raft
+                    .write_or_forward_with_hint(reg_cmd, Some(shard_hint))
+                    .await;
 
                 let mut ack_props = MqttProperties::default();
                 if version == MqttVersion::V5 {
@@ -543,7 +688,15 @@ where
                             packet_id: pid,
                             reason_code: 0x87, // Not Authorized
                         });
-                        let _ = out_tx.send((nack, version)).await;
+                        if mqtt_pipe_tx
+                            .send(MqttPipeSlot::Ready((nack, version)))
+                            .await
+                            .is_ok()
+                        {
+                            in_flight_dispatched += 1;
+                        } else {
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -616,7 +769,10 @@ where
                                 repeat_every_ms: None,
                                 now_ms: current_time_ms(),
                             };
-                            let _ = write_or_forward(&ctx.raft, &ctx.network_hub, cmd).await;
+                            let _ = ctx
+                                .multi_raft
+                                .write_or_forward_with_hint(cmd, Some(shard_hint))
+                                .await;
                             continue;
                         }
                     }
@@ -636,22 +792,40 @@ where
                     now_ms: current_time_ms(),
                 };
 
-                if let Ok(MeshResponse::Published { .. }) =
-                    write_or_forward(&ctx.raft, &ctx.network_hub, cmd).await
-                    && pub_pkt.qos != MqttQoS::AtMostOnce
+                if pub_pkt.qos != MqttQoS::AtMostOnce
                     && let Some(pid) = pub_pkt.packet_id
                 {
-                    let puback = MqttPacket::PubAck(MqttPubAck {
-                        packet_id: pid,
-                        reason_code: 0x00,
-                    });
-                    if out_tx.send((puback, version)).await.is_err() {
+                    let (tx, rx) = oneshot::channel();
+                    if mqtt_pipe_tx.send(MqttPipeSlot::InFlight(rx)).await.is_err() {
                         break;
                     }
+                    in_flight_dispatched += 1;
+                    staged_mqtt_ops.push(StagedMqttOp {
+                        pid,
+                        pkt_ver: version,
+                        cmd,
+                        tx,
+                    });
+                    if staged_mqtt_ops.len() >= MAX_MQTT_IN_FLIGHT {
+                        flush_staged_mqtt_ops(&mut staged_mqtt_ops, &mqtt_op_tx);
+                    }
+                } else {
+                    let _ = ctx
+                        .multi_raft
+                        .write_or_forward_with_hint(cmd, Some(shard_hint))
+                        .await;
                 }
             }
 
             MqttPacket::Subscribe(sub_pkt) => {
+                drain_mqtt_pipeline(
+                    &mut staged_mqtt_ops,
+                    &mqtt_op_tx,
+                    &mut in_flight_dispatched,
+                    &mqtt_pipe_tx,
+                )
+                .await;
+
                 let Some(ref cid) = client_id else {
                     break;
                 };
@@ -705,7 +879,10 @@ where
                         session_id: cid.clone(),
                         pattern: pattern.to_string(),
                     };
-                    let _ = write_or_forward(&ctx.raft, &ctx.network_hub, cmd).await;
+                    let _ = ctx
+                        .multi_raft
+                        .write_or_forward_with_hint(cmd, Some(shard_hint))
+                        .await;
                     return_codes.push(sub.qos as u8);
 
                     // Collect matching retained messages (read lock only)
@@ -751,6 +928,14 @@ where
             }
 
             MqttPacket::Unsubscribe(unsub_pkt) => {
+                drain_mqtt_pipeline(
+                    &mut staged_mqtt_ops,
+                    &mqtt_op_tx,
+                    &mut in_flight_dispatched,
+                    &mqtt_pipe_tx,
+                )
+                .await;
+
                 let Some(ref cid) = client_id else {
                     break;
                 };
@@ -770,7 +955,10 @@ where
                         session_id: cid.clone(),
                         pattern: pattern.to_string(),
                     };
-                    let _ = write_or_forward(&ctx.raft, &ctx.network_hub, cmd).await;
+                    let _ = ctx
+                        .multi_raft
+                        .write_or_forward_with_hint(cmd, Some(shard_hint))
+                        .await;
                     shared_subs
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
@@ -793,6 +981,13 @@ where
             }
 
             MqttPacket::Disconnect(_) => {
+                drain_mqtt_pipeline(
+                    &mut staged_mqtt_ops,
+                    &mqtt_op_tx,
+                    &mut in_flight_dispatched,
+                    &mqtt_pipe_tx,
+                )
+                .await;
                 grace_ms = 0; // Clean disconnect
                 break;
             }
@@ -800,6 +995,12 @@ where
             _ => {}
         }
     }
+    flush_staged_mqtt_ops(&mut staged_mqtt_ops, &mqtt_op_tx);
+    drop(mqtt_op_tx);
+    let _ = mqtt_op_driver.await;
+
+    drop(mqtt_pipe_tx);
+    let _ = mqtt_pipe_handle.await;
 
     if session_registered && let Some(ref cid) = client_id {
         ctx.state_machine
@@ -814,7 +1015,10 @@ where
             session_id: cid,
             now_ms: current_time_ms(),
         };
-        let _ = write_or_forward(&ctx.raft, &ctx.network_hub, cmd).await;
+        let _ = ctx
+            .multi_raft
+            .write_or_forward_with_hint(cmd, Some(shard_hint))
+            .await;
     }
 
     drop(out_tx);

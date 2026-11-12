@@ -8,25 +8,34 @@ use axon_protocol::codec::{AsyncStream, Decoder, Encoder, Framed};
 use axon_protocol::{json, log};
 use webergency_stack_core::consensus::Raft;
 use webergency_stack_core::net::TcpStream;
-use webergency_stack_core::rt::{mpsc, select, sleep, spawn};
+use webergency_stack_core::rt::{mpsc, oneshot, select, sleep, spawn};
 
 use axon_engine::processor::pubsub::matches_topic;
-use axon_engine::{AuthProvider, Permission};
+use axon_engine::{AuthProvider, Permission, StorageTier};
 use axon_mesh::dispatch::ServerPush;
+use axon_mesh::multi_raft::MultiRaftNode;
 use axon_mesh::network::MeshNetworkHub;
 use axon_mesh::state_machine::AxonStateMachine;
 use axon_mesh::types::{MeshCommand, MeshResponse, MeshTypeConfig};
-use axon_mesh::write_or_forward;
 use axon_protocol::{
     AxonFrame, AxonFrameCodec, CompactFrame, FrameFlags, StandardFrame, StandardOpcode,
 };
 
 use crate::admin::{AdminRequest, handle_admin_request};
 
+pub const MAX_CONNECTION_IN_FLIGHT: usize = 256;
+
+enum PipelineSlot {
+    Ready(AxonFrame),
+    InFlight(oneshot::Receiver<AxonFrame>),
+    Barrier(oneshot::Sender<()>),
+}
+
 #[derive(Clone)]
 pub struct ConnectionContext {
     pub node_id: u64,
     pub raft: Raft<MeshTypeConfig>,
+    pub multi_raft: Arc<MultiRaftNode>,
     pub network_hub: Arc<MeshNetworkHub>,
     pub state_machine: AxonStateMachine,
     pub auth_provider: Arc<AuthProvider>,
@@ -36,12 +45,100 @@ pub struct ConnectionContext {
     pub max_grace_period_ms: u64,
     pub default_lease_timeout_ms: u64,
     pub default_max_retries: u32,
+    pub pipelining_enabled: bool,
+    pub conn_seq: Arc<std::sync::atomic::AtomicU64>,
     pub is_draining: Arc<std::sync::atomic::AtomicBool>,
+}
+
+enum StagedRaftOp {
+    Publish {
+        correlation_id: u32,
+        deliver_at_ms: Option<u64>,
+        now_ms: u64,
+        queue: String,
+        cmd: MeshCommand,
+        tx: oneshot::Sender<AxonFrame>,
+    },
+    PublishBatch {
+        correlation_id: u32,
+        cmd: MeshCommand,
+        tx: oneshot::Sender<AxonFrame>,
+    },
+    Ack {
+        correlation_id: u32,
+        cmd: MeshCommand,
+        tx: oneshot::Sender<AxonFrame>,
+    },
+}
+
+enum PendingRaftReply {
+    Publish {
+        correlation_id: u32,
+        deliver_at_ms: Option<u64>,
+        now_ms: u64,
+        queue: String,
+        tx: oneshot::Sender<AxonFrame>,
+    },
+    PublishBatch {
+        correlation_id: u32,
+        tx: oneshot::Sender<AxonFrame>,
+    },
+    Ack {
+        correlation_id: u32,
+        tx: oneshot::Sender<AxonFrame>,
+    },
+}
+
+#[inline]
+fn complete_pending_raft_reply(
+    reply: PendingRaftReply,
+    write_res: Result<MeshResponse, String>,
+    dispatcher: &Arc<axon_mesh::dispatch::SessionDispatcher>,
+) {
+    match reply {
+        PendingRaftReply::Publish {
+            correlation_id,
+            deliver_at_ms,
+            now_ms,
+            queue,
+            tx,
+        } => {
+            if let Some(resp) = build_publish_response_frame(
+                correlation_id,
+                deliver_at_ms,
+                now_ms,
+                queue,
+                dispatcher,
+                write_res,
+            ) {
+                let _ = tx.send(resp);
+            }
+        }
+        PendingRaftReply::PublishBatch { correlation_id, tx } => {
+            if let Some(resp) = build_publish_batch_response_frame(correlation_id, write_res) {
+                let _ = tx.send(resp);
+            }
+        }
+        PendingRaftReply::Ack { correlation_id, tx } => {
+            let _ = write_res;
+            let cmd_ack = StandardFrame::new(
+                StandardOpcode::CmdAck,
+                correlation_id,
+                Bytes::from_static(br#"{"status":"ok"}"#),
+            );
+            let _ = tx.send(AxonFrame::Standard(cmd_ack));
+        }
+    }
 }
 
 pub struct ConnectionHandler {
     ctx: ConnectionContext,
     conn_id: u64,
+    shard_hint: usize,
+    conn_closed: Arc<std::sync::atomic::AtomicBool>,
+    in_flight_pending: Arc<std::sync::atomic::AtomicUsize>,
+    staged_raft_ops: Vec<StagedRaftOp>,
+    raft_op_tx: Option<mpsc::Sender<Vec<StagedRaftOp>>>,
     push_tx: mpsc::Sender<ServerPush>,
     push_rx: Option<mpsc::Receiver<ServerPush>>,
     session_registered: bool,
@@ -61,10 +158,18 @@ pub struct ConnectionHandler {
 impl ConnectionHandler {
     pub fn new(ctx: ConnectionContext) -> Self {
         let conn_id = ctx.state_machine.dispatcher().alloc_conn_id();
+        let shard_hint = ctx
+            .conn_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
         let (push_tx, push_rx) = mpsc::channel::<ServerPush>(4096);
         Self {
             ctx,
             conn_id,
+            shard_hint,
+            conn_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            in_flight_pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            staged_raft_ops: Vec::new(),
+            raft_op_tx: None,
             push_tx,
             push_rx: Some(push_rx),
             session_registered: false,
@@ -82,7 +187,72 @@ impl ConnectionHandler {
         }
     }
 
+    #[inline]
+    fn flush_staged_raft_ops(&mut self) {
+        if self.staged_raft_ops.is_empty() {
+            return;
+        }
+        let batch = std::mem::replace(
+            &mut self.staged_raft_ops,
+            Vec::with_capacity(MAX_CONNECTION_IN_FLIGHT),
+        );
+        if let Some(ref op_tx) = self.raft_op_tx {
+            let _ = op_tx.try_send(batch);
+        }
+    }
+
+    #[inline]
+    fn stage_raft_op(&mut self, op: StagedRaftOp) {
+        self.staged_raft_ops.push(op);
+        if self.staged_raft_ops.len() >= MAX_CONNECTION_IN_FLIGHT {
+            self.flush_staged_raft_ops();
+        }
+    }
+
+    async fn drain_pipeline(&mut self, pipe_tx: Option<&mpsc::Sender<PipelineSlot>>) {
+        self.flush_staged_raft_ops();
+        if self
+            .in_flight_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            return;
+        }
+        if let Some(ptx) = pipe_tx {
+            let (btx, brx) = oneshot::channel();
+            if ptx.send(PipelineSlot::Barrier(btx)).await.is_ok() {
+                let _ = brx.await;
+            }
+        }
+    }
+
+    async fn send_reply(
+        &mut self,
+        frame: AxonFrame,
+        control_tx: &mpsc::Sender<AxonFrame>,
+        pipe_tx: Option<&mpsc::Sender<PipelineSlot>>,
+    ) {
+        if let Some(ptx) = pipe_tx
+            && (!self.staged_raft_ops.is_empty()
+                || self
+                    .in_flight_pending
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    > 0)
+        {
+            self.in_flight_pending
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if ptx.send(PipelineSlot::Ready(frame)).await.is_err() {
+                self.in_flight_pending
+                    .fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
+        } else {
+            let _ = control_tx.send(frame).await;
+        }
+    }
+
     fn cleanup_dispatcher(&mut self) {
+        self.conn_closed
+            .store(true, std::sync::atomic::Ordering::Release);
         if self.session_registered {
             if let Some(ref s_id) = self.session_id {
                 self.ctx
@@ -120,8 +290,12 @@ impl ConnectionHandler {
                 .clone()
                 .unwrap_or_else(|| "anon".to_string());
             let dtx = data_tx.clone();
+            let closed = self.conn_closed.clone();
             spawn(async move {
                 while let Some(ev) = wrx.recv().await {
+                    if closed.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
                     if let ServerPush::WorkQueueAvailable { queue: wq } = ev {
                         acquire_work_queue_lease(&ctx_clone, &cid, &wq, &dtx).await;
                     }
@@ -178,7 +352,7 @@ impl ConnectionHandler {
         let (mut frame_sink, mut frame_stream) = framed.try_split()?;
 
         // Priority outbound channels: control preempts data and server push
-        let (control_tx, mut control_rx) = mpsc::channel::<AxonFrame>(64);
+        let (control_tx, mut control_rx) = mpsc::channel::<AxonFrame>(1024);
         let (data_tx, mut data_rx) = mpsc::channel::<AxonFrame>(1024);
         let mut push_rx = self
             .push_rx
@@ -186,7 +360,112 @@ impl ConnectionHandler {
             .unwrap_or_else(|| mpsc::channel::<ServerPush>(1).1);
         let writer_subs = self.shared_subs.clone();
 
-        // Coalescing writer task (control preempts data & push; batches up to 64 frames per flush)
+        let (pipe_tx_opt, pipe_handle_opt, raft_op_driver_opt) = if self.ctx.pipelining_enabled {
+            let (ptx, mut prx) = mpsc::channel::<PipelineSlot>(MAX_CONNECTION_IN_FLIGHT * 2);
+            let p_ctrl_tx = control_tx.clone();
+            let pending_counter = self.in_flight_pending.clone();
+            let handle = spawn(async move {
+                while let Some(slot) = prx.recv().await {
+                    match slot {
+                        PipelineSlot::Ready(frame) => {
+                            let send_err = p_ctrl_tx.send(frame).await.is_err();
+                            pending_counter.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                            if send_err {
+                                break;
+                            }
+                        }
+                        PipelineSlot::InFlight(rx) => {
+                            let res = rx.await;
+                            let mut send_err = false;
+                            if let Ok(frame) = res {
+                                send_err = p_ctrl_tx.send(frame).await.is_err();
+                            }
+                            pending_counter.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                            if send_err {
+                                break;
+                            }
+                        }
+                        PipelineSlot::Barrier(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            });
+
+            let (otx, mut orx) = mpsc::channel::<Vec<StagedRaftOp>>(MAX_CONNECTION_IN_FLIGHT * 8);
+            let multi_raft = self.ctx.multi_raft.clone();
+            let dispatcher = self.ctx.state_machine.dispatcher().clone();
+            let shard_hint = self.shard_hint;
+            let op_driver = spawn(async move {
+                while let Some(mut ops) = orx.recv().await {
+                    while ops.len() < MAX_CONNECTION_IN_FLIGHT * 2
+                        && let Some(more) = orx.try_recv()
+                    {
+                        ops.extend(more);
+                    }
+                    let mut cmds = Vec::with_capacity(ops.len());
+                    let mut replies = Vec::with_capacity(ops.len());
+                    for op in ops {
+                        match op {
+                            StagedRaftOp::Publish {
+                                correlation_id,
+                                deliver_at_ms,
+                                now_ms,
+                                queue,
+                                cmd,
+                                tx,
+                            } => {
+                                cmds.push(cmd);
+                                replies.push(PendingRaftReply::Publish {
+                                    correlation_id,
+                                    deliver_at_ms,
+                                    now_ms,
+                                    queue,
+                                    tx,
+                                });
+                            }
+                            StagedRaftOp::PublishBatch {
+                                correlation_id,
+                                cmd,
+                                tx,
+                            } => {
+                                cmds.push(cmd);
+                                replies.push(PendingRaftReply::PublishBatch { correlation_id, tx });
+                            }
+                            StagedRaftOp::Ack {
+                                correlation_id,
+                                cmd,
+                                tx,
+                            } => {
+                                cmds.push(cmd);
+                                replies.push(PendingRaftReply::Ack { correlation_id, tx });
+                            }
+                        }
+                    }
+                    let batch_res = multi_raft
+                        .write_batch_or_forward_with_hint(cmds, Some(shard_hint))
+                        .await;
+                    match batch_res {
+                        Ok(resps) => {
+                            for (reply, resp) in replies.into_iter().zip(resps) {
+                                complete_pending_raft_reply(reply, Ok(resp), &dispatcher);
+                            }
+                        }
+                        Err(err) => {
+                            for reply in replies {
+                                complete_pending_raft_reply(reply, Err(err.clone()), &dispatcher);
+                            }
+                        }
+                    }
+                }
+            });
+            self.raft_op_tx = Some(otx);
+            (Some(ptx), Some(handle), Some(op_driver))
+        } else {
+            (None, None, None)
+        };
+
+        // Coalescing writer task (control preempts data & push; batches up to 256 control frames per flush)
         let writer_handle = spawn(async move {
             enum OutboundItem {
                 Control(Option<AxonFrame>),
@@ -205,7 +484,7 @@ impl ConnectionHandler {
                             log::debug!("Connection writer control feed error: {}", e);
                             break;
                         }
-                        for _ in 0..63 {
+                        for _ in 0..(MAX_CONNECTION_IN_FLIGHT - 1) {
                             match control_rx.try_recv() {
                                 Some(next) => {
                                     if frame_sink.feed(next).await.is_err() {
@@ -318,13 +597,40 @@ impl ConnectionHandler {
             }
         });
 
-        // Pure inbound socket reader loop (never cancelled by outbound broker events)
+        // Pure inbound socket reader loop: drains all ready frames in the 64 KiB read buffer
+        // before flushing staged Raft writes so Frame #1 never triggers a premature 1-entry fsync.
         while let Some(inbound) = frame_stream.next().await {
             match inbound {
                 Ok(frame) => {
-                    let should_continue = self
-                        .handle_inbound_frame(frame, &control_tx, &data_tx)
+                    let mut should_continue = self
+                        .handle_inbound_frame(frame, &control_tx, &data_tx, pipe_tx_opt.as_ref())
                         .await;
+                    if should_continue && pipe_tx_opt.is_some() {
+                        for _ in 0..(MAX_CONNECTION_IN_FLIGHT - 1) {
+                            match frame_stream.try_next() {
+                                Ok(Some(next_frame)) => {
+                                    should_continue = self
+                                        .handle_inbound_frame(
+                                            next_frame,
+                                            &control_tx,
+                                            &data_tx,
+                                            pipe_tx_opt.as_ref(),
+                                        )
+                                        .await;
+                                    if !should_continue {
+                                        break;
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(err) => {
+                                    log::debug!("Connection decode error: {}", err);
+                                    should_continue = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    self.flush_staged_raft_ops();
                     if !should_continue {
                         sleep(Duration::from_millis(50)).await;
                         break;
@@ -336,8 +642,17 @@ impl ConnectionHandler {
                 }
             }
         }
-
         self.cleanup_dispatcher();
+        self.flush_staged_raft_ops();
+        drop(self.raft_op_tx.take());
+        if let Some(op_driver) = raft_op_driver_opt {
+            let _ = op_driver.await;
+        }
+
+        drop(pipe_tx_opt);
+        if let Some(pipe_handle) = pipe_handle_opt {
+            let _ = pipe_handle.await;
+        }
 
         // On connection drop: if session was active and has grace period, mark disconnected
         if let Some(ref s_id) = self.session_id
@@ -348,7 +663,11 @@ impl ConnectionHandler {
                 session_id: s_id.clone(),
                 now_ms,
             };
-            let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+            let _ = self
+                .ctx
+                .multi_raft
+                .write_or_forward_with_hint(cmd, Some(self.shard_hint))
+                .await;
         }
 
         drop(control_tx);
@@ -359,7 +678,7 @@ impl ConnectionHandler {
             self.ctx
                 .state_machine
                 .quotas()
-                .write()
+                .read()
                 .await
                 .record_connection_closed(&self.authenticated_tenant);
         }
@@ -569,7 +888,7 @@ impl ConnectionHandler {
                     read_buf.extend_from_slice(&bin);
                     while let Ok(Some(frame)) = codec.decode(&mut read_buf) {
                         let should_continue = self
-                            .handle_inbound_frame(frame, &control_tx, &data_tx)
+                            .handle_inbound_frame(frame, &control_tx, &data_tx, None)
                             .await;
                         if !should_continue {
                             sleep(Duration::from_millis(50)).await;
@@ -603,7 +922,11 @@ impl ConnectionHandler {
                 session_id: s_id.clone(),
                 now_ms,
             };
-            let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+            let _ = self
+                .ctx
+                .multi_raft
+                .write_or_forward_with_hint(cmd, Some(self.shard_hint))
+                .await;
         }
 
         drop(control_tx);
@@ -614,7 +937,7 @@ impl ConnectionHandler {
             self.ctx
                 .state_machine
                 .quotas()
-                .write()
+                .read()
                 .await
                 .record_connection_closed(&self.authenticated_tenant);
         }
@@ -627,12 +950,13 @@ impl ConnectionHandler {
         frame: AxonFrame,
         control_tx: &mpsc::Sender<AxonFrame>,
         data_tx: &mpsc::Sender<AxonFrame>,
+        pipe_tx: Option<&mpsc::Sender<PipelineSlot>>,
     ) -> bool {
         match frame {
             AxonFrame::Compact(compact) => match compact.opcode {
                 axon_protocol::CompactOpcode::Ping => {
                     self.last_ping_time = Instant::now();
-                    // Prioritized instant PONG response
+                    // Prioritized instant PONG response (bypasses pipeline, preempts data)
                     let pong = AxonFrame::Compact(CompactFrame::new_pong(compact.urgent_flush));
                     let _ = control_tx.send(pong).await;
                     true
@@ -643,7 +967,7 @@ impl ConnectionHandler {
                 }
             },
             AxonFrame::Standard(std_frame) => {
-                self.handle_standard_frame(std_frame, control_tx, data_tx)
+                self.handle_standard_frame(std_frame, control_tx, data_tx, pipe_tx)
                     .await
             }
         }
@@ -654,22 +978,26 @@ impl ConnectionHandler {
         frame: StandardFrame,
         control_tx: &mpsc::Sender<AxonFrame>,
         data_tx: &mpsc::Sender<AxonFrame>,
+        pipe_tx: Option<&mpsc::Sender<PipelineSlot>>,
     ) -> bool {
         let correlation_id = frame.correlation_id;
 
         match frame.opcode {
             StandardOpcode::Handshake => {
+                self.drain_pipeline(pipe_tx).await;
                 self.handle_handshake(correlation_id, &frame.payload, control_tx)
                     .await;
                 true
             }
 
             StandardOpcode::Auth => {
+                self.drain_pipeline(pipe_tx).await;
                 self.handle_auth(correlation_id, &frame.payload, control_tx, data_tx)
                     .await
             }
 
             StandardOpcode::Disconnect => {
+                self.drain_pipeline(pipe_tx).await;
                 self.cleanup_dispatcher();
                 if let Some(ref s_id) = self.session_id {
                     let now_ms = current_time_ms();
@@ -677,61 +1005,78 @@ impl ConnectionHandler {
                         session_id: s_id.clone(),
                         now_ms,
                     };
-                    let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+                    let _ = self
+                        .ctx
+                        .multi_raft
+                        .write_or_forward_with_hint(cmd, Some(self.shard_hint))
+                        .await;
                 }
                 self.grace_ms = 0;
                 false
             }
 
             StandardOpcode::Publish => {
-                self.handle_publish(correlation_id, frame.flags, &frame.payload, control_tx)
-                    .await;
+                self.handle_publish(
+                    correlation_id,
+                    frame.flags,
+                    &frame.payload,
+                    control_tx,
+                    pipe_tx,
+                )
+                .await;
                 true
             }
 
             StandardOpcode::Subscribe => {
+                self.drain_pipeline(pipe_tx).await;
                 self.handle_subscribe(correlation_id, &frame.payload, control_tx, data_tx)
                     .await;
                 true
             }
 
             StandardOpcode::Ack => {
-                self.handle_ack(correlation_id, &frame.payload, control_tx)
+                self.handle_ack(correlation_id, &frame.payload, control_tx, pipe_tx)
                     .await;
                 true
             }
 
             StandardOpcode::Nack => {
+                self.drain_pipeline(pipe_tx).await;
                 self.handle_nack(correlation_id, &frame.payload, control_tx)
                     .await;
                 true
             }
 
             StandardOpcode::JobProgress => {
+                self.drain_pipeline(pipe_tx).await;
                 self.handle_job_progress(correlation_id, &frame.payload, control_tx)
                     .await;
                 true
             }
 
             StandardOpcode::FetchOffset => {
+                self.drain_pipeline(pipe_tx).await;
                 self.handle_fetch_offset(correlation_id, &frame.payload, control_tx, data_tx)
                     .await;
                 true
             }
 
             StandardOpcode::CommitOffset => {
+                self.drain_pipeline(pipe_tx).await;
                 self.handle_commit_offset(correlation_id, &frame.payload, control_tx)
                     .await;
                 true
             }
 
             StandardOpcode::Admin => {
+                self.drain_pipeline(pipe_tx).await;
                 self.handle_admin(correlation_id, &frame.payload, control_tx)
                     .await;
                 true
             }
 
             _ => {
+                self.drain_pipeline(pipe_tx).await;
                 let err_frame = StandardFrame::new(
                     StandardOpcode::Error,
                     correlation_id,
@@ -913,7 +1258,7 @@ impl ConnectionHandler {
             self.ctx
                 .state_machine
                 .quotas()
-                .write()
+                .read()
                 .await
                 .record_connection_closed(&self.authenticated_tenant);
         }
@@ -921,7 +1266,7 @@ impl ConnectionHandler {
         self.ctx
             .state_machine
             .quotas()
-            .write()
+            .read()
             .await
             .record_connection_opened(&effective_tenant);
         self.authenticated_tenant = effective_tenant;
@@ -941,7 +1286,12 @@ impl ConnectionHandler {
                 now_ms,
             };
 
-            match write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await {
+            match self
+                .ctx
+                .multi_raft
+                .write_or_forward_with_hint(cmd, Some(self.shard_hint))
+                .await
+            {
                 Ok(MeshResponse::SessionResumed {
                     missed_count,
                     missed_messages,
@@ -1066,7 +1416,12 @@ impl ConnectionHandler {
             max_grace_ms: self.ctx.max_grace_period_ms,
         };
 
-        match write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await {
+        match self
+            .ctx
+            .multi_raft
+            .write_or_forward_with_hint(cmd, Some(self.shard_hint))
+            .await
+        {
             Ok(MeshResponse::SessionRegistered {
                 resume_token,
                 epoch,
@@ -1116,6 +1471,7 @@ impl ConnectionHandler {
         flags: FrameFlags,
         payload: &[u8],
         control_tx: &mpsc::Sender<AxonFrame>,
+        pipe_tx: Option<&mpsc::Sender<PipelineSlot>>,
     ) {
         if self.session_id.is_none() {
             let err = StandardFrame::new(
@@ -1123,7 +1479,8 @@ impl ConnectionHandler {
                 correlation_id,
                 Bytes::from("Unauthenticated: please send AUTH frame first"),
             );
-            let _ = control_tx.send(AxonFrame::Standard(err)).await;
+            self.send_reply(AxonFrame::Standard(err), control_tx, pipe_tx)
+                .await;
             return;
         }
 
@@ -1138,69 +1495,71 @@ impl ConnectionHandler {
                         correlation_id,
                         Bytes::from("Invalid BATCH PUBLISH payload framing"),
                     );
-                    let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                    self.send_reply(AxonFrame::Standard(err), control_tx, pipe_tx)
+                        .await;
                     return;
                 }
             };
             let queue = self.scoped_queue(&raw_queue);
             let total_bytes: usize = items.iter().map(|it| it.len()).sum();
 
-            // Quotas
-            {
-                let mut qm = self.ctx.state_machine.quotas().write().await;
+            // Quotas (lock-free atomic CAS under shared read guard)
+            let quota_err = {
+                let qm = self.ctx.state_machine.quotas().read().await;
                 if let Err(e) = qm.check_publish_rate(&self.authenticated_tenant, total_bytes) {
-                    let err = StandardFrame::new(
-                        StandardOpcode::Error,
-                        correlation_id,
-                        Bytes::from(format!("Quota error: {}", e)),
-                    );
-                    let _ = control_tx.send(AxonFrame::Standard(err)).await;
-                    return;
+                    Some(format!("Quota error: {}", e))
+                } else if let Err(e) =
+                    qm.check_storage_quota(&self.authenticated_tenant, total_bytes)
+                {
+                    Some(format!("Quota error: {}", e))
+                } else {
+                    qm.record_storage_delta(&self.authenticated_tenant, total_bytes as i64);
+                    None
                 }
-                if let Err(e) = qm.check_storage_quota(&self.authenticated_tenant, total_bytes) {
-                    let err = StandardFrame::new(
-                        StandardOpcode::Error,
-                        correlation_id,
-                        Bytes::from(format!("Quota error: {}", e)),
-                    );
-                    let _ = control_tx.send(AxonFrame::Standard(err)).await;
-                    return;
-                }
-                qm.record_storage_delta(&self.authenticated_tenant, total_bytes as i64);
+            };
+            if let Some(msg) = quota_err {
+                let err =
+                    StandardFrame::new(StandardOpcode::Error, correlation_id, Bytes::from(msg));
+                self.send_reply(AxonFrame::Standard(err), control_tx, pipe_tx)
+                    .await;
+                return;
             }
 
             // ACL check
             if self.authenticated_role.is_some() {
-                let acls = self.ctx.state_machine.acls().read().await;
-                let check_target = if topic.is_empty() {
-                    queue.clone()
-                } else {
-                    format!("{}/{}", queue, topic)
-                };
-                let authorized = acls.is_authorized_tenant(
-                    &self.authenticated_tenant,
-                    &self.authenticated_roles,
-                    Permission::Publish,
-                    &check_target,
-                ) || acls.is_authorized_tenant(
-                    &self.authenticated_tenant,
-                    &self.authenticated_roles,
-                    Permission::Publish,
-                    &queue,
-                ) || (!topic.is_empty()
-                    && acls.is_authorized_tenant(
+                let authorized = {
+                    let acls = self.ctx.state_machine.acls().read().await;
+                    let check_target = if topic.is_empty() {
+                        queue.clone()
+                    } else {
+                        format!("{}/{}", queue, topic)
+                    };
+                    acls.is_authorized_tenant(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
                         Permission::Publish,
-                        &topic,
-                    ));
+                        &check_target,
+                    ) || acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::Publish,
+                        &queue,
+                    ) || (!topic.is_empty()
+                        && acls.is_authorized_tenant(
+                            &self.authenticated_tenant,
+                            &self.authenticated_roles,
+                            Permission::Publish,
+                            &topic,
+                        ))
+                };
                 if !authorized {
                     let err = StandardFrame::new(
                         StandardOpcode::Error,
                         correlation_id,
                         Bytes::from("Unauthorized: publish permission denied by ACL"),
                     );
-                    let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                    self.send_reply(AxonFrame::Standard(err), control_tx, pipe_tx)
+                        .await;
                     return;
                 }
             }
@@ -1244,26 +1603,84 @@ impl ConnectionHandler {
                         }
                     }
 
-                    if let Some(err) = fast_err {
-                        let err_frame = StandardFrame::new(
+                    let reply = if let Some(err) = fast_err {
+                        AxonFrame::Standard(StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
                             Bytes::from(err),
-                        );
-                        let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+                        ))
                     } else {
                         let resp_flags = FrameFlags {
                             batch: true,
                             ..Default::default()
                         };
-                        let pub_ack = StandardFrame::new(
-                            StandardOpcode::PubAck,
-                            correlation_id,
-                            encode_fast_batch_puback(count),
+                        AxonFrame::Standard(
+                            StandardFrame::new(
+                                StandardOpcode::PubAck,
+                                correlation_id,
+                                encode_fast_batch_puback(count),
+                            )
+                            .with_flags(resp_flags),
                         )
-                        .with_flags(resp_flags);
-                        let _ = control_tx.send(AxonFrame::Standard(pub_ack)).await;
-                    }
+                    };
+                    self.send_reply(reply, control_tx, pipe_tx).await;
+                    return;
+                }
+            }
+
+            // Fast path: standalone MultiConsumer stream in PageCache or Memory tier (single pwrite batch, zero Raft F_FULLFSYNC)
+            if self.ctx.peers.is_empty() {
+                let is_direct_stream = {
+                    let router = self.ctx.state_machine.router().read().await;
+                    matches!(
+                        router.get_queue(&queue),
+                        Some(axon_engine::QueueInstance::MultiConsumer { processor, .. })
+                            if matches!(
+                                processor.storage_tier(),
+                                StorageTier::PageCache | StorageTier::Memory
+                            )
+                    )
+                };
+
+                if is_direct_stream {
+                    let byte_items: Vec<Bytes> = items.into_iter().map(Bytes::from).collect();
+                    let direct_res = {
+                        let router = self.ctx.state_machine.router().read().await;
+                        router.publish_stream_batch_partition_concurrent(
+                            &queue, 0, byte_items, now_ms,
+                        )
+                    };
+                    let reply = match direct_res {
+                        Ok(offsets) => {
+                            let count = offsets.len();
+                            if count > 0 {
+                                self.ctx.state_machine.dispatcher().notify_queue_watchers(
+                                    &queue,
+                                    ServerPush::StreamAvailable {
+                                        queue: Arc::from(queue.as_str()),
+                                    },
+                                );
+                            }
+                            let resp_flags = FrameFlags {
+                                batch: true,
+                                ..Default::default()
+                            };
+                            AxonFrame::Standard(
+                                StandardFrame::new(
+                                    StandardOpcode::PubAck,
+                                    correlation_id,
+                                    encode_fast_batch_puback(count),
+                                )
+                                .with_flags(resp_flags),
+                            )
+                        }
+                        Err(e) => AxonFrame::Standard(StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from(e.to_string()),
+                        )),
+                    };
+                    self.send_reply(reply, control_tx, pipe_tx).await;
                     return;
                 }
             }
@@ -1277,36 +1694,29 @@ impl ConnectionHandler {
                 now_ms,
             };
 
-            let write_res = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
-
-            match write_res {
-                Ok(MeshResponse::BatchPublished { count }) => {
-                    let resp_flags = FrameFlags {
-                        batch: true,
-                        ..Default::default()
-                    };
-                    let pub_ack = StandardFrame::new(
-                        StandardOpcode::PubAck,
+            if let Some(ptx) = pipe_tx {
+                let (tx, rx) = oneshot::channel();
+                self.in_flight_pending
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if ptx.send(PipelineSlot::InFlight(rx)).await.is_ok() {
+                    self.stage_raft_op(StagedRaftOp::PublishBatch {
                         correlation_id,
-                        encode_fast_batch_puback(count as usize),
-                    )
-                    .with_flags(resp_flags);
-                    let _ = control_tx.send(AxonFrame::Standard(pub_ack)).await;
+                        cmd,
+                        tx,
+                    });
+                } else {
+                    self.in_flight_pending
+                        .fetch_sub(1, std::sync::atomic::Ordering::Release);
                 }
-                Ok(MeshResponse::Error(err)) => {
-                    let err_frame =
-                        StandardFrame::new(StandardOpcode::Error, correlation_id, Bytes::from(err));
-                    let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+            } else {
+                let write_res = self
+                    .ctx
+                    .multi_raft
+                    .write_or_forward_with_hint(cmd, Some(self.shard_hint))
+                    .await;
+                if let Some(resp) = build_publish_batch_response_frame(correlation_id, write_res) {
+                    let _ = control_tx.send(resp).await;
                 }
-                Err(err) => {
-                    let err_frame = StandardFrame::new(
-                        StandardOpcode::Error,
-                        correlation_id,
-                        Bytes::from(format!("Raft publish error: {}", err)),
-                    );
-                    let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
-                }
-                _ => {}
             }
             return;
         }
@@ -1320,69 +1730,68 @@ impl ConnectionHandler {
                         correlation_id,
                         Bytes::from("Invalid PUBLISH payload framing"),
                     );
-                    let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                    self.send_reply(AxonFrame::Standard(err), control_tx, pipe_tx)
+                        .await;
                     return;
                 }
             };
 
         let queue = self.scoped_queue(&raw_queue);
 
-        // Check tenant rate limit and storage quotas
-        {
-            let mut qm = self.ctx.state_machine.quotas().write().await;
+        // Check tenant rate limit and storage quotas (lock-free atomic CAS under shared read guard)
+        let quota_err = {
+            let qm = self.ctx.state_machine.quotas().read().await;
             if let Err(e) = qm.check_publish_rate(&self.authenticated_tenant, data.len()) {
-                let err = StandardFrame::new(
-                    StandardOpcode::Error,
-                    correlation_id,
-                    Bytes::from(format!("Quota error: {}", e)),
-                );
-                let _ = control_tx.send(AxonFrame::Standard(err)).await;
-                return;
+                Some(format!("Quota error: {}", e))
+            } else if let Err(e) = qm.check_storage_quota(&self.authenticated_tenant, data.len()) {
+                Some(format!("Quota error: {}", e))
+            } else {
+                qm.record_storage_delta(&self.authenticated_tenant, data.len() as i64);
+                None
             }
-            if let Err(e) = qm.check_storage_quota(&self.authenticated_tenant, data.len()) {
-                let err = StandardFrame::new(
-                    StandardOpcode::Error,
-                    correlation_id,
-                    Bytes::from(format!("Quota error: {}", e)),
-                );
-                let _ = control_tx.send(AxonFrame::Standard(err)).await;
-                return;
-            }
-            qm.record_storage_delta(&self.authenticated_tenant, data.len() as i64);
+        };
+        if let Some(msg) = quota_err {
+            let err = StandardFrame::new(StandardOpcode::Error, correlation_id, Bytes::from(msg));
+            self.send_reply(AxonFrame::Standard(err), control_tx, pipe_tx)
+                .await;
+            return;
         }
 
         // ACL check
         if self.authenticated_role.is_some() {
-            let acls = self.ctx.state_machine.acls().read().await;
-            let check_target = if topic.is_empty() {
-                queue.clone()
-            } else {
-                format!("{}/{}", queue, topic)
-            };
-            let authorized = acls.is_authorized_tenant(
-                &self.authenticated_tenant,
-                &self.authenticated_roles,
-                Permission::Publish,
-                &check_target,
-            ) || acls.is_authorized_tenant(
-                &self.authenticated_tenant,
-                &self.authenticated_roles,
-                Permission::Publish,
-                &queue,
-            ) || (!topic.is_empty()
-                && acls.is_authorized_tenant(
+            let authorized = {
+                let acls = self.ctx.state_machine.acls().read().await;
+                let check_target = if topic.is_empty() {
+                    queue.clone()
+                } else {
+                    format!("{}/{}", queue, topic)
+                };
+                acls.is_authorized_tenant(
                     &self.authenticated_tenant,
                     &self.authenticated_roles,
                     Permission::Publish,
-                    &topic,
-                ));
+                    &check_target,
+                ) || acls.is_authorized_tenant(
+                    &self.authenticated_tenant,
+                    &self.authenticated_roles,
+                    Permission::Publish,
+                    &queue,
+                ) || (!topic.is_empty()
+                    && acls.is_authorized_tenant(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        Permission::Publish,
+                        &topic,
+                    ))
+            };
             if !authorized {
                 let err = StandardFrame::new(
                     StandardOpcode::Error,
                     correlation_id,
                     Bytes::from("Unauthorized: publish permission denied by ACL"),
                 );
-                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                self.send_reply(AxonFrame::Standard(err), control_tx, pipe_tx)
+                    .await;
                 return;
             }
         }
@@ -1418,7 +1827,8 @@ impl ConnectionHandler {
                         correlation_id,
                         encode_fast_puback(offset, 0, false),
                     );
-                    let _ = control_tx.send(AxonFrame::Standard(pub_ack)).await;
+                    self.send_reply(AxonFrame::Standard(pub_ack), control_tx, pipe_tx)
+                        .await;
                     return;
                 }
                 Err(axon_engine::QueueRouterError::TypeMismatch { .. }) => {
@@ -1430,6 +1840,78 @@ impl ConnectionHandler {
         } else {
             data
         };
+
+        // Fast path: standalone MultiConsumer stream in PageCache or Memory tier (zero Raft F_FULLFSYNC)
+        if self.ctx.peers.is_empty() {
+            let is_direct_stream = {
+                let router = self.ctx.state_machine.router().read().await;
+                matches!(
+                    router.get_queue(&queue),
+                    Some(axon_engine::QueueInstance::MultiConsumer { processor, .. })
+                        if matches!(
+                            processor.storage_tier(),
+                            StorageTier::PageCache | StorageTier::Memory
+                        )
+                )
+            };
+
+            if is_direct_stream {
+                let payload_bytes = Bytes::from(data);
+                let direct_res = {
+                    let router = self.ctx.state_machine.router().read().await;
+                    if let Some(pid) = partition {
+                        router
+                            .publish_stream_partition_concurrent(
+                                &queue,
+                                pid,
+                                payload_bytes,
+                                if topic.is_empty() { None } else { Some(topic) },
+                                now_ms,
+                            )
+                            .map(|off| (pid, off))
+                    } else if !topic.is_empty() {
+                        router.publish_stream_keyed_concurrent(
+                            &queue,
+                            &topic,
+                            payload_bytes,
+                            now_ms,
+                        )
+                    } else {
+                        router
+                            .publish_stream_partition_concurrent(
+                                &queue,
+                                0,
+                                payload_bytes,
+                                None,
+                                now_ms,
+                            )
+                            .map(|off| (0usize, off))
+                    }
+                };
+                let reply = match direct_res {
+                    Ok((pid, offset)) => {
+                        self.ctx.state_machine.dispatcher().notify_queue_watchers(
+                            &queue,
+                            ServerPush::StreamAvailable {
+                                queue: Arc::from(queue.as_str()),
+                            },
+                        );
+                        AxonFrame::Standard(StandardFrame::new(
+                            StandardOpcode::PubAck,
+                            correlation_id,
+                            encode_fast_puback(offset, pid, false),
+                        ))
+                    }
+                    Err(e) => AxonFrame::Standard(StandardFrame::new(
+                        StandardOpcode::Error,
+                        correlation_id,
+                        Bytes::from(format!("Publish rejected: {}", e)),
+                    )),
+                };
+                self.send_reply(reply, control_tx, pipe_tx).await;
+                return;
+            }
+        }
 
         let cmd = MeshCommand::Publish {
             queue: queue.clone(),
@@ -1444,63 +1926,39 @@ impl ConnectionHandler {
             now_ms,
         };
 
-        let write_res = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
-
-        match write_res {
-            Ok(MeshResponse::Published {
-                offset,
-                deduplicated,
-                partition,
-            }) => {
-                if let Some(target_time) = deliver_at_ms
-                    && target_time > now_ms
-                {
-                    let delay_dur = Duration::from_millis(target_time.saturating_sub(now_ms));
-                    let dispatcher = self.ctx.state_machine.dispatcher().clone();
-                    let q_name = queue;
-                    spawn(async move {
-                        sleep(delay_dur).await;
-                        dispatcher.notify_queue_watchers(
-                            &q_name,
-                            ServerPush::WorkQueueAvailable {
-                                queue: Arc::from(q_name.as_str()),
-                            },
-                        );
-                    });
-                }
-
-                let pub_ack = StandardFrame::new(
-                    StandardOpcode::PubAck,
+        if let Some(ptx) = pipe_tx {
+            let (tx, rx) = oneshot::channel();
+            self.in_flight_pending
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if ptx.send(PipelineSlot::InFlight(rx)).await.is_ok() {
+                self.stage_raft_op(StagedRaftOp::Publish {
                     correlation_id,
-                    encode_fast_puback(offset, partition, deduplicated),
-                );
-                let _ = control_tx.send(AxonFrame::Standard(pub_ack)).await;
+                    deliver_at_ms,
+                    now_ms,
+                    queue,
+                    cmd,
+                    tx,
+                });
+            } else {
+                self.in_flight_pending
+                    .fetch_sub(1, std::sync::atomic::Ordering::Release);
             }
-            Ok(MeshResponse::Ok) => {
-                let pub_ack = StandardFrame::new(
-                    StandardOpcode::PubAck,
-                    correlation_id,
-                    Bytes::from_static(br#"{"status":"ok"}"#),
-                );
-                let _ = control_tx.send(AxonFrame::Standard(pub_ack)).await;
+        } else {
+            let write_res = self
+                .ctx
+                .multi_raft
+                .write_or_forward_with_hint(cmd, Some(self.shard_hint))
+                .await;
+            if let Some(resp) = build_publish_response_frame(
+                correlation_id,
+                deliver_at_ms,
+                now_ms,
+                queue,
+                self.ctx.state_machine.dispatcher(),
+                write_res,
+            ) {
+                let _ = control_tx.send(resp).await;
             }
-            Ok(MeshResponse::Error(err)) => {
-                let err_frame = StandardFrame::new(
-                    StandardOpcode::Error,
-                    correlation_id,
-                    Bytes::from(format!("Publish rejected: {}", err)),
-                );
-                let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
-            }
-            Err(err) => {
-                let err_frame = StandardFrame::new(
-                    StandardOpcode::Error,
-                    correlation_id,
-                    Bytes::from(format!("Publish Raft error: {}", err)),
-                );
-                let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
-            }
-            _ => {}
         }
     }
 
@@ -1615,7 +2073,11 @@ impl ConnectionHandler {
                 session_id: s_id.clone(),
                 pattern: full_sub,
             };
-            let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+            let _ = self
+                .ctx
+                .multi_raft
+                .write_or_forward_with_hint(cmd, Some(self.shard_hint))
+                .await;
         }
 
         let sub_ack = StandardFrame::new(
@@ -1670,6 +2132,7 @@ impl ConnectionHandler {
         correlation_id: u32,
         payload: &[u8],
         control_tx: &mpsc::Sender<AxonFrame>,
+        pipe_tx: Option<&mpsc::Sender<PipelineSlot>>,
     ) {
         let (raw_queue, message_id) = match parse_ack_payload(payload) {
             Some(res) => res,
@@ -1679,7 +2142,8 @@ impl ConnectionHandler {
                     correlation_id,
                     Bytes::from("Invalid ACK payload framing"),
                 );
-                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                self.send_reply(AxonFrame::Standard(err), control_tx, pipe_tx)
+                    .await;
                 return;
             }
         };
@@ -1687,29 +2151,33 @@ impl ConnectionHandler {
         let queue = self.scoped_queue(&raw_queue);
 
         if self.authenticated_role.is_some() {
-            let acls = self.ctx.state_machine.acls().read().await;
-            if !acls.is_authorized_tenant(
-                &self.authenticated_tenant,
-                &self.authenticated_roles,
-                Permission::Acknowledge,
-                &queue,
-            ) && !acls.is_authorized_tenant(
-                &self.authenticated_tenant,
-                &self.authenticated_roles,
-                Permission::Acknowledge,
-                &raw_queue,
-            ) && !acls.is_authorized_tenant(
-                &self.authenticated_tenant,
-                &self.authenticated_roles,
-                Permission::Consume,
-                &queue,
-            ) {
+            let authorized = {
+                let acls = self.ctx.state_machine.acls().read().await;
+                acls.is_authorized_tenant(
+                    &self.authenticated_tenant,
+                    &self.authenticated_roles,
+                    Permission::Acknowledge,
+                    &queue,
+                ) || acls.is_authorized_tenant(
+                    &self.authenticated_tenant,
+                    &self.authenticated_roles,
+                    Permission::Acknowledge,
+                    &raw_queue,
+                ) || acls.is_authorized_tenant(
+                    &self.authenticated_tenant,
+                    &self.authenticated_roles,
+                    Permission::Consume,
+                    &queue,
+                )
+            };
+            if !authorized {
                 let err = StandardFrame::new(
                     StandardOpcode::Error,
                     correlation_id,
                     Bytes::from("Unauthorized: acknowledge permission denied by ACL"),
                 );
-                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                self.send_reply(AxonFrame::Standard(err), control_tx, pipe_tx)
+                    .await;
                 return;
             }
         }
@@ -1724,21 +2192,40 @@ impl ConnectionHandler {
             consumer_id,
         };
 
-        let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
-
         self.ctx
             .state_machine
             .quotas()
-            .write()
+            .read()
             .await
             .record_storage_delta(&self.authenticated_tenant, -512);
 
-        let cmd_ack = StandardFrame::new(
-            StandardOpcode::CmdAck,
-            correlation_id,
-            Bytes::from_static(br#"{"status":"ok"}"#),
-        );
-        let _ = control_tx.send(AxonFrame::Standard(cmd_ack)).await;
+        if let Some(ptx) = pipe_tx {
+            let (tx, rx) = oneshot::channel();
+            self.in_flight_pending
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if ptx.send(PipelineSlot::InFlight(rx)).await.is_ok() {
+                self.stage_raft_op(StagedRaftOp::Ack {
+                    correlation_id,
+                    cmd,
+                    tx,
+                });
+            } else {
+                self.in_flight_pending
+                    .fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
+        } else {
+            let _ = self
+                .ctx
+                .multi_raft
+                .write_or_forward_with_hint(cmd, Some(self.shard_hint))
+                .await;
+            let cmd_ack = StandardFrame::new(
+                StandardOpcode::CmdAck,
+                correlation_id,
+                Bytes::from_static(br#"{"status":"ok"}"#),
+            );
+            let _ = control_tx.send(AxonFrame::Standard(cmd_ack)).await;
+        }
     }
 
     async fn handle_nack(
@@ -1805,7 +2292,11 @@ impl ConnectionHandler {
             now_ms,
         };
 
-        let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+        let _ = self
+            .ctx
+            .multi_raft
+            .write_or_forward_with_hint(cmd, Some(self.shard_hint))
+            .await;
 
         if let Some(delay) = backoff_ms
             && delay > 0
@@ -1866,7 +2357,11 @@ impl ConnectionHandler {
             data,
         };
 
-        let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+        let _ = self
+            .ctx
+            .multi_raft
+            .write_or_forward_with_hint(cmd, Some(self.shard_hint))
+            .await;
 
         let cmd_ack = StandardFrame::new(
             StandardOpcode::CmdAck,
@@ -1922,31 +2417,30 @@ impl ConnectionHandler {
             }
         }
 
-        let resp_payload = {
+        let records_opt = {
             let router = self.ctx.state_machine.router().read().await;
             if let Some(axon_engine::QueueInstance::MultiConsumer { processor, .. }) =
                 router.get_queue(&queue)
             {
-                let _ = group_id;
-                let records = processor
-                    .fetch_partition_offset_slice(partition, offset, max_count)
-                    .unwrap_or(&[]);
-                Some(axon_protocol::encode_fetch_records(records.iter().map(
-                    |r| {
-                        (
-                            r.offset,
-                            r.timestamp_ms,
-                            r.key.as_deref(),
-                            r.payload.as_ref(),
-                        )
-                    },
-                )))
+                Some(
+                    processor
+                        .fetch_partition_offset(partition, &group_id, offset, max_count)
+                        .unwrap_or_default(),
+                )
             } else {
                 None
             }
         };
 
-        if let Some(resp_payload) = resp_payload {
+        if let Some(records) = records_opt {
+            let resp_payload = axon_protocol::encode_fetch_records(records.iter().map(|r| {
+                (
+                    r.offset,
+                    r.timestamp_ms,
+                    r.key.as_deref(),
+                    r.payload.as_ref(),
+                )
+            }));
             let fetch_resp =
                 StandardFrame::new(StandardOpcode::FetchResp, correlation_id, resp_payload);
             let _ = data_tx.send(AxonFrame::Standard(fetch_resp)).await;
@@ -2010,7 +2504,11 @@ impl ConnectionHandler {
             offset,
             partition,
         };
-        let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
+        let _ = self
+            .ctx
+            .multi_raft
+            .write_or_forward_with_hint(cmd, Some(self.shard_hint))
+            .await;
 
         let cmd_ack = StandardFrame::new(
             StandardOpcode::CmdAck,
@@ -2577,7 +3075,7 @@ async fn acquire_work_queue_lease(
         lease_timeout_ms: ctx.default_lease_timeout_ms,
     };
 
-    let lease_res = write_or_forward(&ctx.raft, &ctx.network_hub, cmd).await;
+    let lease_res = ctx.multi_raft.write_or_forward(cmd).await;
     if let Ok(MeshResponse::LeaseAcquired {
         message_id,
         payload,
@@ -2590,6 +3088,95 @@ async fn acquire_work_queue_lease(
         let _ = data_tx.send(AxonFrame::Standard(deliver_frame)).await;
     } else {
         log::debug!("acquire_work_queue_lease result: {:?}", lease_res);
+    }
+}
+
+fn build_publish_batch_response_frame(
+    correlation_id: u32,
+    write_res: Result<MeshResponse, String>,
+) -> Option<AxonFrame> {
+    match write_res {
+        Ok(MeshResponse::BatchPublished { count }) => {
+            let resp_flags = FrameFlags {
+                batch: true,
+                ..Default::default()
+            };
+            let pub_ack = StandardFrame::new(
+                StandardOpcode::PubAck,
+                correlation_id,
+                encode_fast_batch_puback(count as usize),
+            )
+            .with_flags(resp_flags);
+            Some(AxonFrame::Standard(pub_ack))
+        }
+        Ok(MeshResponse::Error(err)) => Some(AxonFrame::Standard(StandardFrame::new(
+            StandardOpcode::Error,
+            correlation_id,
+            Bytes::from(err),
+        ))),
+        Err(err) => Some(AxonFrame::Standard(StandardFrame::new(
+            StandardOpcode::Error,
+            correlation_id,
+            Bytes::from(format!("Raft publish error: {}", err)),
+        ))),
+        _ => None,
+    }
+}
+
+fn build_publish_response_frame(
+    correlation_id: u32,
+    deliver_at_ms: Option<u64>,
+    now_ms: u64,
+    queue: String,
+    dispatcher: &Arc<axon_mesh::dispatch::SessionDispatcher>,
+    write_res: Result<MeshResponse, String>,
+) -> Option<AxonFrame> {
+    match write_res {
+        Ok(MeshResponse::Published {
+            offset,
+            deduplicated,
+            partition,
+        }) => {
+            if let Some(target_time) = deliver_at_ms
+                && target_time > now_ms
+            {
+                let delay_dur = Duration::from_millis(target_time.saturating_sub(now_ms));
+                let disp_clone = Arc::clone(dispatcher);
+                let q_name = queue;
+                spawn(async move {
+                    sleep(delay_dur).await;
+                    disp_clone.notify_queue_watchers(
+                        &q_name,
+                        ServerPush::WorkQueueAvailable {
+                            queue: Arc::from(q_name.as_str()),
+                        },
+                    );
+                });
+            }
+
+            let pub_ack = StandardFrame::new(
+                StandardOpcode::PubAck,
+                correlation_id,
+                encode_fast_puback(offset, partition, deduplicated),
+            );
+            Some(AxonFrame::Standard(pub_ack))
+        }
+        Ok(MeshResponse::Ok) => Some(AxonFrame::Standard(StandardFrame::new(
+            StandardOpcode::PubAck,
+            correlation_id,
+            Bytes::from_static(br#"{"status":"ok"}"#),
+        ))),
+        Ok(MeshResponse::Error(err)) => Some(AxonFrame::Standard(StandardFrame::new(
+            StandardOpcode::Error,
+            correlation_id,
+            Bytes::from(format!("Publish rejected: {}", err)),
+        ))),
+        Err(err) => Some(AxonFrame::Standard(StandardFrame::new(
+            StandardOpcode::Error,
+            correlation_id,
+            Bytes::from(format!("Publish Raft error: {}", err)),
+        ))),
+        _ => None,
     }
 }
 

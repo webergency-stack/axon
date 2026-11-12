@@ -7,5 +7,6 @@ license.workspace = true
 
 [dependencies]
 webergency-stack-core = { workspace = true, features = ["security"] }
+axon-storage = { workspace = true }
 
 [dev-dependencies]

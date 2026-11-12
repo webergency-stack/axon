@@ -11,7 +11,7 @@ pub use acl::{
 pub use auth::{AuthError, AuthIdentity, AuthProvider};
 pub use processor::{
     LeaseExpiryOutcome, MultiConsumerProcessor, NackOutcome, PubSubProcessor,
-    SingleConsumerProcessor, StreamRecord,
+    SingleConsumerProcessor, StorageTier, StreamPartition, StreamRecord,
 };
 pub use quotas::{QuotaError, QuotaManager, QuotaSnapshot, TenantQuotas};
 pub use router::{

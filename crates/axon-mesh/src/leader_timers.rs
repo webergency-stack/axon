@@ -1,18 +1,23 @@
-use std::sync::Arc;
+use axon_protocol::sync::CancellationToken;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use webergency_stack_core::rt::{sleep, spawn};
+use webergency_stack_core::rt::{JoinHandle, select, sleep, spawn};
 
 use crate::types::{MeshCommand, MeshTypeConfig};
 
 pub struct LeaderTimerLoop {
     running: Arc<AtomicBool>,
+    cancel: CancellationToken,
+    handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl LeaderTimerLoop {
     pub fn new() -> Self {
         Self {
             running: Arc::new(AtomicBool::new(false)),
+            cancel: CancellationToken::new(),
+            handle: Mutex::new(None),
         }
     }
 
@@ -22,11 +27,18 @@ impl LeaderTimerLoop {
         interval_ms: u64,
     ) {
         let running = self.running.clone();
+        let cancel = self.cancel.clone();
         running.store(true, Ordering::SeqCst);
 
-        spawn(async move {
+        let jh = spawn(async move {
             while running.load(Ordering::SeqCst) {
-                sleep(Duration::from_millis(interval_ms)).await;
+                select! {
+                    _ = cancel.cancelled() => break,
+                    _ = sleep(Duration::from_millis(interval_ms)) => {}
+                }
+                if !running.load(Ordering::SeqCst) || cancel.is_cancelled() {
+                    break;
+                }
 
                 // Check if this node is currently the active leader
                 let metrics = raft.metrics().borrow().clone();
@@ -43,10 +55,20 @@ impl LeaderTimerLoop {
                 }
             }
         });
+        *self.handle.lock().unwrap_or_else(|p| p.into_inner()) = Some(jh);
     }
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+        self.cancel.cancel();
+    }
+
+    pub async fn shutdown(&self) {
+        self.stop();
+        let jh = self.handle.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(handle) = jh {
+            let _ = handle.await;
+        }
     }
 }
 

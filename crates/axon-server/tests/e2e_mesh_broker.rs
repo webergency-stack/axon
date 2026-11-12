@@ -3682,3 +3682,365 @@ fn test_e2e_binary_fetch_offset_batch_wire_compactness() {
         server.shutdown().await;
     });
 }
+
+#[test]
+fn test_tier3_pipelined_256_fifo_ordering_ping_preemption_and_storage_tiers() {
+    Runtime::new().unwrap().block_on(async {
+        use axon_server::config::{HighThroughputConfig, MqttConfig};
+        use webergency_stack_core::net::{
+            MqttConnect, MqttPacket, MqttProperties, MqttPublish, MqttQoS, MqttVersion,
+        };
+
+        let temp_dir = TempDir::new();
+        let make_config = || ServerConfig {
+            node_id: 210,
+            data_dir: temp_dir.path().to_str().unwrap().into(),
+            cluster: ClusterConfig {
+                secret: "test-cluster-secret-32-bytes-long".into(),
+                peers: vec![],
+                listen_addr: "127.0.0.1:93210".into(),
+                shards: 360,
+            },
+            connectors: ConnectorsConfig {
+                high_throughput: Some(HighThroughputConfig {
+                    enabled: true,
+                    listen_addr: "127.0.0.1:0".into(),
+                    max_frame_size: 4 * 1024 * 1024,
+                    batch_enabled: true,
+                    pipelining_enabled: true,
+                    auth_timeout_ms: 5000,
+                    tls: None,
+                }),
+                low_bandwidth: None,
+                websocket: None,
+                mqtt: Some(MqttConfig {
+                    enabled: true,
+                    listen_addr: "127.0.0.1:0".into(),
+                    default_queue: "mqtt-pipelined".into(),
+                    max_frame_size: 65536,
+                    tls: None,
+                }),
+                http: None,
+                tls: None,
+            },
+            tenants: vec![],
+            auth: AuthConfig {
+                providers: vec![AuthProviderConfig {
+                    provider_type: "api_token".into(),
+                    tokens: Some(vec![TokenEntryConfig::new(
+                        "admin-token-secret",
+                        "admin",
+                        "admin-operator",
+                    )]),
+                    algorithm: None,
+                    secret: None,
+                    issuer: None,
+                }],
+            },
+            acls: vec![AclConfig::new(
+                "admin",
+                vec!["admin".into(), "publish".into(), "consume".into()],
+                "*",
+            )],
+            queues: vec![],
+            auto_migrate: true,
+        };
+
+        // Phase 1: Start Server #1 (4 persistent Multi-Raft groups on standalone)
+        let server1 = AxonServer::start(make_config(), Some(MeshNetworkHub::new()))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(200)).await;
+        let ht_addr = server1.ht_addr().unwrap();
+        let mqtt_addr = server1.mqtt_addr().unwrap();
+
+        let mut client = connect_client(ht_addr).await;
+        let _ = send_auth(&mut client, "admin-token-secret", 0, None, None).await;
+
+        // 1. Create "durable.wal.stream" (storage_tier = "disk") and "fast.pagecache.stream" (storage_tier = "page_cache")
+        for (idx, (qname, tier)) in [
+            ("durable.wal.stream", "disk"),
+            ("fast.pagecache.stream", "page_cache"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let create_req = serde_json::to_vec(&serde_json::json!({
+                "action": "create_queue",
+                "name": qname,
+                "queue_type": "multi_consumer",
+                "partitions": 4,
+                "storage_tier": tier,
+            }))
+            .unwrap();
+            client
+                .send(AxonFrame::Standard(StandardFrame::new(
+                    StandardOpcode::Admin,
+                    (idx + 1) as u32,
+                    Bytes::from(create_req),
+                )))
+                .await
+                .unwrap();
+            let resp = client.next().await.unwrap().unwrap();
+            assert!(matches!(resp, AxonFrame::Standard(f) if f.opcode == StandardOpcode::AdminOk));
+        }
+
+        // 2. Burst 256 pipelined Publish frames + 1 Compact Ping + 1 FetchOffset barrier without waiting
+        for i in 0..256u32 {
+            let payload_str = format!("durable-rec-{i:04}");
+            let pub_bytes = Bytes::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "queue": "durable.wal.stream",
+                    "payload": payload_str,
+                    "partition": (i % 4) as usize,
+                }))
+                .unwrap(),
+            );
+            client
+                .send(AxonFrame::Standard(StandardFrame::new(
+                    StandardOpcode::Publish,
+                    100 + i,
+                    pub_bytes,
+                )))
+                .await
+                .unwrap();
+        }
+        client
+            .send(AxonFrame::Compact(CompactFrame::new_ping(true)))
+            .await
+            .unwrap();
+        let fetch_req =
+            axon_protocol::encode_fetch_offset_request("durable.wal.stream", "cg-1", 0, 100, 0);
+        client
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::FetchOffset,
+                900,
+                fetch_req,
+            )))
+            .await
+            .unwrap();
+
+        let mut pub_ack_corrs = Vec::with_capacity(256);
+        let mut saw_pong = false;
+        let mut fetched_records = None;
+        for _ in 0..258 {
+            let frame = client.next().await.unwrap().unwrap();
+            match frame {
+                AxonFrame::Compact(cf) if cf.opcode == CompactOpcode::Pong => {
+                    saw_pong = true;
+                }
+                AxonFrame::Standard(sf) if sf.opcode == StandardOpcode::PubAck => {
+                    pub_ack_corrs.push(sf.correlation_id);
+                }
+                AxonFrame::Standard(sf) if sf.opcode == StandardOpcode::FetchResp => {
+                    assert_eq!(sf.correlation_id, 900);
+                    // FetchResp must arrive ONLY after all 256 pipelined PubAcks have flushed!
+                    assert_eq!(pub_ack_corrs.len(), 256);
+                    let decoded = axon_protocol::decode_fetch_batch(&sf.payload).unwrap();
+                    fetched_records = Some(decoded);
+                }
+                other => panic!("Unexpected frame in pipelined burst: {:?}", other),
+            }
+        }
+        assert!(saw_pong, "Compact Ping must receive Pong");
+        let expected_corrs: Vec<u32> = (100..356).collect();
+        assert_eq!(
+            pub_ack_corrs, expected_corrs,
+            "256-deep pipelined PubAck responses must preserve strict FIFO correlation_id order"
+        );
+        let records = fetched_records.expect("FetchResp must be received");
+        assert_eq!(
+            records.len(),
+            64,
+            "Partition 0 must hold 64 of the 256 records"
+        );
+        for (slot_idx, rec) in records.iter().enumerate() {
+            let expected_payload = format!("durable-rec-{:04}", slot_idx * 4);
+            assert_eq!(rec.payload.as_ref(), expected_payload.as_bytes());
+        }
+
+        // 3. 4 concurrent pipelined clients publishing 64 records each (256 total) to page_cache stream
+        let mut handles = Vec::new();
+        for worker_idx in 0..4usize {
+            let addr = ht_addr;
+            handles.push(webergency_stack_core::rt::spawn(async move {
+                let mut c = connect_client(addr).await;
+                let _ = send_auth(&mut c, "admin-token-secret", 0, None, None).await;
+                for j in 0..64u32 {
+                    let msg = format!("pc-w{worker_idx}-{j:03}");
+                    let pub_bytes = Bytes::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "queue": "fast.pagecache.stream",
+                            "payload": msg,
+                            "partition": worker_idx,
+                        }))
+                        .unwrap(),
+                    );
+                    c.send(AxonFrame::Standard(StandardFrame::new(
+                        StandardOpcode::Publish,
+                        1000 + j,
+                        pub_bytes,
+                    )))
+                    .await
+                    .unwrap();
+                }
+                for j in 0..64u32 {
+                    let ack = c.next().await.unwrap().unwrap();
+                    match ack {
+                        AxonFrame::Standard(sf) => {
+                            assert_eq!(sf.opcode, StandardOpcode::PubAck);
+                            assert_eq!(sf.correlation_id, 1000 + j);
+                        }
+                        other => panic!("Expected PubAck, got {:?}", other),
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        // 4. MQTT v5 QoS 1 pipelined burst (32 PUBLISH packets sent back-to-back -> strict FIFO PUBACKs 1..=32)
+        {
+            let mut mqtt_stream = TcpStream::connect(mqtt_addr).await.unwrap();
+            let connect = MqttPacket::Connect(MqttConnect {
+                version: MqttVersion::V5,
+                client_id: "mqtt-pipe-pub".into(),
+                clean_start: true,
+                keep_alive_secs: 30,
+                username: None,
+                password: None,
+                properties: MqttProperties::default(),
+            });
+            mqtt_stream
+                .write_all(&connect.encode(MqttVersion::V5))
+                .await
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            let n = mqtt_stream.read(&mut buf).await.unwrap();
+            let (connack, _, _) = MqttPacket::decode_frame(&buf[..n], MqttVersion::V5)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(connack, MqttPacket::ConnAck(ca) if ca.reason_code == 0));
+
+            let mut burst_wire = Vec::new();
+            for pkt_id in 1..=32u16 {
+                let p = MqttPacket::Publish(MqttPublish {
+                    dup: false,
+                    qos: MqttQoS::AtLeastOnce,
+                    retain: false,
+                    topic: "factory/line1/rpm".into(),
+                    packet_id: Some(pkt_id),
+                    properties: MqttProperties::default(),
+                    payload: format!("rpm-{pkt_id}").into_bytes(),
+                });
+                burst_wire.extend_from_slice(&p.encode(MqttVersion::V5));
+            }
+            mqtt_stream.write_all(&burst_wire).await.unwrap();
+
+            let mut ack_ids = Vec::with_capacity(32);
+            let mut read_vec = Vec::new();
+            while ack_ids.len() < 32 {
+                let n = mqtt_stream.read(&mut buf).await.unwrap();
+                assert!(n > 0, "Unexpected EOF waiting for pipelined MQTT PUBACKs");
+                read_vec.extend_from_slice(&buf[..n]);
+                while let Some((decoded, consumed, _)) =
+                    MqttPacket::decode_frame(&read_vec, MqttVersion::V5).unwrap()
+                {
+                    read_vec.drain(..consumed);
+                    match decoded {
+                        MqttPacket::PubAck(pa) => ack_ids.push(pa.packet_id),
+                        other => panic!("Expected MqttPacket::PubAck, got {:?}", other),
+                    }
+                }
+            }
+            let expected_ids: Vec<u16> = (1..=32).collect();
+            assert_eq!(ack_ids, expected_ids);
+        }
+
+        // Verify zero in-memory StreamRecord retention on both WAL-backed streams
+        {
+            let router = server1.state_machine.router().read().await;
+            for qname in ["durable.wal.stream", "fast.pagecache.stream"] {
+                if let Some(axon_engine::QueueInstance::MultiConsumer { processor, .. }) =
+                    router.get_queue(qname)
+                {
+                    assert_eq!(processor.len(), 256, "{qname} must hold 256 records");
+                    assert_eq!(
+                        processor.in_memory_record_count(),
+                        0,
+                        "{qname} must hold 0 B of Vec<StreamRecord> RAM"
+                    );
+                } else {
+                    panic!("Expected MultiConsumer stream {qname}");
+                }
+            }
+        }
+
+        drop(client);
+        server1.shutdown().await;
+
+        // 5. Cold-restart Server #2 on the same data_dir and verify SegmentWalStore + 4-group Multi-Raft recovery
+        let server2 = AxonServer::start(make_config(), Some(MeshNetworkHub::new()))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(200)).await;
+        let ht_addr2 = server2.ht_addr().unwrap();
+
+        let mut client2 = connect_client(ht_addr2).await;
+        let _ = send_auth(&mut client2, "admin-token-secret", 0, None, None).await;
+
+        for (idx, qname) in ["durable.wal.stream", "fast.pagecache.stream"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut total_recovered = 0usize;
+            for part in 0..4usize {
+                let req = axon_protocol::encode_fetch_offset_request(
+                    qname,
+                    "cg-verify",
+                    0,
+                    100,
+                    part as u32,
+                );
+                client2
+                    .send(AxonFrame::Standard(StandardFrame::new(
+                        StandardOpcode::FetchOffset,
+                        2000 + (idx * 10 + part) as u32,
+                        req,
+                    )))
+                    .await
+                    .unwrap();
+                let resp = client2.next().await.unwrap().unwrap();
+                match resp {
+                    AxonFrame::Standard(sf) if sf.opcode == StandardOpcode::FetchResp => {
+                        let recs = axon_protocol::decode_fetch_batch(&sf.payload).unwrap();
+                        assert_eq!(
+                            recs.len(),
+                            64,
+                            "{qname} partition {part} must recover 64 records"
+                        );
+                        if qname == "durable.wal.stream" {
+                            for (slot_idx, rec) in recs.iter().enumerate() {
+                                let expected_payload =
+                                    format!("durable-rec-{:04}", part + slot_idx * 4);
+                                assert_eq!(rec.payload.as_ref(), expected_payload.as_bytes());
+                            }
+                        } else {
+                            for (slot_idx, rec) in recs.iter().enumerate() {
+                                let expected_payload = format!("pc-w{part}-{slot_idx:03}");
+                                assert_eq!(rec.payload.as_ref(), expected_payload.as_bytes());
+                            }
+                        }
+                        total_recovered += recs.len();
+                    }
+                    other => panic!("Expected FetchResp after cold restart, got {:?}", other),
+                }
+            }
+            assert_eq!(total_recovered, 256);
+        }
+
+        drop(client2);
+        server2.shutdown().await;
+    });
+}

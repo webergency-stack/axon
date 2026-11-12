@@ -1,14 +1,33 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use webergency_stack_core::codec::{Bytes, ConfigValue as Value, FromJson, ToJson};
 use webergency_stack_core::error::CodecError;
 use webergency_stack_core::json;
 
 use crate::processor::pubsub::{MatchedSubscribers, OverflowPolicy, PubSubProcessor};
-use crate::processor::stream::{MultiConsumerProcessor, StreamRecord, StreamSnapshot};
+use crate::processor::stream::{MultiConsumerProcessor, StorageTier, StreamRecord, StreamSnapshot};
 use crate::processor::work_queue::{
     NackOutcome, SingleConsumerProcessor, SingleConsumerSnapshot, WorkItem,
 };
+
+fn sanitize_stream_dir_name(queue_name: &str) -> String {
+    let mut out = String::with_capacity(queue_name.len());
+    for ch in queue_name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out == "." || out == ".." {
+        "_stream".to_string()
+    } else {
+        out
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum QueueRouterError {
@@ -179,11 +198,65 @@ impl QueueInstance {
 #[derive(Debug, Default)]
 pub struct QueueRouter {
     queues: HashMap<String, QueueInstance>,
+    data_dir: RwLock<Option<PathBuf>>,
+    raft_managed_streams: AtomicBool,
+    replaying: AtomicBool,
 }
 
 impl QueueRouter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_data_dir(data_dir: PathBuf, raft_managed_streams: bool) -> Self {
+        Self {
+            queues: HashMap::new(),
+            data_dir: RwLock::new(Some(data_dir)),
+            raft_managed_streams: AtomicBool::new(raft_managed_streams),
+            replaying: AtomicBool::new(false),
+        }
+    }
+
+    pub fn data_dir(&self) -> Option<PathBuf> {
+        self.data_dir.read().unwrap().clone()
+    }
+
+    /// Sets or updates `<data_dir>` and attaches `SegmentWalStore`s to existing `MultiConsumer` streams.
+    pub fn set_data_dir(&self, data_dir: Option<PathBuf>, raft_managed_streams: bool) {
+        *self.data_dir.write().unwrap() = data_dir.clone();
+        self.raft_managed_streams
+            .store(raft_managed_streams, Ordering::Release);
+        let replaying = self.replaying.load(Ordering::Acquire);
+
+        for (name, inst) in &self.queues {
+            if let QueueInstance::MultiConsumer { processor, .. } = inst {
+                let tier = processor.storage_tier();
+                let stream_dir = data_dir
+                    .as_ref()
+                    .map(|d| d.join("streams").join(sanitize_stream_dir_name(name)));
+                let _ = processor.configure_storage(
+                    stream_dir.as_deref(),
+                    tier,
+                    raft_managed_streams,
+                    replaying,
+                );
+            }
+        }
+    }
+
+    /// Toggles cold-restart WAL replay mode; when transitioning `true -> false`, reconciles
+    /// `next_offset = next_offset.max(wal.next_offset())` across all stream partitions.
+    pub fn set_replaying(&self, replaying: bool) {
+        self.replaying.store(replaying, Ordering::Release);
+        for inst in self.queues.values() {
+            if let QueueInstance::MultiConsumer { processor, .. } = inst {
+                processor.set_replaying(replaying);
+            }
+        }
+    }
+
+    pub fn is_replaying(&self) -> bool {
+        self.replaying.load(Ordering::Acquire)
     }
 
     pub fn create_queue(&mut self, config: QueueConfig) -> Result<(), QueueRouterError> {
@@ -213,10 +286,21 @@ impl QueueRouter {
                 config,
                 processor: SingleConsumerProcessor::new(),
             },
-            QueueType::MultiConsumer => QueueInstance::MultiConsumer {
-                processor: MultiConsumerProcessor::with_partitions(config.partitions),
-                config,
-            },
+            QueueType::MultiConsumer => {
+                let processor = MultiConsumerProcessor::with_partitions(config.partitions);
+                if let Some(base) = self.data_dir() {
+                    let stream_dir = base
+                        .join("streams")
+                        .join(sanitize_stream_dir_name(&config.name));
+                    let _ = processor.configure_storage(
+                        Some(&stream_dir),
+                        StorageTier::Disk,
+                        self.raft_managed_streams.load(Ordering::Acquire),
+                        self.replaying.load(Ordering::Acquire),
+                    );
+                }
+                QueueInstance::MultiConsumer { processor, config }
+            }
         };
 
         self.queues.insert(instance.config().name.clone(), instance);
@@ -840,15 +924,327 @@ impl QueueRouter {
         group_id: &str,
         offset: u64,
     ) -> Result<(), QueueRouterError> {
+        self.commit_stream_partition_offset_concurrent(queue_name, partition_id, group_id, offset)
+    }
+
+    /// Configures the storage tier (`Memory`, `PageCache`, `Disk`) of a `MultiConsumer` stream via `&self`.
+    pub fn set_queue_storage_tier(
+        &self,
+        queue_name: &str,
+        tier: StorageTier,
+    ) -> Result<(), QueueRouterError> {
         let queue = self
             .queues
-            .get_mut(queue_name)
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::MultiConsumer { processor, .. } => {
+                let stream_dir = self
+                    .data_dir()
+                    .map(|d| d.join("streams").join(sanitize_stream_dir_name(queue_name)));
+                processor
+                    .configure_storage(
+                        stream_dir.as_deref(),
+                        tier,
+                        self.raft_managed_streams.load(Ordering::Acquire),
+                        self.replaying.load(Ordering::Acquire),
+                    )
+                    .map_err(QueueRouterError::Unauthorized)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn get_queue_storage_tier(
+        &self,
+        queue_name: &str,
+    ) -> Result<StorageTier, QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::MultiConsumer { processor, .. } => Ok(processor.storage_tier()),
+            _ => Ok(StorageTier::Disk),
+        }
+    }
+
+    /// Explicitly `sync_data()`s all dirty `SegmentWalStore` files for `queue_name` (used before Raft log purge).
+    pub fn sync_stream_wals(&self, queue_name: &str) -> Result<(), QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
             .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
 
         match queue {
             QueueInstance::MultiConsumer { processor, .. } => processor
-                .commit_partition_offset(partition_id, group_id, offset)
+                .sync_wals()
                 .map_err(QueueRouterError::Unauthorized),
+            _ => Ok(()),
+        }
+    }
+
+    /// Explicitly `sync_data()`s all dirty `SegmentWalStore` files across every `MultiConsumer` queue.
+    pub fn sync_all_stream_wals(&self) -> Result<(), QueueRouterError> {
+        for inst in self.queues.values() {
+            if let QueueInstance::MultiConsumer { processor, .. } = inst {
+                processor
+                    .sync_wals()
+                    .map_err(QueueRouterError::Unauthorized)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn check_stream_overflow(
+        config: &QueueConfig,
+        processor: &MultiConsumerProcessor,
+        target_partition: usize,
+        incoming_count: usize,
+    ) -> Result<bool, QueueRouterError> {
+        if config.max_messages == usize::MAX {
+            return Ok(true);
+        }
+        let current = processor.len();
+        if current.saturating_add(incoming_count) <= config.max_messages {
+            return Ok(true);
+        }
+        match config.overflow_policy {
+            OverflowPolicy::RejectPublish => Err(QueueRouterError::CapacityReached {
+                max: config.max_messages,
+            }),
+            OverflowPolicy::DropNewest => Ok(false),
+            OverflowPolicy::DropOldest => {
+                let excess = current.saturating_add(incoming_count) - config.max_messages;
+                let _ = processor.evict_oldest_concurrent(target_partition, excess);
+                Ok(true)
+            }
+        }
+    }
+
+    /// Concurrent `&self` stream publish to partition 0.
+    pub fn publish_stream_concurrent(
+        &self,
+        queue_name: &str,
+        payload: Bytes,
+    ) -> Result<u64, QueueRouterError> {
+        self.publish_stream_partition_concurrent(queue_name, 0, payload, None, 0)
+    }
+
+    /// Concurrent `&self` stream publish targeting a specific partition (`0..partitions`).
+    pub fn publish_stream_partition_concurrent(
+        &self,
+        queue_name: &str,
+        partition_id: usize,
+        payload: Bytes,
+        key: Option<String>,
+        timestamp_ms: u64,
+    ) -> Result<u64, QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::MultiConsumer { config, processor } => {
+                if !Self::check_stream_overflow(config, processor, partition_id, 1)? {
+                    return Ok(u64::MAX);
+                }
+                processor
+                    .publish_to_partition_concurrent(partition_id, payload, key, timestamp_ms)
+                    .map_err(QueueRouterError::Unauthorized)
+            }
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "MultiConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    /// Concurrent `&self` keyed stream publish routed deterministically by `CRC32(key) % partitions`.
+    pub fn publish_stream_keyed_concurrent(
+        &self,
+        queue_name: &str,
+        key: &str,
+        payload: Bytes,
+        timestamp_ms: u64,
+    ) -> Result<(usize, u64), QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::MultiConsumer { config, processor } => {
+                let pid = processor.route_key(key);
+                if !Self::check_stream_overflow(config, processor, pid, 1)? {
+                    return Ok((pid, u64::MAX));
+                }
+                Ok(processor.publish_keyed_concurrent(key, payload, timestamp_ms))
+            }
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "MultiConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    /// Concurrent `&self` batch stream publish to partition 0 in a single WAL `pwrite`.
+    pub fn publish_stream_batch_concurrent(
+        &self,
+        queue_name: &str,
+        payloads: Vec<Bytes>,
+    ) -> Result<Vec<u64>, QueueRouterError> {
+        self.publish_stream_batch_partition_concurrent(queue_name, 0, payloads, 0)
+    }
+
+    /// Concurrent `&self` batch stream publish targeting `partition_id` in a single WAL `pwrite`.
+    pub fn publish_stream_batch_partition_concurrent(
+        &self,
+        queue_name: &str,
+        partition_id: usize,
+        payloads: Vec<Bytes>,
+        timestamp_ms: u64,
+    ) -> Result<Vec<u64>, QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::MultiConsumer { config, processor } => {
+                if payloads.is_empty() {
+                    return Ok(Vec::new());
+                }
+                if !Self::check_stream_overflow(config, processor, partition_id, payloads.len())? {
+                    return Ok(Vec::new());
+                }
+                processor
+                    .publish_batch_to_partition_concurrent(partition_id, payloads, timestamp_ms)
+                    .map_err(QueueRouterError::Unauthorized)
+            }
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "MultiConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn fetch_stream_concurrent(
+        &self,
+        queue_name: &str,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<StreamRecord>, QueueRouterError> {
+        self.fetch_stream_partition_concurrent(queue_name, 0, group_id, limit)
+    }
+
+    pub fn fetch_stream_partition_concurrent(
+        &self,
+        queue_name: &str,
+        partition_id: usize,
+        group_id: &str,
+        limit: usize,
+    ) -> Result<Vec<StreamRecord>, QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::MultiConsumer { processor, .. } => processor
+                .fetch_partition_concurrent(partition_id, group_id, limit)
+                .map_err(QueueRouterError::Unauthorized),
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "MultiConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    /// Concurrent `&self` `pread` / RAM stream fetch at `offset` on `partition_id`.
+    pub fn fetch_stream_partition_offset_concurrent(
+        &self,
+        queue_name: &str,
+        partition_id: usize,
+        group_id: &str,
+        offset: u64,
+        limit: usize,
+    ) -> Result<Vec<StreamRecord>, QueueRouterError> {
+        self.fetch_stream_partition_offset(queue_name, partition_id, group_id, offset, limit)
+    }
+
+    pub fn commit_stream_offset_concurrent(
+        &self,
+        queue_name: &str,
+        group_id: &str,
+        offset: u64,
+    ) -> Result<(), QueueRouterError> {
+        self.commit_stream_partition_offset_concurrent(queue_name, 0, group_id, offset)
+    }
+
+    pub fn commit_stream_partition_offset_concurrent(
+        &self,
+        queue_name: &str,
+        partition_id: usize,
+        group_id: &str,
+        offset: u64,
+    ) -> Result<(), QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::MultiConsumer { processor, .. } => processor
+                .commit_partition_offset_concurrent(partition_id, group_id, offset)
+                .map_err(QueueRouterError::Unauthorized),
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "MultiConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn trim_stream_concurrent(
+        &self,
+        queue_name: &str,
+        min_offset: u64,
+    ) -> Result<usize, QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::MultiConsumer { processor, .. } => {
+                Ok(processor.trim_concurrent(min_offset))
+            }
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "MultiConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn compact_stream_concurrent(
+        &self,
+        queue_name: &str,
+        tombstone_grace_ms: u64,
+        now_ms: u64,
+    ) -> Result<usize, QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::MultiConsumer { processor, .. } => {
+                Ok(processor.compact_concurrent(tombstone_grace_ms, now_ms))
+            }
             _ => Err(QueueRouterError::TypeMismatch {
                 expected: "MultiConsumer",
                 found: queue.type_name(),
@@ -917,6 +1313,18 @@ impl QueueRouter {
                 QueueDataSnapshot::MultiConsumer(mc_snap) => {
                     let mut proc = MultiConsumerProcessor::new();
                     proc.import_snapshot(mc_snap);
+                    if let Some(base) = self.data_dir() {
+                        let stream_dir = base
+                            .join("streams")
+                            .join(sanitize_stream_dir_name(&entry.config.name));
+                        let tier = proc.storage_tier();
+                        let _ = proc.configure_storage(
+                            Some(&stream_dir),
+                            tier,
+                            self.raft_managed_streams.load(Ordering::Acquire),
+                            self.replaying.load(Ordering::Acquire),
+                        );
+                    }
                     self.queues.insert(
                         entry.config.name.clone(),
                         QueueInstance::MultiConsumer {

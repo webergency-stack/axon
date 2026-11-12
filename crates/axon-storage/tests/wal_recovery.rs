@@ -486,3 +486,75 @@ fn test_storage_inspection_and_migration() {
     let rec = store_after.read_at(0).unwrap();
     assert_eq!(rec.payload, Bytes::from("msg-for-migration"));
 }
+
+#[test]
+fn test_wal_sparse_index_multi_segment_range_and_sync_modes() {
+    use axon_storage::WalSyncMode;
+
+    let dir = tempdir().unwrap();
+    let max_segment_size = 16 * 1024; // 16 KiB -> forces multiple segments & sparse index steps
+
+    {
+        let mut store = SegmentWalStore::open_with_sync_mode(
+            dir.path(),
+            max_segment_size,
+            WalSyncMode::PageCache,
+        )
+        .unwrap();
+        assert_eq!(store.sync_mode(), WalSyncMode::PageCache);
+
+        // Append 120 x 512B records (~64 KiB -> >= 4 segments, ~16 sparse index entries)
+        let batch: Vec<Record> = (0..120u64)
+            .map(|i| {
+                let mut payload = vec![b'x'; 512];
+                payload[0..8].copy_from_slice(&i.to_be_bytes());
+                Record::new(0, 10_000 + i, Bytes::from(payload))
+            })
+            .collect();
+        for chunk in batch.chunks(15) {
+            store.append_batch(chunk.to_vec()).unwrap();
+        }
+        // Also append a 96 KiB jumbo record (> default 64 KiB pread window)
+        let jumbo = Bytes::from(vec![0xAB; 96 * 1024]);
+        let jumbo_off = store.append(Record::new(0, 99_999, jumbo.clone())).unwrap();
+        assert_eq!(jumbo_off, 120);
+
+        store.flush().unwrap(); // PageCache mode: write-only flush
+        store.sync().unwrap(); // Explicit pre-purge durability barrier
+        assert!(store.segment_count() >= 4);
+
+        // Cross-segment range read (offsets 10..110 = 100 records across 3+ segments)
+        let slice = store.read_range(10, 100).unwrap();
+        assert_eq!(slice.len(), 100);
+        for (idx, rec) in slice.iter().enumerate() {
+            let expected_off = 10 + idx as u64;
+            assert_eq!(rec.offset, expected_off);
+            assert_eq!(
+                u64::from_be_bytes(rec.payload[0..8].try_into().unwrap()),
+                expected_off
+            );
+        }
+
+        // Jumbo record point + range read
+        assert_eq!(store.read_at(120).unwrap().payload, jumbo);
+        let tail_range = store.read_range(118, 5).unwrap();
+        assert_eq!(tail_range.len(), 3);
+        assert_eq!(tail_range[2].payload.len(), 96 * 1024);
+
+        store.set_sync_mode(WalSyncMode::IntervalMs(50));
+        store.flush().unwrap();
+    }
+
+    // Reopen and verify sparse index recovery + post-compaction reopen
+    {
+        let mut store = SegmentWalStore::open(dir.path(), max_segment_size).unwrap();
+        assert_eq!(store.len(), 121);
+        assert_eq!(store.next_offset(), 121);
+        let trimmed = store.trim_prefix(45).unwrap();
+        assert_eq!(trimmed, 45);
+        assert_eq!(store.first_offset(), Some(45));
+        let r = store.read_range(0, 10).unwrap();
+        assert_eq!(r.len(), 10);
+        assert_eq!(r[0].offset, 45);
+    }
+}

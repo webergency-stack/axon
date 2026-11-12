@@ -358,6 +358,35 @@ pub async fn handle_cluster_tcp_connection_with_mtls(
     state_machine: Option<AxonStateMachine>,
     mtls: ClusterMtlsConfig,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    handle_cluster_tcp_groups_with_mtls(
+        stream,
+        expected_secret,
+        Arc::from([raft]),
+        state_machine,
+        mtls,
+    )
+    .await
+}
+
+pub async fn handle_multi_raft_cluster_tcp_connection_with_mtls(
+    stream: TcpStream,
+    expected_secret: String,
+    multi_raft: Arc<crate::multi_raft::MultiRaftNode>,
+    mtls: ClusterMtlsConfig,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let groups: Arc<[webergency_stack_core::consensus::Raft<MeshTypeConfig>]> =
+        Arc::from(multi_raft.groups_slice());
+    let sm = Some(multi_raft.state_machine().clone());
+    handle_cluster_tcp_groups_with_mtls(stream, expected_secret, groups, sm, mtls).await
+}
+
+async fn handle_cluster_tcp_groups_with_mtls(
+    stream: TcpStream,
+    expected_secret: String,
+    groups: Arc<[webergency_stack_core::consensus::Raft<MeshTypeConfig>]>,
+    state_machine: Option<AxonStateMachine>,
+    mtls: ClusterMtlsConfig,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _ = stream.set_nodelay(true);
 
     // 1. Enforce mandatory mutual TLS 1.3 (mTLS) handshake with client certificate verification
@@ -423,14 +452,15 @@ pub async fn handle_cluster_tcp_connection_with_mtls(
             }
         });
 
-        // Persistent V3 pipelined frame reader loop — dispatches each RPC concurrently!
+        // Persistent V3 pipelined frame reader loop — dispatches each RPC concurrently by shard_id!
+        let num_groups = groups.len().max(1);
         loop {
             let mut req_hdr = [0u8; 15];
             if read_half.read_exact(&mut req_hdr).await.is_err() {
                 break;
             }
             let req_id = u64::from_be_bytes(req_hdr[0..8].try_into().unwrap());
-            let _shard_id = u16::from_be_bytes([req_hdr[8], req_hdr[9]]);
+            let shard_id = u16::from_be_bytes([req_hdr[8], req_hdr[9]]);
             let rpc_type = req_hdr[10];
             let payload_len = u32::from_be_bytes(req_hdr[11..15].try_into().unwrap()) as usize;
 
@@ -439,7 +469,7 @@ pub async fn handle_cluster_tcp_connection_with_mtls(
                 break;
             }
 
-            let raft_clone = raft.clone();
+            let raft_clone = groups[(shard_id as usize) % num_groups].clone();
             let sm_clone = state_machine.clone();
             let resp_tx_clone = resp_tx.clone();
             spawn(async move {
@@ -478,8 +508,17 @@ pub async fn forward_raft_client_write_tcp(
     secret: &str,
     cmd: crate::types::MeshCommand,
 ) -> Result<crate::types::MeshResponse, String> {
+    forward_raft_client_write_tcp_for_shard(addr, secret, 0, cmd).await
+}
+
+pub async fn forward_raft_client_write_tcp_for_shard(
+    addr: &str,
+    secret: &str,
+    shard_id: u16,
+    cmd: crate::types::MeshCommand,
+) -> Result<crate::types::MeshResponse, String> {
     let payload = axon_protocol::json::to_vec(&cmd)?;
-    let resp_bytes = send_raft_tcp_rpc(global_lane_pool(), addr, secret, 0, 4, &payload)
+    let resp_bytes = send_raft_tcp_rpc(global_lane_pool(), addr, secret, shard_id, 4, &payload)
         .await
         .map_err(|e| e.to_string())?;
     let res: Result<crate::types::MeshResponse, String> =

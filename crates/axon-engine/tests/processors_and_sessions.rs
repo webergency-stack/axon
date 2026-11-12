@@ -941,3 +941,237 @@ fn test_router_ephemeral_pubsub_and_session_grace_atomic_flag() {
         .unwrap();
     assert!(!reg_restored.has_disconnected_grace_sessions());
 }
+
+#[test]
+fn test_quota_manager_lock_free_concurrent_default_and_named_tenants() {
+    use axon_engine::quotas::{QuotaManager, TenantQuotas};
+    use std::sync::Arc;
+
+    let mut qm_init = QuotaManager::new();
+    qm_init.set_tenant_quotas(
+        "default",
+        TenantQuotas {
+            max_queues: 100,
+            max_storage_bytes: 1_000_000,
+            max_publish_rate_bytes_per_sec: 10_000,
+            max_connections: 16,
+            max_inflight_leases: 1_000,
+        },
+    );
+    let qm = Arc::new(qm_init);
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let q = Arc::clone(&qm);
+        handles.push(std::thread::spawn(move || {
+            q.record_connection_opened("default");
+            let mut ok_count = 0usize;
+            for _ in 0..25 {
+                if q.check_publish_rate("default", 100).is_ok() {
+                    ok_count += 1;
+                    q.record_storage_delta("default", 100);
+                }
+            }
+            q.record_connection_closed("default");
+            ok_count
+        }));
+    }
+
+    let total_allowed: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    // Initial burst bucket holds 10,000 B (= 100 x 100B publishes; tiny elapsed time may refill at most a couple)
+    assert!(
+        (100..=105).contains(&total_allowed),
+        "expected ~100 token-bucket admits across 8 concurrent threads, got {total_allowed}"
+    );
+    assert!(qm.check_connection_limit("default").is_ok());
+
+    let snap = qm.export_snapshot();
+    let mut restored = QuotaManager::new();
+    restored.import_snapshot(snap);
+    assert_eq!(
+        restored
+            .get_tenant_quotas("default")
+            .max_publish_rate_bytes_per_sec,
+        10_000
+    );
+}
+
+#[test]
+fn test_wal_backed_12_partition_concurrent_stream_zero_ram_and_replay_idempotency() {
+    use axon_engine::{QueueInstance, StorageTier};
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "axon_engine_tier3_wal_test_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 1. 12-thread concurrent writes + pread fetches with 0 B payload retention in RAM
+    {
+        let mut router = QueueRouter::with_data_dir(tmp_dir.clone(), true);
+        router
+            .create_queue(QueueConfig::new(
+                "events.telemetry",
+                QueueType::MultiConsumer,
+            ))
+            .unwrap();
+        router
+            .set_queue_storage_tier("events.telemetry", StorageTier::PageCache)
+            .unwrap();
+        let router = Arc::new(router);
+
+        let mut writers = Vec::new();
+        for pid in 0..12usize {
+            let r = Arc::clone(&router);
+            writers.push(std::thread::spawn(move || {
+                let batch: Vec<Bytes> = (0..50u64)
+                    .map(|i| Bytes::from(format!("p{pid}-msg-{i}")))
+                    .collect();
+                let offsets = r
+                    .publish_stream_batch_partition_concurrent(
+                        "events.telemetry",
+                        pid,
+                        batch,
+                        1_000,
+                    )
+                    .unwrap();
+                assert_eq!(offsets.len(), 50);
+                assert_eq!(offsets[0], 0);
+                assert_eq!(offsets[49], 49);
+            }));
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+
+        // Verify 0 records retained in Vec<StreamRecord> RAM while 600 records live in SegmentWalStore
+        if let Some(QueueInstance::MultiConsumer { processor, .. }) =
+            router.get_queue("events.telemetry")
+        {
+            assert_eq!(processor.in_memory_record_count(), 0);
+            assert_eq!(processor.len(), 600);
+        } else {
+            panic!("expected MultiConsumer queue");
+        }
+
+        // Concurrent pread FetchOffset across all 12 partitions simultaneously
+        let mut readers = Vec::new();
+        for pid in 0..12usize {
+            let r = Arc::clone(&router);
+            readers.push(std::thread::spawn(move || {
+                let recs = r
+                    .fetch_stream_partition_offset_concurrent("events.telemetry", pid, "g1", 10, 25)
+                    .unwrap();
+                assert_eq!(recs.len(), 25);
+                assert_eq!(recs[0].offset, 10);
+                assert_eq!(recs[0].payload, Bytes::from(format!("p{pid}-msg-10")));
+                assert_eq!(recs[24].offset, 34);
+                assert_eq!(recs[24].payload, Bytes::from(format!("p{pid}-msg-34")));
+            }));
+        }
+        for rd in readers {
+            rd.join().unwrap();
+        }
+
+        router.sync_all_stream_wals().unwrap();
+    }
+
+    // 2. Cold-restart crash-recovery replay idempotency:
+    // Re-applying offsets 0..50 during Raft replay MUST NOT duplicate records in SegmentWalStore,
+    // while offsets 50..55 append cleanly!
+    {
+        let mut router = QueueRouter::with_data_dir(tmp_dir.clone(), true);
+        router.set_replaying(true);
+        router
+            .create_queue(QueueConfig::new(
+                "events.telemetry",
+                QueueType::MultiConsumer,
+            ))
+            .unwrap();
+
+        // Replay 0..50 (already on disk) + 50..55 (new tail from Raft WAL) on partition 0
+        for i in 0..55u64 {
+            let off = router
+                .publish_stream_partition_concurrent(
+                    "events.telemetry",
+                    0,
+                    Bytes::from(format!("p0-msg-{i}")),
+                    None,
+                    2_000,
+                )
+                .unwrap();
+            assert_eq!(off, i);
+        }
+        router.set_replaying(false);
+
+        let p0_all = router
+            .fetch_stream_partition_offset_concurrent("events.telemetry", 0, "g1", 0, 100)
+            .unwrap();
+        assert_eq!(p0_all.len(), 55);
+        assert_eq!(p0_all[0].payload, Bytes::from("p0-msg-0"));
+        assert_eq!(p0_all[49].payload, Bytes::from("p0-msg-49"));
+        assert_eq!(p0_all[54].payload, Bytes::from("p0-msg-54"));
+
+        // Partition 11 had 0 Raft entries replayed (standalone page_cache recovery) -> still has all 50!
+        let p11_all = router
+            .fetch_stream_partition_offset_concurrent("events.telemetry", 11, "g1", 0, 100)
+            .unwrap();
+        assert_eq!(p11_all.len(), 50);
+        assert_eq!(p11_all[49].payload, Bytes::from("p11-msg-49"));
+    }
+
+    // 3. Keyed stream compaction & materialized view on WAL-backed stream
+    {
+        let mut router = QueueRouter::with_data_dir(tmp_dir.clone(), false);
+        router
+            .create_queue(QueueConfig::new(
+                "changelog.accounts",
+                QueueType::MultiConsumer,
+            ))
+            .unwrap();
+        router
+            .publish_stream_keyed_concurrent("changelog.accounts", "k1", Bytes::from("v1"), 1000)
+            .unwrap();
+        router
+            .publish_stream_keyed_concurrent("changelog.accounts", "k2", Bytes::from("a1"), 1050)
+            .unwrap();
+        router
+            .publish_stream_keyed_concurrent("changelog.accounts", "k1", Bytes::from("v2"), 1100)
+            .unwrap();
+        router
+            .publish_stream_keyed_concurrent("changelog.accounts", "k2", Bytes::new(), 1200)
+            .unwrap();
+
+        let pruned1 = router
+            .compact_stream_concurrent("changelog.accounts", 500, 1300)
+            .unwrap();
+        assert_eq!(pruned1, 2);
+        let pruned2 = router
+            .compact_stream_concurrent("changelog.accounts", 500, 1800)
+            .unwrap();
+        assert_eq!(pruned2, 1);
+
+        if let Some(QueueInstance::MultiConsumer { processor, .. }) =
+            router.get_queue("changelog.accounts")
+        {
+            assert_eq!(processor.len(), 1);
+            let view = processor.materialized_view();
+            assert_eq!(view.len(), 1);
+            assert_eq!(view.get("k1").unwrap(), &Bytes::from("v2"));
+            assert_eq!(
+                processor.get_latest_by_key("k1").unwrap().payload,
+                Bytes::from("v2")
+            );
+            assert!(processor.get_latest_by_key("k2").is_none());
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

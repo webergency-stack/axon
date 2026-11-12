@@ -95,6 +95,10 @@ pub enum MeshCommand {
         dlq: Option<String>,
         partitions: Option<usize>,
     },
+    SetQueueStorageTier {
+        name: String,
+        storage_tier: String,
+    },
     DeleteQueue {
         name: String,
     },
@@ -168,7 +172,9 @@ impl MeshCommand {
             | Self::JobProgress { queue, .. }
             | Self::CommitOffset { queue, .. }
             | Self::ExpireLease { queue, .. } => Some(queue.as_str()),
-            Self::UpsertQueue { name, .. } | Self::DeleteQueue { name } => Some(name.as_str()),
+            Self::UpsertQueue { name, .. }
+            | Self::SetQueueStorageTier { name, .. }
+            | Self::DeleteQueue { name } => Some(name.as_str()),
             Self::PurgeQueue { queue_name } => Some(queue_name.as_str()),
             Self::ReplayDlq { dlq_name, .. } => Some(dlq_name.as_str()),
             Self::RegisterSession { session_id, .. }
@@ -183,6 +189,40 @@ impl MeshCommand {
             | Self::RevokeApiKey { .. }
             | Self::UpsertUser { .. }
             | Self::RemoveUser { .. } => None,
+        }
+    }
+
+    /// Returns `true` if this command mutates cluster/session/queue/ACL metadata and therefore
+    /// belongs to Group `0` (replayed first on cold restart before sharded data-plane groups).
+    pub fn is_control_plane(&self) -> bool {
+        match self {
+            Self::UpsertQueue { .. }
+            | Self::SetQueueStorageTier { .. }
+            | Self::DeleteQueue { .. }
+            | Self::PurgeQueue { .. }
+            | Self::ReplayDlq { .. }
+            | Self::Subscribe { .. }
+            | Self::Unsubscribe { .. }
+            | Self::RegisterSession { .. }
+            | Self::DisconnectSession { .. }
+            | Self::ResumeSession { .. }
+            | Self::ExpireSession { .. }
+            | Self::UpsertAcl { .. }
+            | Self::DeleteAcl { .. }
+            | Self::DeleteTenantAcl { .. }
+            | Self::UpsertTenantQuotas { .. }
+            | Self::UpsertApiKey { .. }
+            | Self::RevokeApiKey { .. }
+            | Self::UpsertUser { .. }
+            | Self::RemoveUser { .. } => true,
+            Self::Publish { .. }
+            | Self::PublishBatch { .. }
+            | Self::AcquireLease { .. }
+            | Self::Ack { .. }
+            | Self::Nack { .. }
+            | Self::JobProgress { .. }
+            | Self::CommitOffset { .. }
+            | Self::ExpireLease { .. } => false,
         }
     }
 }
@@ -408,6 +448,11 @@ impl ToJson for MeshCommand {
                 "dlq": dlq,
                 "partitions": partitions,
             }),
+            Self::SetQueueStorageTier { name, storage_tier } => json!({
+                "type": "SetQueueStorageTier",
+                "name": name,
+                "storage_tier": storage_tier,
+            }),
             Self::DeleteQueue { name } => json!({
                 "type": "DeleteQueue",
                 "name": name,
@@ -598,6 +643,10 @@ impl FromJson for MeshCommand {
                 overflow_policy: val.get_as("overflow_policy")?,
                 dlq: val.get_as_opt("dlq")?,
                 partitions: val.get_as_opt("partitions")?,
+            }),
+            "SetQueueStorageTier" => Ok(Self::SetQueueStorageTier {
+                name: val.get_as("name")?,
+                storage_tier: val.get_as("storage_tier")?,
             }),
             "DeleteQueue" => Ok(Self::DeleteQueue {
                 name: val.get_as("name")?,

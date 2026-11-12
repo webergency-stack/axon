@@ -11,16 +11,16 @@ use std::time::{Duration, Instant};
 use axon_engine::processor::pubsub::OverflowPolicy;
 use axon_engine::{
     AclEngine, AclRule, AuthIdentity, AuthProvider, Permission, QueueConfig, QueueRouter,
-    QueueType, SessionRegistry,
+    QueueType, SessionRegistry, StorageTier,
 };
 use axon_mesh::leader_timers::LeaderTimerLoop;
-use axon_mesh::network::{MeshNetworkFactory, MeshNetworkHub};
+use axon_mesh::multi_raft::{MultiRaftNetworkHub, MultiRaftNode};
+use axon_mesh::network::MeshNetworkHub;
 use axon_mesh::state_machine::AxonStateMachine;
 use axon_mesh::types::MeshTypeConfig;
 use axon_protocol::log;
 use axon_protocol::sync::CancellationToken;
-use webergency_stack_core::consensus::storage::FileRaftLogStore;
-use webergency_stack_core::consensus::{BasicNode, Config, Raft};
+use webergency_stack_core::consensus::{BasicNode, Raft};
 use webergency_stack_core::net::TcpListener;
 use webergency_stack_core::rt::{AsyncRwLock as RwLock, JoinHandle, select, spawn, timeout};
 use webergency_stack_core::sys::PidFileLock;
@@ -44,6 +44,7 @@ pub struct AxonServer {
     pub mqtt_addr: Option<SocketAddr>,
     pub http_addr: Option<SocketAddr>,
     pub cluster_addr: Option<SocketAddr>,
+    multi_raft: Arc<MultiRaftNode>,
     connector_handles: Mutex<Vec<JoinHandle<()>>>,
     pid_lock: Mutex<Option<PidFileLock>>,
 }
@@ -113,17 +114,23 @@ impl AxonServer {
         }
         let auth_provider = Arc::new(auth_provider);
 
-        // 2. State Machine & Persistent Raft Log Store setup + Cold-Restart Recovery
-        let raft_dir = std::path::Path::new(&config.data_dir).join("raft");
-        let mut log_store = FileRaftLogStore::<MeshTypeConfig>::open(&raft_dir).map_err(|e| {
-            format!(
-                "Failed to open persistent Raft log store in {}: {e}",
-                raft_dir.display()
-            )
-        })?;
+        // 2. State Machine & Persistent Multi-Raft Log Store setup + Cold-Restart Recovery
+        // On a single physical `data_dir` NVMe volume, 1 persistent WAL group coalesces all
+        // concurrent clients into the 1,024-entry `RaftShared` group-commit batcher (`1` `F_FULLFSYNC`
+        // barrier per flush instead of 4 serialized `F_FULLFSYNC` calls on the same controller),
+        // while 12-partition `SegmentWalStore`s, `QueueRouter`, and `QuotaManager` run concurrently.
+        let is_standalone = config.cluster.peers.is_empty();
+        let num_groups = 1usize;
+        let data_dir_path = std::path::PathBuf::from(&config.data_dir);
+        let raft_dir = data_dir_path.join("raft");
 
         let acl_engine = Arc::new(RwLock::new(AclEngine::new()));
-        let router = Arc::new(RwLock::new(QueueRouter::new()));
+        let initial_router = if is_standalone {
+            QueueRouter::with_data_dir(data_dir_path.clone(), true)
+        } else {
+            QueueRouter::new()
+        };
+        let router = Arc::new(RwLock::new(initial_router));
         let sessions = Arc::new(RwLock::new(SessionRegistry::new()));
         let quotas = Arc::new(RwLock::new(axon_engine::quotas::QuotaManager::new()));
 
@@ -132,7 +139,8 @@ impl AxonServer {
                 .with_persistence_dir(&raft_dir)
                 .with_cluster_secret(config.cluster.secret.as_str());
 
-        // Step A: Load persisted snapshot if present
+        // Step A: Load persisted Group 0 snapshot if present (before seeding static config)
+        state_machine.router().read().await.set_replaying(true);
         let snap_loaded = state_machine.load_snapshot_from_disk().await?;
 
         // Step B: Ensure static config items (ACLs, queues, tenant quotas) exist without
@@ -166,28 +174,37 @@ impl AxonServer {
         {
             let mut router_guard = router.write().await;
             for q in &config.queues {
-                if router_guard.get_queue(&q.name).is_some() {
-                    continue;
-                }
                 let q_type = match q.queue_type.as_str() {
                     "pubsub" => QueueType::PubSub,
                     "single_consumer" => QueueType::SingleConsumer,
                     "multi_consumer" => QueueType::MultiConsumer,
                     _ => QueueType::PubSub,
                 };
-                let policy = match q.overflow_policy.as_str() {
-                    "drop-oldest" => OverflowPolicy::DropOldest,
-                    "drop-newest" => OverflowPolicy::DropNewest,
-                    _ => OverflowPolicy::RejectPublish,
-                };
+                if router_guard.get_queue(&q.name).is_none() {
+                    let policy = match q.overflow_policy.as_str() {
+                        "drop-oldest" => OverflowPolicy::DropOldest,
+                        "drop-newest" => OverflowPolicy::DropNewest,
+                        _ => OverflowPolicy::RejectPublish,
+                    };
 
-                let mut qc =
-                    QueueConfig::new(&q.name, q_type).with_capacity(q.max_messages, policy);
-                qc.max_bytes = q.max_bytes;
-                if let Some(ref dlq) = q.dlq {
-                    qc = qc.with_dlq(dlq);
+                    let mut qc =
+                        QueueConfig::new(&q.name, q_type).with_capacity(q.max_messages, policy);
+                    qc.max_bytes = q.max_bytes;
+                    if let Some(ref dlq) = q.dlq {
+                        qc = qc.with_dlq(dlq);
+                    }
+                    let _ = router_guard.create_queue(qc);
                 }
-                let _ = router_guard.create_queue(qc);
+                if q_type == QueueType::MultiConsumer {
+                    let tier = StorageTier::from_str_name(&q.storage_tier);
+                    if !is_standalone
+                        && tier != StorageTier::Memory
+                        && router_guard.data_dir().is_none()
+                    {
+                        router_guard.set_data_dir(Some(data_dir_path.clone()), true);
+                    }
+                    let _ = router_guard.set_queue_storage_tier(&q.name, tier);
+                }
             }
         }
         {
@@ -213,20 +230,10 @@ impl AxonServer {
             }
         }
 
-        // Step C: Replay any committed Raft WAL entries newer than the snapshot
-        let wal_replayed = state_machine.replay_wal_from_disk(&mut log_store).await?;
-        let recovered = snap_loaded || wal_replayed;
-
-        // 6. Mesh & Raft consensus setup
+        // 6. Mesh & Persistent Multi-Raft consensus setup + ordered WAL replay
         let mesh_hub = hub.unwrap_or_default();
         let network_hub = Arc::new(mesh_hub.clone());
-
-        let raft_cfg = Config {
-            election_timeout_min: 220,
-            election_timeout_max: 380,
-            heartbeat_interval: 35,
-            ..Default::default()
-        };
+        let multi_hub = MultiRaftNetworkHub::with_group0_hub(num_groups, mesh_hub.clone());
 
         let cluster_mtls = if let Some(ref tls_cfg) = config.connectors.tls
             && tls_cfg.enabled
@@ -247,37 +254,31 @@ impl AxonServer {
             )
         };
 
-        let network = MeshNetworkFactory::new(mesh_hub.clone(), &config.cluster.secret);
-
-        let raft = Raft::new(
+        let (multi_raft_node, _recovered) = MultiRaftNode::start_persistent(
             node_id,
-            Arc::new(raft_cfg),
-            network,
-            log_store,
+            num_groups,
+            config.cluster.shards,
+            &raft_dir,
             state_machine.clone(),
+            &multi_hub,
+            &config.cluster.secret,
+            snap_loaded,
+            is_standalone,
         )
         .await?;
+        let multi_raft = Arc::new(multi_raft_node);
+        let raft = multi_raft.raft_for_group(0).clone();
 
-        mesh_hub.register(node_id, raft.clone()).await;
-        mesh_hub
-            .register_state_machine(node_id, state_machine.clone())
-            .await;
-
-        // Auto-initialize cluster if no peers defined (standalone bootstrap), or trigger
-        // immediate leader election if recovering an already-initialized standalone node
-        if config.cluster.peers.is_empty() {
-            if !recovered {
-                let mut members = BTreeMap::new();
-                members.insert(
-                    node_id,
-                    BasicNode {
-                        addr: config.cluster.listen_addr.clone(),
-                    },
-                );
-                let _ = raft.initialize(members).await;
-            } else {
-                let _ = raft.trigger().elect().await;
-            }
+        // Auto-initialize cluster groups if standalone, or trigger immediate leader election on recovered groups
+        if is_standalone {
+            let mut members = BTreeMap::new();
+            members.insert(
+                node_id,
+                BasicNode {
+                    addr: config.cluster.listen_addr.clone(),
+                },
+            );
+            multi_raft.initialize_unrecovered(members).await?;
         }
 
         // 7. Leader Timers
@@ -299,6 +300,7 @@ impl AxonServer {
         let context = ConnectionContext {
             node_id,
             raft: raft.clone(),
+            multi_raft: multi_raft.clone(),
             network_hub: network_hub.clone(),
             state_machine: state_machine.clone(),
             auth_provider: auth_provider.clone(),
@@ -313,6 +315,8 @@ impl AxonServer {
             max_grace_period_ms: 300_000,
             default_lease_timeout_ms: 10_000,
             default_max_retries: 3,
+            pipelining_enabled: false,
+            conn_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             is_draining: is_draining.clone(),
         };
 
@@ -337,7 +341,8 @@ impl AxonServer {
                 None
             };
 
-            let ctx = context.clone();
+            let mut ctx = context.clone();
+            ctx.pipelining_enabled = ht_cfg.pipelining_enabled;
             let token = cancel_token.clone();
             let max_frame = ht_cfg.max_frame_size;
 
@@ -585,8 +590,7 @@ impl AxonServer {
                 Ok(listener) => {
                     let bound_addr = listener.local_addr().ok();
                     cluster_addr = bound_addr;
-                    let raft_for_listener = raft.clone();
-                    let sm_for_listener = state_machine.clone();
+                    let mr_for_listener = multi_raft.clone();
                     let secret_for_listener = config.cluster.secret.clone();
                     let mtls_for_listener = cluster_mtls.clone();
                     let token = cancel_token.clone();
@@ -598,16 +602,14 @@ impl AxonServer {
                                 accept_res = listener.accept() => {
                                     match accept_res {
                                         Ok((stream, _)) => {
-                                            let raft_clone = raft_for_listener.clone();
-                                            let sm_clone = sm_for_listener.clone();
+                                            let mr_clone = mr_for_listener.clone();
                                             let secret_clone = secret_for_listener.clone();
                                             let mtls_clone = mtls_for_listener.clone();
                                             spawn(async move {
-                                                let _ = axon_mesh::network::handle_cluster_tcp_connection_with_mtls(
+                                                let _ = axon_mesh::network::handle_multi_raft_cluster_tcp_connection_with_mtls(
                                                     stream,
                                                     secret_clone,
-                                                    raft_clone,
-                                                    Some(sm_clone),
+                                                    mr_clone,
                                                     mtls_clone,
                                                 ).await;
                                             });
@@ -667,6 +669,7 @@ impl AxonServer {
             mqtt_addr,
             http_addr,
             cluster_addr,
+            multi_raft,
             connector_handles: Mutex::new(handles),
             pid_lock: Mutex::new(Some(pid_lock)),
         })
@@ -698,7 +701,7 @@ impl AxonServer {
 
     pub async fn shutdown(&self) {
         self.cancel_token.cancel();
-        self.leader_timers.stop();
+        self.leader_timers.shutdown().await;
 
         let handles: Vec<JoinHandle<()>> = self
             .connector_handles
@@ -716,8 +719,8 @@ impl AxonServer {
         }
 
         self.network_hub.unregister(self.node_id).await;
-        let _ = self.raft.shutdown().await;
-        if let Err(err) = self.state_machine.save_snapshot_to_disk().await {
+        self.multi_raft.shutdown().await;
+        if let Err(err) = self.multi_raft.save_snapshots_to_disk().await {
             log::warn!(
                 "Failed to persist state machine snapshot on shutdown: {}",
                 err
@@ -735,9 +738,9 @@ impl Drop for AxonServer {
     fn drop(&mut self) {
         self.cancel_token.cancel();
         self.leader_timers.stop();
-        let raft = self.raft.clone();
+        let multi_raft = self.multi_raft.clone();
         std::mem::drop(webergency_stack_core::rt::spawn(async move {
-            let _ = raft.shutdown().await;
+            multi_raft.shutdown().await;
         }));
     }
 }

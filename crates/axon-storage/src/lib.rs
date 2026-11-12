@@ -89,5 +89,5 @@ pub trait StorageEngine: Send + Sync {
 pub use memory_store::MemoryStore;
 pub use migration::{StorageInspection, inspect_storage, migrate_storage};
 pub use raft_store::RaftLogStore;
-pub use segment::Segment;
-pub use wal::SegmentWalStore;
+pub use segment::{SPARSE_INDEX_INTERVAL_BYTES, Segment, SparseIndexEntry};
+pub use wal::{DEFAULT_MAX_SEGMENT_SIZE, SegmentWalStore, WalSyncMode};
