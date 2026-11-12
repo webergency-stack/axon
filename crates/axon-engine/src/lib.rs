@@ -10,11 +10,13 @@ pub use acl::{
 };
 pub use auth::{AuthError, AuthIdentity, AuthProvider};
 pub use processor::{
-    LeaseExpiryOutcome, MultiConsumerProcessor, NackOutcome, PubSubProcessor,
-    SingleConsumerProcessor, StorageTier, StreamPartition, StreamRecord,
+    AssignedWorkItem, CompetingConsumer, LeaseExpiryOutcome, MultiConsumerProcessor, NackOutcome,
+    PubSubProcessor, QueueAssignedWorkItem, SingleConsumerProcessor, StorageTier, StreamPartition,
+    StreamRecord, WorkItem,
 };
 pub use quotas::{QuotaError, QuotaManager, QuotaSnapshot, TenantQuotas};
 pub use router::{
-    QueueConfig, QueueInstance, QueueRouter, QueueRouterError, QueueRouterSnapshot, QueueType,
+    LeaseExpiryBatchResult, QueueConfig, QueueInstance, QueueRouter, QueueRouterError,
+    QueueRouterSnapshot, QueueType,
 };
 pub use session::{Session, SessionError, SessionRegistry, SessionRegistrySnapshot, SessionState};

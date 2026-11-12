@@ -652,9 +652,17 @@ pub async fn handle_admin_request_with_secret(
             storage_tier,
             partitions,
         } => {
-            let is_stream = matches!(
+            let supports_storage_tier = matches!(
                 queue_type.to_ascii_lowercase().as_str(),
-                "multi_consumer" | "multiconsumer" | "stream"
+                "multi_consumer"
+                    | "multiconsumer"
+                    | "stream"
+                    | "single_consumer"
+                    | "singleconsumer"
+                    | "single-consumer"
+                    | "work_queue"
+                    | "work-queue"
+                    | "workqueue"
             );
             let cmd = MeshCommand::UpsertQueue {
                 name: name.clone(),
@@ -668,7 +676,7 @@ pub async fn handle_admin_request_with_secret(
             let resp = admin_raft_write(raft, cluster_secret, cmd).await?;
             match resp {
                 MeshResponse::Ok => {
-                    if is_stream
+                    if supports_storage_tier
                         && let Some(tier) = storage_tier
                         && !tier.trim().is_empty()
                     {

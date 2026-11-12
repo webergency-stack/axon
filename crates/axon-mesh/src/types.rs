@@ -38,10 +38,31 @@ pub enum MeshCommand {
         now_ms: u64,
         lease_timeout_ms: u64,
     },
+    RegisterWorkConsumer {
+        queue: String,
+        consumer_id: String,
+        prefetch: u32,
+        lease_timeout_ms: u64,
+        now_ms: u64,
+    },
+    UnregisterWorkConsumer {
+        queue: String,
+        consumer_id: String,
+    },
     Ack {
         queue: String,
         message_id: u64,
         consumer_id: String,
+    },
+    AckWork {
+        queue: String,
+        message_ids: Vec<u64>,
+        consumer_id: String,
+        now_ms: u64,
+    },
+    PromoteDelayed {
+        queue: String,
+        now_ms: u64,
     },
     Nack {
         queue: String,
@@ -167,7 +188,11 @@ impl MeshCommand {
             | Self::Subscribe { queue, .. }
             | Self::Unsubscribe { queue, .. }
             | Self::AcquireLease { queue, .. }
+            | Self::RegisterWorkConsumer { queue, .. }
+            | Self::UnregisterWorkConsumer { queue, .. }
             | Self::Ack { queue, .. }
+            | Self::AckWork { queue, .. }
+            | Self::PromoteDelayed { queue, .. }
             | Self::Nack { queue, .. }
             | Self::JobProgress { queue, .. }
             | Self::CommitOffset { queue, .. }
@@ -218,7 +243,11 @@ impl MeshCommand {
             Self::Publish { .. }
             | Self::PublishBatch { .. }
             | Self::AcquireLease { .. }
+            | Self::RegisterWorkConsumer { .. }
+            | Self::UnregisterWorkConsumer { .. }
             | Self::Ack { .. }
+            | Self::AckWork { .. }
+            | Self::PromoteDelayed { .. }
             | Self::Nack { .. }
             | Self::JobProgress { .. }
             | Self::CommitOffset { .. }
@@ -243,6 +272,9 @@ pub enum MeshResponse {
         payload: Vec<u8>,
         attempts: u32,
         priority: u8,
+    },
+    WorkConsumerRegistered {
+        assigned: Vec<axon_engine::AssignedWorkItem>,
     },
     Replayed {
         count: usize,
@@ -339,6 +371,25 @@ impl ToJson for MeshCommand {
                 "now_ms": now_ms,
                 "lease_timeout_ms": lease_timeout_ms,
             }),
+            Self::RegisterWorkConsumer {
+                queue,
+                consumer_id,
+                prefetch,
+                lease_timeout_ms,
+                now_ms,
+            } => json!({
+                "type": "RegisterWorkConsumer",
+                "queue": queue,
+                "consumer_id": consumer_id,
+                "prefetch": prefetch,
+                "lease_timeout_ms": lease_timeout_ms,
+                "now_ms": now_ms,
+            }),
+            Self::UnregisterWorkConsumer { queue, consumer_id } => json!({
+                "type": "UnregisterWorkConsumer",
+                "queue": queue,
+                "consumer_id": consumer_id,
+            }),
             Self::Ack {
                 queue,
                 message_id,
@@ -348,6 +399,23 @@ impl ToJson for MeshCommand {
                 "queue": queue,
                 "message_id": message_id,
                 "consumer_id": consumer_id,
+            }),
+            Self::AckWork {
+                queue,
+                message_ids,
+                consumer_id,
+                now_ms,
+            } => json!({
+                "type": "AckWork",
+                "queue": queue,
+                "message_ids": message_ids,
+                "consumer_id": consumer_id,
+                "now_ms": now_ms,
+            }),
+            Self::PromoteDelayed { queue, now_ms } => json!({
+                "type": "PromoteDelayed",
+                "queue": queue,
+                "now_ms": now_ms,
             }),
             Self::Nack {
                 queue,
@@ -587,10 +655,31 @@ impl FromJson for MeshCommand {
                 now_ms: val.get_as("now_ms")?,
                 lease_timeout_ms: val.get_as("lease_timeout_ms")?,
             }),
+            "RegisterWorkConsumer" => Ok(Self::RegisterWorkConsumer {
+                queue: val.get_as("queue")?,
+                consumer_id: val.get_as("consumer_id")?,
+                prefetch: val.get_as("prefetch")?,
+                lease_timeout_ms: val.get_as("lease_timeout_ms")?,
+                now_ms: val.get_or_default("now_ms"),
+            }),
+            "UnregisterWorkConsumer" => Ok(Self::UnregisterWorkConsumer {
+                queue: val.get_as("queue")?,
+                consumer_id: val.get_as("consumer_id")?,
+            }),
             "Ack" => Ok(Self::Ack {
                 queue: val.get_as("queue")?,
                 message_id: val.get_as("message_id")?,
                 consumer_id: val.get_as("consumer_id")?,
+            }),
+            "AckWork" => Ok(Self::AckWork {
+                queue: val.get_as("queue")?,
+                message_ids: val.get_as("message_ids")?,
+                consumer_id: val.get_as("consumer_id")?,
+                now_ms: val.get_or_default("now_ms"),
+            }),
+            "PromoteDelayed" => Ok(Self::PromoteDelayed {
+                queue: val.get_as("queue")?,
+                now_ms: val.get_or_default("now_ms"),
             }),
             "Nack" => Ok(Self::Nack {
                 queue: val.get_as("queue")?,
@@ -737,6 +826,10 @@ impl ToJson for MeshResponse {
                 "attempts": attempts,
                 "priority": priority,
             }),
+            Self::WorkConsumerRegistered { assigned } => json!({
+                "type": "WorkConsumerRegistered",
+                "assigned": assigned,
+            }),
             Self::Replayed { count } => json!({
                 "type": "Replayed",
                 "count": count,
@@ -792,6 +885,9 @@ impl FromJson for MeshResponse {
                 payload: val.get_as("payload")?,
                 attempts: val.get_as("attempts")?,
                 priority: val.get_or_default("priority"),
+            }),
+            "WorkConsumerRegistered" => Ok(Self::WorkConsumerRegistered {
+                assigned: val.get_or_default("assigned"),
             }),
             "Replayed" => Ok(Self::Replayed {
                 count: val.get_as("count")?,

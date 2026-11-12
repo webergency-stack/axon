@@ -10,8 +10,11 @@ use webergency_stack_core::json;
 use crate::processor::pubsub::{MatchedSubscribers, OverflowPolicy, PubSubProcessor};
 use crate::processor::stream::{MultiConsumerProcessor, StorageTier, StreamRecord, StreamSnapshot};
 use crate::processor::work_queue::{
-    NackOutcome, SingleConsumerProcessor, SingleConsumerSnapshot, WorkItem,
+    AssignedWorkItem, LeaseExpiryOutcome, NackOutcome, QueueAssignedWorkItem,
+    SingleConsumerProcessor, SingleConsumerSnapshot, SingleConsumerState, WorkItem,
 };
+
+pub type LeaseExpiryBatchResult = (Vec<(u64, LeaseExpiryOutcome)>, Vec<QueueAssignedWorkItem>);
 
 fn sanitize_stream_dir_name(queue_name: &str) -> String {
     let mut out = String::with_capacity(queue_name.len());
@@ -927,7 +930,8 @@ impl QueueRouter {
         self.commit_stream_partition_offset_concurrent(queue_name, partition_id, group_id, offset)
     }
 
-    /// Configures the storage tier (`Memory`, `PageCache`, `Disk`) of a `MultiConsumer` stream via `&self`.
+    /// Configures the storage tier (`Memory`, `PageCache`, `Disk`) of a `MultiConsumer` stream
+    /// or `SingleConsumer` work queue via `&self`.
     pub fn set_queue_storage_tier(
         &self,
         queue_name: &str,
@@ -952,6 +956,10 @@ impl QueueRouter {
                     )
                     .map_err(QueueRouterError::Unauthorized)
             }
+            QueueInstance::SingleConsumer { processor, .. } => {
+                processor.set_storage_tier(tier);
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -967,6 +975,7 @@ impl QueueRouter {
 
         match queue {
             QueueInstance::MultiConsumer { processor, .. } => Ok(processor.storage_tier()),
+            QueueInstance::SingleConsumer { processor, .. } => Ok(processor.storage_tier()),
             _ => Ok(StorageTier::Disk),
         }
     }
@@ -1247,6 +1256,819 @@ impl QueueRouter {
             }
             _ => Err(QueueRouterError::TypeMismatch {
                 expected: "MultiConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    #[inline]
+    fn check_work_queue_overflow(
+        config: &QueueConfig,
+        state: &mut SingleConsumerState,
+    ) -> Result<bool, QueueRouterError> {
+        if state.total_messages() < config.max_messages {
+            return Ok(true);
+        }
+        match config.overflow_policy {
+            OverflowPolicy::RejectPublish => Err(QueueRouterError::CapacityReached {
+                max: config.max_messages,
+            }),
+            OverflowPolicy::DropNewest => Ok(false),
+            OverflowPolicy::DropOldest => {
+                if state.evict_oldest_unleased().is_none() {
+                    Err(QueueRouterError::CapacityReached {
+                        max: config.max_messages,
+                    })
+                } else {
+                    Ok(true)
+                }
+            }
+        }
+    }
+
+    /// Registers or updates a competing consumer's prefetch window on `queue_name` and
+    /// immediately assigns up to `max_prefetch` ready jobs in the same per-queue lock pass.
+    pub fn register_work_consumer(
+        &mut self,
+        queue_name: &str,
+        consumer_id: &str,
+        max_prefetch: u32,
+        lease_timeout_ms: u64,
+        now_ms: u64,
+    ) -> Result<Vec<AssignedWorkItem>, QueueRouterError> {
+        self.register_work_consumer_concurrent(
+            queue_name,
+            consumer_id,
+            max_prefetch,
+            lease_timeout_ms,
+            now_ms,
+        )
+    }
+
+    pub fn register_work_consumer_concurrent(
+        &self,
+        queue_name: &str,
+        consumer_id: &str,
+        max_prefetch: u32,
+        lease_timeout_ms: u64,
+        now_ms: u64,
+    ) -> Result<Vec<AssignedWorkItem>, QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::SingleConsumer { processor, .. } => Ok(processor.with_state(|state| {
+                state.register_consumer(consumer_id, max_prefetch, lease_timeout_ms);
+                state.assign_available_leases(now_ms)
+            })),
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "SingleConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn unregister_work_consumer(
+        &mut self,
+        queue_name: &str,
+        consumer_id: &str,
+    ) -> Result<bool, QueueRouterError> {
+        self.unregister_work_consumer_concurrent(queue_name, consumer_id)
+    }
+
+    pub fn unregister_work_consumer_concurrent(
+        &self,
+        queue_name: &str,
+        consumer_id: &str,
+    ) -> Result<bool, QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::SingleConsumer { processor, .. } => {
+                Ok(processor.unregister_consumer_concurrent(consumer_id))
+            }
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "SingleConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    /// Removes `consumer_id` from every `SingleConsumer` queue in the router via `&self`,
+    /// keeping any already-issued in-flight leases intact until `Ack`/`Nack`/`ExpireLease`.
+    pub fn unregister_work_consumer_all(&self, consumer_id: &str) -> usize {
+        let mut removed = 0usize;
+        for inst in self.queues.values() {
+            if let QueueInstance::SingleConsumer { processor, .. } = inst
+                && processor.unregister_consumer_concurrent(consumer_id)
+            {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    pub fn clear_all_work_consumers(&self) {
+        for inst in self.queues.values() {
+            if let QueueInstance::SingleConsumer { processor, .. } = inst {
+                processor.clear_consumers();
+            }
+        }
+    }
+
+    pub fn assign_work_leases(
+        &mut self,
+        queue_name: &str,
+        now_ms: u64,
+    ) -> Result<Vec<AssignedWorkItem>, QueueRouterError> {
+        self.assign_work_leases_concurrent(queue_name, now_ms)
+    }
+
+    pub fn assign_work_leases_concurrent(
+        &self,
+        queue_name: &str,
+        now_ms: u64,
+    ) -> Result<Vec<AssignedWorkItem>, QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::SingleConsumer { processor, .. } => {
+                Ok(processor.assign_available_leases_concurrent(now_ms))
+            }
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "SingleConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_work_queue_and_assign(
+        &mut self,
+        queue_name: &str,
+        payload: Bytes,
+        deliver_at_ms: Option<u64>,
+        job_id: Option<String>,
+        priority: Option<u8>,
+        repeat_every_ms: Option<u64>,
+        depends_on: Vec<String>,
+        now_ms: u64,
+    ) -> Result<(u64, bool, Vec<AssignedWorkItem>), QueueRouterError> {
+        self.publish_work_queue_and_assign_concurrent(
+            queue_name,
+            payload,
+            deliver_at_ms,
+            job_id,
+            priority,
+            repeat_every_ms,
+            depends_on,
+            now_ms,
+        )
+    }
+
+    /// Publishes a job (enforcing `max_messages` + `overflow_policy`) and assigns available
+    /// competing-consumer leases in a single per-queue `Mutex` pass via `&self`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_work_queue_and_assign_concurrent(
+        &self,
+        queue_name: &str,
+        payload: Bytes,
+        deliver_at_ms: Option<u64>,
+        job_id: Option<String>,
+        priority: Option<u8>,
+        repeat_every_ms: Option<u64>,
+        depends_on: Vec<String>,
+        now_ms: u64,
+    ) -> Result<(u64, bool, Vec<AssignedWorkItem>), QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::SingleConsumer { config, processor } => processor.with_state(|state| {
+                if !Self::check_work_queue_overflow(config, state)? {
+                    return Ok((u64::MAX, false, Vec::new()));
+                }
+                let (msg_id, deduplicated) = state.publish_advanced(
+                    payload,
+                    deliver_at_ms,
+                    job_id,
+                    priority,
+                    repeat_every_ms,
+                    depends_on,
+                    now_ms,
+                );
+                let assigned = if !deduplicated {
+                    state.assign_available_leases(now_ms)
+                } else {
+                    Vec::new()
+                };
+                Ok((msg_id, deduplicated, assigned))
+            }),
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "SingleConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn publish_work_queue_batch_and_assign(
+        &mut self,
+        queue_name: &str,
+        payloads: Vec<Bytes>,
+        deliver_at_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<(u32, Vec<AssignedWorkItem>), QueueRouterError> {
+        self.publish_work_queue_batch_and_assign_concurrent(
+            queue_name,
+            payloads,
+            deliver_at_ms,
+            now_ms,
+        )
+    }
+
+    /// Batch-publishes `payloads` into `queue_name` and runs round-robin credit assignment
+    /// in a single per-queue `Mutex` pass via `&self`.
+    pub fn publish_work_queue_batch_and_assign_concurrent(
+        &self,
+        queue_name: &str,
+        payloads: Vec<Bytes>,
+        deliver_at_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<(u32, Vec<AssignedWorkItem>), QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::SingleConsumer { config, processor } => processor.with_state(|state| {
+                if payloads.is_empty() {
+                    return Ok((0, Vec::new()));
+                }
+                let mut published_count = 0u32;
+                for payload in payloads {
+                    match Self::check_work_queue_overflow(config, state) {
+                        Ok(true) => {
+                            let (msg_id, _) = state.publish_advanced(
+                                payload,
+                                deliver_at_ms,
+                                None,
+                                None,
+                                None,
+                                Vec::new(),
+                                now_ms,
+                            );
+                            if msg_id != u64::MAX {
+                                published_count += 1;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(_) => break,
+                    }
+                }
+                let assigned = if published_count > 0 {
+                    state.assign_available_leases(now_ms)
+                } else {
+                    Vec::new()
+                };
+                Ok((published_count, assigned))
+            }),
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "SingleConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    /// Batch-publishes `payloads` into `queue_name`, returning the per-item `message_id` vector
+    /// (`u64::MAX` for `DropNewest` drops) plus all auto-assigned leases in a single lock pass.
+    pub fn publish_work_queue_batch_ids_and_assign_concurrent(
+        &self,
+        queue_name: &str,
+        payloads: Vec<Bytes>,
+        deliver_at_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<(Vec<u64>, Vec<AssignedWorkItem>), QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::SingleConsumer { config, processor } => processor.with_state(|state| {
+                if payloads.is_empty() {
+                    return Ok((Vec::new(), Vec::new()));
+                }
+                let mut ids = Vec::with_capacity(payloads.len());
+                for payload in payloads {
+                    if !Self::check_work_queue_overflow(config, state)? {
+                        ids.push(u64::MAX);
+                        continue;
+                    }
+                    let (msg_id, _) = state.publish_advanced(
+                        payload,
+                        deliver_at_ms,
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                        now_ms,
+                    );
+                    ids.push(msg_id);
+                }
+                let assigned = state.assign_available_leases(now_ms);
+                Ok((ids, assigned))
+            }),
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "SingleConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn ack_work_and_assign(
+        &mut self,
+        queue_name: &str,
+        message_id: u64,
+        consumer_id: &str,
+        now_ms: u64,
+    ) -> Result<(bool, Vec<AssignedWorkItem>), QueueRouterError> {
+        self.ack_work_and_assign_concurrent(queue_name, message_id, consumer_id, now_ms)
+    }
+
+    pub fn ack_work_and_assign_concurrent(
+        &self,
+        queue_name: &str,
+        message_id: u64,
+        consumer_id: &str,
+        now_ms: u64,
+    ) -> Result<(bool, Vec<AssignedWorkItem>), QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::SingleConsumer { processor, .. } => Ok(processor.with_state(|state| {
+                let acked = state.ack_with_time(message_id, consumer_id, now_ms);
+                let assigned = if acked {
+                    state.assign_available_leases(now_ms)
+                } else {
+                    Vec::new()
+                };
+                (acked, assigned)
+            })),
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "SingleConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn ack_work_batch(
+        &mut self,
+        queue_name: &str,
+        message_ids: &[u64],
+        consumer_id: &str,
+        now_ms: u64,
+    ) -> Result<(usize, Vec<AssignedWorkItem>), QueueRouterError> {
+        self.ack_work_batch_concurrent(queue_name, message_ids, consumer_id, now_ms)
+    }
+
+    /// Batch-acknowledges `message_ids` for `consumer_id`, refills prefetch credits once,
+    /// and immediately assigns ready backlog items in a single per-queue `Mutex` pass.
+    pub fn ack_work_batch_concurrent(
+        &self,
+        queue_name: &str,
+        message_ids: &[u64],
+        consumer_id: &str,
+        now_ms: u64,
+    ) -> Result<(usize, Vec<AssignedWorkItem>), QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::SingleConsumer { processor, .. } => Ok(processor.with_state(|state| {
+                let acked = state.ack_batch_with_time(message_ids, consumer_id, now_ms);
+                let assigned = if acked > 0 {
+                    state.assign_available_leases(now_ms)
+                } else {
+                    Vec::new()
+                };
+                (acked, assigned)
+            })),
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "SingleConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn nack_work_and_assign(
+        &mut self,
+        queue_name: &str,
+        message_id: u64,
+        consumer_id: &str,
+        max_retries: u32,
+        backoff_delay_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<(Option<NackOutcome>, Vec<QueueAssignedWorkItem>), QueueRouterError> {
+        self.nack_work_and_assign_concurrent(
+            queue_name,
+            message_id,
+            consumer_id,
+            max_retries,
+            backoff_delay_ms,
+            now_ms,
+        )
+    }
+
+    /// NACKs `message_id`, routes any `DeadLetter` item into companion `dlq`, and auto-assigns
+    /// available leases on both `queue_name` and `dlq` without ever holding two queue locks at once.
+    pub fn nack_work_and_assign_concurrent(
+        &self,
+        queue_name: &str,
+        message_id: u64,
+        consumer_id: &str,
+        max_retries: u32,
+        backoff_delay_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<(Option<NackOutcome>, Vec<QueueAssignedWorkItem>), QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        let (outcome, dlq_target, primary_assigned) = match queue {
+            QueueInstance::SingleConsumer { config, processor } => {
+                let (outcome, assigned) = processor.with_state(|state| {
+                    let out = state.nack_with_backoff(
+                        message_id,
+                        consumer_id,
+                        max_retries,
+                        backoff_delay_ms,
+                        now_ms,
+                    );
+                    let assigned = if out.is_some() {
+                        state.assign_available_leases(now_ms)
+                    } else {
+                        Vec::new()
+                    };
+                    (out, assigned)
+                });
+                (outcome, config.dlq.clone(), assigned)
+            }
+            _ => {
+                return Err(QueueRouterError::TypeMismatch {
+                    expected: "SingleConsumer",
+                    found: queue.type_name(),
+                });
+            }
+        };
+
+        let mut all_assigned: Vec<QueueAssignedWorkItem> = primary_assigned
+            .into_iter()
+            .map(|assignment| QueueAssignedWorkItem {
+                queue: queue_name.to_string(),
+                assignment,
+            })
+            .collect();
+
+        if let Some(NackOutcome::DeadLetter(ref item)) = outcome
+            && let Some(ref dlq_name) = dlq_target
+            && let Ok((_id, _dedup, dlq_assigned)) = self.publish_work_queue_and_assign_concurrent(
+                dlq_name,
+                item.payload.clone(),
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                now_ms,
+            )
+        {
+            for assignment in dlq_assigned {
+                all_assigned.push(QueueAssignedWorkItem {
+                    queue: dlq_name.clone(),
+                    assignment,
+                });
+            }
+        }
+
+        Ok((outcome, all_assigned))
+    }
+
+    pub fn expire_work_leases_and_assign(
+        &mut self,
+        queue_name: &str,
+        now_ms: u64,
+        max_retries: u32,
+    ) -> Result<LeaseExpiryBatchResult, QueueRouterError> {
+        self.expire_work_leases_and_assign_concurrent(queue_name, now_ms, max_retries)
+    }
+
+    /// Expires due leases on `queue_name` (evicting expired workers from the credit ring before
+    /// requeueing), moves dead-lettered items into companion `dlq`, and assigns available leases
+    /// on both `queue_name` and `dlq` without holding two queue locks simultaneously.
+    pub fn expire_work_leases_and_assign_concurrent(
+        &self,
+        queue_name: &str,
+        now_ms: u64,
+        max_retries: u32,
+    ) -> Result<LeaseExpiryBatchResult, QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        let (outcomes, dlq_target, primary_assigned) = match queue {
+            QueueInstance::SingleConsumer { config, processor } => {
+                let (outcomes, assigned) = processor.with_state(|state| {
+                    let outcomes = state.expire_leases(now_ms, max_retries);
+                    let assigned = if !outcomes.is_empty() {
+                        state.assign_available_leases(now_ms)
+                    } else {
+                        Vec::new()
+                    };
+                    (outcomes, assigned)
+                });
+                (outcomes, config.dlq.clone(), assigned)
+            }
+            _ => {
+                return Err(QueueRouterError::TypeMismatch {
+                    expected: "SingleConsumer",
+                    found: queue.type_name(),
+                });
+            }
+        };
+
+        let mut all_assigned: Vec<QueueAssignedWorkItem> = primary_assigned
+            .into_iter()
+            .map(|assignment| QueueAssignedWorkItem {
+                queue: queue_name.to_string(),
+                assignment,
+            })
+            .collect();
+
+        if let Some(ref dlq_name) = dlq_target {
+            let dlq_payloads: Vec<Bytes> = outcomes
+                .iter()
+                .filter_map(|(_, out)| match out {
+                    LeaseExpiryOutcome::DeadLetter(item) => Some(item.payload.clone()),
+                    LeaseExpiryOutcome::Requeued => None,
+                })
+                .collect();
+            if !dlq_payloads.is_empty()
+                && let Ok((_, dlq_assigned)) = self.publish_work_queue_batch_and_assign_concurrent(
+                    dlq_name,
+                    dlq_payloads,
+                    None,
+                    now_ms,
+                )
+            {
+                for assignment in dlq_assigned {
+                    all_assigned.push(QueueAssignedWorkItem {
+                        queue: dlq_name.clone(),
+                        assignment,
+                    });
+                }
+            }
+        }
+
+        Ok((outcomes, all_assigned))
+    }
+
+    pub fn promote_delayed_and_assign(
+        &mut self,
+        queue_name: &str,
+        now_ms: u64,
+    ) -> Result<(usize, Vec<AssignedWorkItem>), QueueRouterError> {
+        self.promote_delayed_and_assign_concurrent(queue_name, now_ms)
+    }
+
+    pub fn promote_delayed_and_assign_concurrent(
+        &self,
+        queue_name: &str,
+        now_ms: u64,
+    ) -> Result<(usize, Vec<AssignedWorkItem>), QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::SingleConsumer { processor, .. } => Ok(processor.with_state(|state| {
+                let promoted = state.promote_delayed(now_ms);
+                let assigned = if promoted > 0 {
+                    state.assign_available_leases(now_ms)
+                } else {
+                    Vec::new()
+                };
+                (promoted, assigned)
+            })),
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "SingleConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn replay_dlq_and_assign(
+        &mut self,
+        dlq_name: &str,
+        target_queue: &str,
+        limit: usize,
+        now_ms: u64,
+    ) -> Result<(usize, Vec<AssignedWorkItem>), QueueRouterError> {
+        self.replay_dlq_and_assign_concurrent(dlq_name, target_queue, limit, now_ms)
+    }
+
+    pub fn replay_dlq_and_assign_concurrent(
+        &self,
+        dlq_name: &str,
+        target_queue: &str,
+        limit: usize,
+        now_ms: u64,
+    ) -> Result<(usize, Vec<AssignedWorkItem>), QueueRouterError> {
+        let payloads: Vec<Bytes> = {
+            let dlq = self
+                .queues
+                .get(dlq_name)
+                .ok_or_else(|| QueueRouterError::QueueNotFound(dlq_name.to_string()))?;
+            match dlq {
+                QueueInstance::SingleConsumer { processor, .. } => processor
+                    .drain_ready_concurrent(limit)
+                    .into_iter()
+                    .map(|it| it.payload)
+                    .collect(),
+                _ => {
+                    return Err(QueueRouterError::TypeMismatch {
+                        expected: "SingleConsumer",
+                        found: dlq.type_name(),
+                    });
+                }
+            }
+        };
+
+        if payloads.is_empty() {
+            let target = self
+                .queues
+                .get(target_queue)
+                .ok_or_else(|| QueueRouterError::QueueNotFound(target_queue.to_string()))?;
+            if target.queue_type() != QueueType::SingleConsumer {
+                return Err(QueueRouterError::TypeMismatch {
+                    expected: "SingleConsumer",
+                    found: target.type_name(),
+                });
+            }
+            return Ok((0, Vec::new()));
+        }
+
+        let (count, assigned) = self.publish_work_queue_batch_and_assign_concurrent(
+            target_queue,
+            payloads,
+            None,
+            now_ms,
+        )?;
+        Ok((count as usize, assigned))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_work_progress_concurrent(
+        &self,
+        queue_name: &str,
+        message_id: u64,
+        consumer_id: &str,
+        progress: u8,
+        data: Option<Bytes>,
+        extend_lease_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Result<bool, QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::SingleConsumer { processor, .. } => Ok(processor
+                .update_progress_and_renew_concurrent(
+                    message_id,
+                    consumer_id,
+                    progress,
+                    data,
+                    extend_lease_ms,
+                    now_ms,
+                )),
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "SingleConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn acquire_lease_concurrent(
+        &self,
+        queue_name: &str,
+        consumer_id: &str,
+        now_ms: u64,
+        lease_timeout_ms: u64,
+    ) -> Result<Option<WorkItem>, QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::SingleConsumer { processor, .. } => {
+                Ok(processor.acquire_lease_concurrent(consumer_id, now_ms, lease_timeout_ms))
+            }
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "SingleConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn purge_queue_concurrent(&self, queue_name: &str) -> Result<usize, QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+        match queue {
+            QueueInstance::SingleConsumer { processor, .. } => Ok(processor.clear_concurrent()),
+            _ => Ok(0),
+        }
+    }
+
+    pub fn rollback_work_lease(
+        &mut self,
+        queue_name: &str,
+        message_id: u64,
+        consumer_id: &str,
+    ) -> Result<bool, QueueRouterError> {
+        self.rollback_work_lease_concurrent(queue_name, message_id, consumer_id)
+    }
+
+    pub fn rollback_work_lease_concurrent(
+        &self,
+        queue_name: &str,
+        message_id: u64,
+        consumer_id: &str,
+    ) -> Result<bool, QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::SingleConsumer { processor, .. } => {
+                Ok(processor.rollback_lease_concurrent(message_id, consumer_id))
+            }
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "SingleConsumer",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    /// Rolls back an undeliverable standalone lease (`attempts -= 1`, evicts `consumer_id`,
+    /// requeues item) and immediately re-assigns it to the next available worker in `consumer_ring`.
+    pub fn rollback_work_lease_and_assign_concurrent(
+        &self,
+        queue_name: &str,
+        message_id: u64,
+        consumer_id: &str,
+        now_ms: u64,
+    ) -> Result<(bool, Vec<AssignedWorkItem>), QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::SingleConsumer { processor, .. } => Ok(processor.with_state(|state| {
+                let rolled_back = state.rollback_lease(message_id, consumer_id);
+                let assigned = if rolled_back {
+                    state.assign_available_leases(now_ms)
+                } else {
+                    Vec::new()
+                };
+                (rolled_back, assigned)
+            })),
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "SingleConsumer",
                 found: queue.type_name(),
             }),
         }

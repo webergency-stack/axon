@@ -4044,3 +4044,651 @@ fn test_tier3_pipelined_256_fifo_ordering_ping_preemption_and_storage_tiers() {
         server2.shutdown().await;
     });
 }
+
+#[test]
+fn test_tier4_competing_consumers_single_pass_push_pipelined_batch_ack_and_classic_ram() {
+    Runtime::new().unwrap().block_on(async {
+        let data_dir = TempDir::new();
+        let config = ServerConfig {
+            node_id: 1,
+            data_dir: data_dir.path().to_string_lossy().into_owned(),
+            cluster: ClusterConfig {
+                secret: "tier4-workqueue-secret-32-bytes!!".into(),
+                peers: Vec::new(),
+                listen_addr: "127.0.0.1:0".into(),
+                shards: 360,
+            },
+            connectors: ConnectorsConfig {
+                high_throughput: Some(HighThroughputConfig {
+                    enabled: true,
+                    listen_addr: "127.0.0.1:0".into(),
+                    max_frame_size: 4 * 1024 * 1024,
+                    batch_enabled: true,
+                    pipelining_enabled: true,
+                    auth_timeout_ms: 5000,
+                    tls: None,
+                }),
+                low_bandwidth: None,
+                websocket: None,
+                mqtt: None,
+                http: None,
+                tls: None,
+            },
+            tenants: Vec::new(),
+            auth: AuthConfig {
+                providers: vec![AuthProviderConfig {
+                    provider_type: "api_token".into(),
+                    tokens: Some(vec![TokenEntryConfig::new(
+                        "admin-token-secret",
+                        "admin",
+                        "admin-operator",
+                    )]),
+                    algorithm: None,
+                    secret: None,
+                    issuer: None,
+                }],
+            },
+            acls: vec![AclConfig::new(
+                "admin",
+                vec![
+                    "admin".into(),
+                    "publish".into(),
+                    "consume".into(),
+                    "acknowledge".into(),
+                ],
+                "*",
+            )],
+            queues: Vec::new(),
+            auto_migrate: true,
+        };
+
+        let server = AxonServer::start(config, Some(MeshNetworkHub::new()))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(150)).await;
+        let ht_addr = server.ht_addr().unwrap();
+
+        let sum_raft_logs = |srv: &AxonServer| -> u64 {
+            srv.multi_raft()
+                .groups_slice()
+                .iter()
+                .map(|r| r.metrics().borrow().last_log_index.unwrap_or(0))
+                .sum()
+        };
+
+        let decode_work = |sf: &StandardFrame| -> (String, u64, Vec<u8>) {
+            assert_eq!(sf.opcode, StandardOpcode::Deliver);
+            let q_len = u16::from_be_bytes([sf.payload[0], sf.payload[1]]) as usize;
+            let q = std::str::from_utf8(&sf.payload[2..2 + q_len])
+                .unwrap()
+                .to_string();
+            let m_idx = 2 + q_len;
+            let msg_id = u64::from_be_bytes(sf.payload[m_idx..m_idx + 8].try_into().unwrap());
+            let body = sf.payload[m_idx + 8..].to_vec();
+            (q, msg_id, body)
+        };
+
+        // Admin connection: create durable quorum queues + standalone classic RAM queue
+        let mut admin = connect_client(ht_addr).await;
+        let _ = send_auth(&mut admin, "admin-token-secret", 0, None, Some("admin-op")).await;
+
+        for (corr, name, tier, dlq) in [
+            (10, "jobs.quorum", Some("disk".into()), Some("jobs.quorum.dlq".into())),
+            (11, "jobs.crash", Some("disk".into()), Some("jobs.crash.dlq".into())),
+            (12, "jobs.classic.ram", Some("memory".into()), None),
+        ] {
+            let resp = send_admin(
+                &mut admin,
+                corr,
+                AdminRequest::CreateQueue {
+                    name: name.into(),
+                    queue_type: "single_consumer".into(),
+                    max_messages: 10_000,
+                    max_bytes: 16 * 1024 * 1024,
+                    overflow_policy: "reject-publish".into(),
+                    dlq,
+                    storage_tier: tier,
+                    partitions: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp["status"].as_str(), Some("ok"));
+        }
+
+        // =========================================================================
+        // 1. Durable Quorum WorkQueue: 8 competing workers (prefetch=8), 160 jobs,
+        //    pipelined single + FLAG_BATCH binary Acks, zero AcquireLease commits!
+        // =========================================================================
+        let mut workers = Vec::with_capacity(8);
+        for w_idx in 0..8usize {
+            let mut w = connect_client(ht_addr).await;
+            let subj = format!("quorum-w-{w_idx}");
+            let _ = send_auth(&mut w, "admin-token-secret", 0, None, Some(&subj)).await;
+            let sub_frame = if w_idx < 4 {
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "queue": "jobs.quorum",
+                    "prefetch": 8,
+                }))
+                .unwrap();
+                StandardFrame::new(StandardOpcode::Subscribe, 100 + w_idx as u32, Bytes::from(body))
+            } else {
+                // Binary subscribe with trailing u32 BE prefetch=8
+                let q_bytes = b"jobs.quorum";
+                let mut bin = Vec::with_capacity(2 + q_bytes.len() + 2 + 4);
+                bin.extend_from_slice(&(q_bytes.len() as u16).to_be_bytes());
+                bin.extend_from_slice(q_bytes);
+                bin.extend_from_slice(&0u16.to_be_bytes());
+                bin.extend_from_slice(&8u32.to_be_bytes());
+                StandardFrame::new(StandardOpcode::Subscribe, 100 + w_idx as u32, Bytes::from(bin))
+            };
+            w.send(AxonFrame::Standard(sub_frame)).await.unwrap();
+            match w.next().await.unwrap().unwrap() {
+                AxonFrame::Standard(sf) => {
+                    assert_eq!(sf.opcode, StandardOpcode::SubAck);
+                    assert_eq!(sf.correlation_id, 100 + w_idx as u32);
+                }
+                other => panic!("Expected SubAck for worker {w_idx}, got {:?}", other),
+            }
+            workers.push(w);
+        }
+
+        let raft_before = sum_raft_logs(&server);
+
+        // Pipelined publisher: feed 160 binary Publish frames in one burst
+        let mut publisher = connect_client(ht_addr).await;
+        let _ = send_auth(&mut publisher, "admin-token-secret", 0, None, Some("pub-q")).await;
+        let q_name = b"jobs.quorum";
+        for i in 0..160usize {
+            let payload = format!("quorum-job-{i:03}");
+            let mut bin = Vec::with_capacity(2 + q_name.len() + 2 + payload.len());
+            bin.extend_from_slice(&(q_name.len() as u16).to_be_bytes());
+            bin.extend_from_slice(q_name);
+            bin.extend_from_slice(&0u16.to_be_bytes());
+            bin.extend_from_slice(payload.as_bytes());
+            publisher
+                .feed(AxonFrame::Standard(StandardFrame::new(
+                    StandardOpcode::Publish,
+                    1000 + i as u32,
+                    Bytes::from(bin),
+                )))
+                .await
+                .unwrap();
+        }
+        publisher.flush().await.unwrap();
+        for i in 0..160usize {
+            match publisher.next().await.unwrap().unwrap() {
+                AxonFrame::Standard(sf) => {
+                    assert_eq!(sf.opcode, StandardOpcode::PubAck);
+                    assert_eq!(sf.correlation_id, 1000 + i as u32);
+                }
+                other => panic!("Expected PubAck, got {:?}", other),
+            }
+        }
+
+        // Spawn 8 concurrent worker tasks: workers 0..4 pipeline individual binary Acks;
+        // workers 4..8 send FLAG_BATCH binary Acks!
+        let remaining = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(160));
+        let mut handles = Vec::with_capacity(8);
+        for (w_idx, mut w) in workers.into_iter().enumerate() {
+            let rem = remaining.clone();
+            handles.push(spawn(async move {
+                let mut seen = Vec::new();
+                let mut corr_seq = 5000u32 + (w_idx as u32) * 1000;
+                while rem.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                    let next_res = timeout(Duration::from_millis(60), w.next()).await;
+                    let Ok(Some(Ok(frame))) = next_res else {
+                        continue;
+                    };
+                    let AxonFrame::Standard(sf) = frame else {
+                        continue;
+                    };
+                    if sf.opcode != StandardOpcode::Deliver {
+                        continue;
+                    }
+                    let mut batch_ids = Vec::with_capacity(8);
+                    let q_len = u16::from_be_bytes([sf.payload[0], sf.payload[1]]) as usize;
+                    let m_idx = 2 + q_len;
+                    let first_id =
+                        u64::from_be_bytes(sf.payload[m_idx..m_idx + 8].try_into().unwrap());
+                    let first_body =
+                        String::from_utf8(sf.payload[m_idx + 8..].to_vec()).unwrap();
+                    seen.push(first_body);
+                    batch_ids.push(first_id);
+
+                    for _ in 0..7 {
+                        let Ok(Some(Ok(more))) =
+                            timeout(Duration::from_millis(2), w.next()).await
+                        else {
+                            break;
+                        };
+                        if let AxonFrame::Standard(msf) = more
+                            && msf.opcode == StandardOpcode::Deliver
+                        {
+                            let ql =
+                                u16::from_be_bytes([msf.payload[0], msf.payload[1]]) as usize;
+                            let mi = 2 + ql;
+                            let mid = u64::from_be_bytes(
+                                msf.payload[mi..mi + 8].try_into().unwrap(),
+                            );
+                            let body =
+                                String::from_utf8(msf.payload[mi + 8..].to_vec()).unwrap();
+                            seen.push(body);
+                            batch_ids.push(mid);
+                        }
+                    }
+
+                    let got = batch_ids.len();
+                    let q_bytes = b"jobs.quorum";
+                    if w_idx < 4 {
+                        // Pipelined single binary Acks (coalesced by op_driver / apply)
+                        for id in &batch_ids {
+                            corr_seq += 1;
+                            let mut abuf = Vec::with_capacity(2 + q_bytes.len() + 8);
+                            abuf.extend_from_slice(&(q_bytes.len() as u16).to_be_bytes());
+                            abuf.extend_from_slice(q_bytes);
+                            abuf.extend_from_slice(&id.to_be_bytes());
+                            w.feed(AxonFrame::Standard(StandardFrame::new(
+                                StandardOpcode::Ack,
+                                corr_seq,
+                                Bytes::from(abuf),
+                            )))
+                            .await
+                            .unwrap();
+                        }
+                        w.flush().await.unwrap();
+                    } else {
+                        // Single FLAG_BATCH binary Ack frame for all drained deliveries
+                        corr_seq += 1;
+                        let mut abuf =
+                            Vec::with_capacity(2 + q_bytes.len() + 4 + batch_ids.len() * 8);
+                        abuf.extend_from_slice(&(q_bytes.len() as u16).to_be_bytes());
+                        abuf.extend_from_slice(q_bytes);
+                        abuf.extend_from_slice(&(batch_ids.len() as u32).to_be_bytes());
+                        for id in &batch_ids {
+                            abuf.extend_from_slice(&id.to_be_bytes());
+                        }
+                        let flags = axon_protocol::FrameFlags {
+                            batch: true,
+                            ..Default::default()
+                        };
+                        w.send(AxonFrame::Standard(
+                            StandardFrame::new(StandardOpcode::Ack, corr_seq, Bytes::from(abuf))
+                                .with_flags(flags),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    rem.fetch_sub(got, std::sync::atomic::Ordering::AcqRel);
+                }
+                // Ensure final acks settle
+                sleep(Duration::from_millis(40)).await;
+                seen
+            }));
+        }
+
+        let mut all_seen = std::collections::HashSet::new();
+        let mut active_workers = 0usize;
+        for h in handles {
+            let worker_seen = h.await.unwrap();
+            if !worker_seen.is_empty() {
+                active_workers += 1;
+            }
+            for item in worker_seen {
+                assert!(all_seen.insert(item), "Duplicate work delivery detected!");
+            }
+        }
+        assert_eq!(all_seen.len(), 160, "All 160 unique jobs must be delivered");
+        assert!(
+            active_workers >= 4,
+            "Expected competing round-robin distribution across multiple workers, got {active_workers}"
+        );
+
+        let raft_after = sum_raft_logs(&server);
+        let raft_delta = raft_after.saturating_sub(raft_before);
+        // Pre-Tier-4 required >= 480 Raft entries (160 Publish + >=160 AcquireLease + 160 Ack).
+        // With zero AcquireLease commits + batch/coalesced AckWork, total Raft entries <= 260!
+        assert!(
+            raft_delta <= 260,
+            "Expected <= 260 Raft entries for 160 durable jobs (0 AcquireLease + batch AckWork), got {raft_delta}"
+        );
+
+        {
+            let router = server.state_machine.router().read().await;
+            if let Some(axon_engine::QueueInstance::SingleConsumer { processor, .. }) =
+                router.get_queue("jobs.quorum")
+            {
+                assert_eq!(processor.total_messages(), 0);
+            } else {
+                panic!("Missing jobs.quorum");
+            }
+        }
+
+        // =========================================================================
+        // 2. Crash Reassignment & Live Single-Pass DLQ Push (jobs.crash -> jobs.crash.dlq)
+        // =========================================================================
+        let mut dlq_worker = connect_client(ht_addr).await;
+        let _ = send_auth(
+            &mut dlq_worker,
+            "admin-token-secret",
+            0,
+            None,
+            Some("dlq-live-worker"),
+        )
+        .await;
+        let _ = send_subscribe(&mut dlq_worker, 300, "jobs.crash.dlq", "").await;
+
+        let mut crash_w1 = connect_client(ht_addr).await;
+        let _ = send_auth(
+            &mut crash_w1,
+            "admin-token-secret",
+            0,
+            None,
+            Some("crash-w1"),
+        )
+        .await;
+        let sub_c1 = serde_json::to_vec(&serde_json::json!({
+            "queue": "jobs.crash",
+            "prefetch": 1,
+        }))
+        .unwrap();
+        crash_w1
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::Subscribe,
+                301,
+                Bytes::from(sub_c1),
+            )))
+            .await
+            .unwrap();
+        let _ = crash_w1.next().await.unwrap().unwrap();
+
+        // Publish 1 fragile job while only crash_w1 is subscribed so crash_w1 deterministically gets attempt #1
+        let _ = send_publish(&mut admin, 302, "jobs.crash", "", b"fragile-job", false).await;
+        let first_deliver = timeout(Duration::from_secs(2), crash_w1.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let AxonFrame::Standard(c1_sf) = first_deliver else {
+            panic!("Expected Deliver on crash_w1");
+        };
+        let (q1, crash_msg_id, body1) = decode_work(&c1_sf);
+        assert_eq!(q1, "jobs.crash");
+        assert_eq!(body1, b"fragile-job");
+
+        // Connect survivor_w2 BEFORE crash_w1 crashes so survivor_w2 is already sitting idle with credit!
+        let mut survivor_w2 = connect_client(ht_addr).await;
+        let _ = send_auth(
+            &mut survivor_w2,
+            "admin-token-secret",
+            0,
+            None,
+            Some("survivor-w2"),
+        )
+        .await;
+        let sub_c2 = serde_json::to_vec(&serde_json::json!({
+            "queue": "jobs.crash",
+            "prefetch": 1,
+        }))
+        .unwrap();
+        survivor_w2
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::Subscribe,
+                303,
+                Bytes::from(sub_c2),
+            )))
+            .await
+            .unwrap();
+        let _ = survivor_w2.next().await.unwrap().unwrap();
+
+        // Crash crash_w1 without ACKing and immediately expire leases
+        drop(crash_w1);
+        let future_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 60_000;
+        server
+            .multi_raft()
+            .write_or_forward(axon_mesh::types::MeshCommand::ExpireLease {
+                queue: "jobs.crash".into(),
+                now_ms: future_ms,
+                max_retries: 2,
+            })
+            .await
+            .unwrap();
+
+        // survivor_w2 must receive the reassigned job via live push without polling or re-subscribing!
+        let reassigned_frame = timeout(Duration::from_secs(2), survivor_w2.next())
+            .await
+            .expect("Timed out waiting for live reassigned Deliver on survivor_w2")
+            .unwrap()
+            .unwrap();
+        let AxonFrame::Standard(s2_sf) = reassigned_frame else {
+            panic!("Expected Deliver on survivor_w2");
+        };
+        let (q2, s2_msg_id, body2) = decode_work(&s2_sf);
+        assert_eq!(q2, "jobs.crash");
+        assert_eq!(s2_msg_id, crash_msg_id);
+        assert_eq!(body2, b"fragile-job");
+
+        // survivor_w2 NACKs attempt #2 (max_retries=2) -> single-pass DLQ push to dlq_worker!
+        let nack_body = serde_json::to_vec(&serde_json::json!({
+            "queue": "jobs.crash",
+            "message_id": s2_msg_id,
+            "max_retries": 2,
+        }))
+        .unwrap();
+        survivor_w2
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::Nack,
+                304,
+                Bytes::from(nack_body),
+            )))
+            .await
+            .unwrap();
+        let _ = survivor_w2.next().await.unwrap().unwrap();
+
+        let dlq_deliver = timeout(Duration::from_secs(2), dlq_worker.next())
+            .await
+            .expect("Timed out waiting for live single-pass DLQ Deliver on dlq_worker")
+            .unwrap()
+            .unwrap();
+        let AxonFrame::Standard(dlq_sf) = dlq_deliver else {
+            panic!("Expected Deliver on dlq_worker");
+        };
+        let (dlq_q, dlq_msg_id, dlq_body) = decode_work(&dlq_sf);
+        assert_eq!(dlq_q, "jobs.crash.dlq");
+        assert_eq!(dlq_body, b"fragile-job");
+
+        let dlq_ack = serde_json::to_vec(&serde_json::json!({
+            "queue": "jobs.crash.dlq",
+            "message_id": dlq_msg_id,
+        }))
+        .unwrap();
+        dlq_worker
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::Ack,
+                305,
+                Bytes::from(dlq_ack),
+            )))
+            .await
+            .unwrap();
+        let _ = dlq_worker.next().await.unwrap().unwrap();
+
+        // =========================================================================
+        // 3. Standalone Classic RAM WorkQueue (storage_tier="memory"):
+        //    200 jobs published & acked across 4 workers with ZERO Raft commits!
+        // =========================================================================
+        let mut ram_workers = Vec::with_capacity(4);
+        let mut ram_pub = connect_client(ht_addr).await;
+        let _ = send_auth(&mut ram_pub, "admin-token-secret", 0, None, Some("ram-pub")).await;
+        for idx in 0..4usize {
+            let mut rw = connect_client(ht_addr).await;
+            let subj = format!("ram-w-{idx}");
+            let _ = send_auth(&mut rw, "admin-token-secret", 0, None, Some(&subj)).await;
+            ram_workers.push(rw);
+        }
+
+        // Snapshot Raft log index AFTER Auth (RegisterSession) so we measure pure WorkQueue Subscribe + Publish + Ack!
+        let ram_raft_before = sum_raft_logs(&server);
+
+        for (idx, rw) in ram_workers.iter_mut().enumerate() {
+            let sub_body = serde_json::to_vec(&serde_json::json!({
+                "queue": "jobs.classic.ram",
+                "prefetch": 16,
+            }))
+            .unwrap();
+            rw.send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::Subscribe,
+                400 + idx as u32,
+                Bytes::from(sub_body),
+            )))
+            .await
+            .unwrap();
+            match rw.next().await.unwrap().unwrap() {
+                AxonFrame::Standard(sf) => assert_eq!(sf.opcode, StandardOpcode::SubAck),
+                other => panic!("Expected SubAck on RAM queue, got {:?}", other),
+            }
+        }
+
+        // Publish 100 jobs via FLAG_BATCH + 100 jobs via pipelined single Publish
+        let batch_items: Vec<String> = (0..100).map(|i| format!("ram-job-{i:03}")).collect();
+        let batch_json = serde_json::to_vec(&serde_json::json!({
+            "queue": "jobs.classic.ram",
+            "items": batch_items,
+        }))
+        .unwrap();
+        let bflags = axon_protocol::FrameFlags {
+            batch: true,
+            ..Default::default()
+        };
+        ram_pub
+            .send(AxonFrame::Standard(
+                StandardFrame::new(StandardOpcode::Publish, 600, Bytes::from(batch_json))
+                    .with_flags(bflags),
+            ))
+            .await
+            .unwrap();
+        match ram_pub.next().await.unwrap().unwrap() {
+            AxonFrame::Standard(sf) => assert_eq!(sf.opcode, StandardOpcode::PubAck),
+            other => panic!("Expected batch PubAck on RAM queue, got {:?}", other),
+        }
+
+        let ram_q = b"jobs.classic.ram";
+        for i in 100..200usize {
+            let payload = format!("ram-job-{i:03}");
+            let mut bin = Vec::with_capacity(2 + ram_q.len() + 2 + payload.len());
+            bin.extend_from_slice(&(ram_q.len() as u16).to_be_bytes());
+            bin.extend_from_slice(ram_q);
+            bin.extend_from_slice(&0u16.to_be_bytes());
+            bin.extend_from_slice(payload.as_bytes());
+            ram_pub
+                .feed(AxonFrame::Standard(StandardFrame::new(
+                    StandardOpcode::Publish,
+                    700 + i as u32,
+                    Bytes::from(bin),
+                )))
+                .await
+                .unwrap();
+        }
+        ram_pub.flush().await.unwrap();
+        for _ in 100..200usize {
+            match ram_pub.next().await.unwrap().unwrap() {
+                AxonFrame::Standard(sf) => assert_eq!(sf.opcode, StandardOpcode::PubAck),
+                other => panic!("Expected single PubAck on RAM queue, got {:?}", other),
+            }
+        }
+
+        let ram_rem = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(200));
+        let mut ram_handles = Vec::with_capacity(4);
+        for (idx, mut rw) in ram_workers.into_iter().enumerate() {
+            let rem = ram_rem.clone();
+            ram_handles.push(spawn(async move {
+                let mut got_items = Vec::new();
+                let mut cseq = 9000u32 + (idx as u32) * 500;
+                while rem.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                    let Ok(Some(Ok(AxonFrame::Standard(sf)))) =
+                        timeout(Duration::from_millis(50), rw.next()).await
+                    else {
+                        continue;
+                    };
+                    if sf.opcode != StandardOpcode::Deliver {
+                        continue;
+                    }
+                    let mut ids = Vec::new();
+                    let ql = u16::from_be_bytes([sf.payload[0], sf.payload[1]]) as usize;
+                    let mi = 2 + ql;
+                    ids.push(u64::from_be_bytes(
+                        sf.payload[mi..mi + 8].try_into().unwrap(),
+                    ));
+                    got_items.push(String::from_utf8(sf.payload[mi + 8..].to_vec()).unwrap());
+
+                    for _ in 0..15 {
+                        let Ok(Some(Ok(AxonFrame::Standard(msf)))) =
+                            timeout(Duration::from_millis(2), rw.next()).await
+                        else {
+                            break;
+                        };
+                        if msf.opcode == StandardOpcode::Deliver {
+                            let mql =
+                                u16::from_be_bytes([msf.payload[0], msf.payload[1]]) as usize;
+                            let mmi = 2 + mql;
+                            ids.push(u64::from_be_bytes(
+                                msf.payload[mmi..mmi + 8].try_into().unwrap(),
+                            ));
+                            got_items.push(
+                                String::from_utf8(msf.payload[mmi + 8..].to_vec()).unwrap(),
+                            );
+                        }
+                    }
+
+                    let count = ids.len();
+                    cseq += 1;
+                    let q_bytes = b"jobs.classic.ram";
+                    let mut abuf = Vec::with_capacity(2 + q_bytes.len() + 4 + count * 8);
+                    abuf.extend_from_slice(&(q_bytes.len() as u16).to_be_bytes());
+                    abuf.extend_from_slice(q_bytes);
+                    abuf.extend_from_slice(&(count as u32).to_be_bytes());
+                    for id in &ids {
+                        abuf.extend_from_slice(&id.to_be_bytes());
+                    }
+                    let flags = axon_protocol::FrameFlags {
+                        batch: true,
+                        ..Default::default()
+                    };
+                    rw.send(AxonFrame::Standard(
+                        StandardFrame::new(StandardOpcode::Ack, cseq, Bytes::from(abuf))
+                            .with_flags(flags),
+                    ))
+                    .await
+                    .unwrap();
+                    rem.fetch_sub(count, std::sync::atomic::Ordering::AcqRel);
+                }
+                sleep(Duration::from_millis(20)).await;
+                got_items
+            }));
+        }
+
+        let mut ram_seen = std::collections::HashSet::new();
+        for h in ram_handles {
+            for item in h.await.unwrap() {
+                assert!(ram_seen.insert(item), "Duplicate RAM WorkQueue delivery!");
+            }
+        }
+        assert_eq!(ram_seen.len(), 200);
+
+        let ram_raft_after = sum_raft_logs(&server);
+        assert_eq!(
+            ram_raft_after, ram_raft_before,
+            "Standalone StorageTier::Memory WorkQueue Subscribe + PublishBatch + Publish + Ack must incur 0 Raft commits!"
+        );
+
+        drop(dlq_worker);
+        drop(survivor_w2);
+        drop(publisher);
+        drop(ram_pub);
+        drop(admin);
+        server.shutdown().await;
+    });
+}

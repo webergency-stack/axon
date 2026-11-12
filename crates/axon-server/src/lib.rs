@@ -204,6 +204,9 @@ impl AxonServer {
                         router_guard.set_data_dir(Some(data_dir_path.clone()), true);
                     }
                     let _ = router_guard.set_queue_storage_tier(&q.name, tier);
+                } else if q_type == QueueType::SingleConsumer {
+                    let tier = StorageTier::from_str_name(&q.storage_tier);
+                    let _ = router_guard.set_queue_storage_tier(&q.name, tier);
                 }
             }
         }
@@ -271,6 +274,11 @@ impl AxonServer {
 
         // Auto-initialize cluster groups if standalone, or trigger immediate leader election on recovered groups
         if is_standalone {
+            state_machine
+                .router()
+                .read()
+                .await
+                .clear_all_work_consumers();
             let mut members = BTreeMap::new();
             members.insert(
                 node_id,
@@ -697,6 +705,10 @@ impl AxonServer {
 
     pub fn cluster_addr(&self) -> Option<SocketAddr> {
         self.cluster_addr
+    }
+
+    pub fn multi_raft(&self) -> &Arc<MultiRaftNode> {
+        &self.multi_raft
     }
 
     pub async fn shutdown(&self) {

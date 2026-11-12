@@ -1175,3 +1175,308 @@ fn test_wal_backed_12_partition_concurrent_stream_zero_ram_and_replay_idempotenc
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_work_queue_8_worker_round_robin_fairness_and_prefetch_batch_ack_refill() {
+    use axon_engine::{QueueInstance, QueueRouterSnapshot, StorageTier};
+    use std::collections::HashMap;
+    use webergency_stack_core::codec::{FromJson, ToJson};
+
+    let mut router = QueueRouter::new();
+    router
+        .create_queue(QueueConfig::new("jobs.compute", QueueType::SingleConsumer))
+        .unwrap();
+    router
+        .set_queue_storage_tier("jobs.compute", StorageTier::Memory)
+        .unwrap();
+    assert_eq!(
+        router.get_queue_storage_tier("jobs.compute").unwrap(),
+        StorageTier::Memory
+    );
+
+    // 1. Register 8 competing workers, each with max_prefetch = 64 (total window = 512)
+    for w in 0..8 {
+        let initial = router
+            .register_work_consumer_concurrent("jobs.compute", &format!("w-{w}"), 64, 5_000, 1_000)
+            .unwrap();
+        assert!(initial.is_empty());
+    }
+
+    // 2. Batch-publish 1,024 jobs -> exactly 512 assigned in O(1) round-robin (64 per worker)
+    let payloads: Vec<Bytes> = (0..1_024)
+        .map(|i| Bytes::from(format!("task-{i}")))
+        .collect();
+    let (published, assigned) = router
+        .publish_work_queue_batch_and_assign_concurrent("jobs.compute", payloads, None, 1_000)
+        .unwrap();
+    assert_eq!(published, 1_024);
+    assert_eq!(assigned.len(), 512);
+
+    let mut per_worker: HashMap<String, Vec<u64>> = HashMap::new();
+    for (idx, item) in assigned.iter().enumerate() {
+        assert_eq!(item.consumer_id, format!("w-{}", idx % 8));
+        assert_eq!(item.attempts, 1);
+        per_worker
+            .entry(item.consumer_id.clone())
+            .or_default()
+            .push(item.message_id);
+    }
+    for w in 0..8 {
+        assert_eq!(per_worker[&format!("w-{w}")].len(), 64);
+    }
+
+    // 3. All 8 workers have 0 remaining credits -> publishing another job leaves it in ready
+    let (_, saturated_assigned) = router
+        .publish_work_queue_batch_and_assign_concurrent(
+            "jobs.compute",
+            vec![Bytes::from("task-1024")],
+            None,
+            1_001,
+        )
+        .unwrap();
+    assert!(saturated_assigned.is_empty());
+
+    // 4. Worker w-3 batch-acks all 64 of its jobs -> immediately refilled with 64 backlog jobs
+    let w3_ids = per_worker.remove("w-3").unwrap();
+    let (acked, refilled) = router
+        .ack_work_batch_concurrent("jobs.compute", &w3_ids, "w-3", 1_010)
+        .unwrap();
+    assert_eq!(acked, 64);
+    assert_eq!(refilled.len(), 64);
+    assert!(refilled.iter().all(|a| a.consumer_id == "w-3"));
+
+    // 5. Snapshot JSON roundtrip preserves consumers, consumer_ring, and storage_tier
+    router
+        .ack_work_and_assign_concurrent("jobs.compute", refilled[0].message_id, "w-3", 1_020)
+        .unwrap();
+    let snap_val = router.export_snapshot().to_json();
+    let snap_decoded = QueueRouterSnapshot::from_json(&snap_val).unwrap();
+    let mut restored = QueueRouter::new();
+    restored.import_snapshot(snap_decoded);
+    assert_eq!(
+        restored.get_queue_storage_tier("jobs.compute").unwrap(),
+        StorageTier::Memory
+    );
+    if let Some(QueueInstance::SingleConsumer { processor, .. }) =
+        restored.get_queue("jobs.compute")
+    {
+        assert_eq!(processor.consumer_count(), 8);
+    } else {
+        panic!("expected SingleConsumer");
+    }
+}
+
+#[test]
+fn test_work_queue_expire_leases_evicts_crashed_worker_and_auto_assigns_dlq() {
+    use axon_engine::{LeaseExpiryOutcome, QueueInstance};
+
+    let mut router = QueueRouter::new();
+    router
+        .create_queue(
+            QueueConfig::new("jobs.failover", QueueType::SingleConsumer)
+                .with_dlq("jobs.failover.dlq"),
+        )
+        .unwrap();
+
+    // Register worker-1 (short 1s lease), worker-2 (5s lease), and dlq-worker on companion DLQ
+    router
+        .register_work_consumer_concurrent("jobs.failover", "worker-1", 4, 1_000, 100)
+        .unwrap();
+    router
+        .register_work_consumer_concurrent("jobs.failover", "worker-2", 4, 5_000, 100)
+        .unwrap();
+    router
+        .register_work_consumer_concurrent("jobs.failover.dlq", "dlq-worker", 4, 5_000, 100)
+        .unwrap();
+
+    // 1. Publish M1 -> assigned to worker-1 (attempts = 1)
+    let (msg_id, dedup, assigned1) = router
+        .publish_work_queue_and_assign_concurrent(
+            "jobs.failover",
+            Bytes::from("critical-payment-M1"),
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            100,
+        )
+        .unwrap();
+    assert!(!dedup);
+    assert_eq!(assigned1.len(), 1);
+    assert_eq!(assigned1[0].consumer_id, "worker-1");
+    assert_eq!(assigned1[0].message_id, msg_id);
+    assert_eq!(assigned1[0].attempts, 1);
+
+    // 2. worker-1 crashes (WITHOUT calling unregister_work_consumer first, simulating delayed TCP FIN!).
+    // At t=1_200, expire_work_leases_and_assign_concurrent MUST evict worker-1 first and assign M1 to worker-2!
+    let (outcomes1, reassigned1) = router
+        .expire_work_leases_and_assign_concurrent("jobs.failover", 1_200, 2)
+        .unwrap();
+    assert_eq!(outcomes1.len(), 1);
+    assert_eq!(outcomes1[0].1, LeaseExpiryOutcome::Requeued);
+    assert_eq!(reassigned1.len(), 1);
+    assert_eq!(reassigned1[0].queue, "jobs.failover");
+    assert_eq!(reassigned1[0].assignment.consumer_id, "worker-2");
+    assert_eq!(reassigned1[0].assignment.message_id, msg_id);
+    assert_eq!(reassigned1[0].assignment.attempts, 2);
+
+    if let Some(QueueInstance::SingleConsumer { processor, .. }) = router.get_queue("jobs.failover")
+    {
+        assert!(processor.get_consumer("worker-1").is_none());
+        assert!(processor.get_consumer("worker-2").is_some());
+    }
+
+    // 3. worker-2 also times out at t=7_000 -> max_retries=2 reached -> DeadLetter -> auto-assigned to dlq-worker!
+    let (outcomes2, reassigned2) = router
+        .expire_work_leases_and_assign_concurrent("jobs.failover", 7_000, 2)
+        .unwrap();
+    assert_eq!(outcomes2.len(), 1);
+    assert!(matches!(outcomes2[0].1, LeaseExpiryOutcome::DeadLetter(_)));
+    assert_eq!(reassigned2.len(), 1);
+    assert_eq!(reassigned2[0].queue, "jobs.failover.dlq");
+    assert_eq!(reassigned2[0].assignment.consumer_id, "dlq-worker");
+    assert_eq!(
+        reassigned2[0].assignment.payload,
+        Bytes::from("critical-payment-M1")
+    );
+
+    // 4. Standalone lease rollback helper decrements attempts back and reassigns to next healthy worker
+    router
+        .register_work_consumer_concurrent("jobs.failover", "dead-sock", 2, 5_000, 8_000)
+        .unwrap();
+    router
+        .register_work_consumer_concurrent("jobs.failover", "healthy-sock", 2, 5_000, 8_000)
+        .unwrap();
+    let (m2_id, _, m2_assigned) = router
+        .publish_work_queue_and_assign_concurrent(
+            "jobs.failover",
+            Bytes::from("job-M2"),
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            8_000,
+        )
+        .unwrap();
+    assert_eq!(m2_assigned[0].consumer_id, "dead-sock");
+    assert_eq!(m2_assigned[0].attempts, 1);
+
+    let (rolled_back, fallback) = router
+        .rollback_work_lease_and_assign_concurrent("jobs.failover", m2_id, "dead-sock", 8_001)
+        .unwrap();
+    assert!(rolled_back);
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].consumer_id, "healthy-sock");
+    assert_eq!(fallback[0].attempts, 1);
+}
+
+#[test]
+fn test_work_queue_concurrent_memory_tier_router_operations() {
+    use axon_engine::{QueueInstance, StorageTier};
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    let mut router = QueueRouter::new();
+    router
+        .create_queue(QueueConfig::new("jobs.ram", QueueType::SingleConsumer))
+        .unwrap();
+    router
+        .set_queue_storage_tier("jobs.ram", StorageTier::Memory)
+        .unwrap();
+
+    for w in 0..4 {
+        router
+            .register_work_consumer_concurrent("jobs.ram", &format!("worker-{w}"), 32, 30_000, 100)
+            .unwrap();
+    }
+
+    let router = Arc::new(router);
+    let inboxes: Arc<Vec<Mutex<Vec<u64>>>> =
+        Arc::new((0..4).map(|_| Mutex::new(Vec::new())).collect());
+
+    let route_assignments = |items: Vec<axon_engine::AssignedWorkItem>,
+                             inboxes: &Arc<Vec<Mutex<Vec<u64>>>>| {
+        for item in items {
+            let idx: usize = item
+                .consumer_id
+                .strip_prefix("worker-")
+                .unwrap()
+                .parse()
+                .unwrap();
+            inboxes[idx].lock().unwrap().push(item.message_id);
+        }
+    };
+
+    // Spawn 4 producer threads publishing 500 jobs each (= 2,000 jobs total) concurrently
+    let mut producers = Vec::new();
+    for p in 0..4 {
+        let r = Arc::clone(&router);
+        let ib = Arc::clone(&inboxes);
+        producers.push(std::thread::spawn(move || {
+            for b in 0..10 {
+                let batch: Vec<Bytes> = (0..50)
+                    .map(|i| Bytes::from(format!("p{p}-b{b}-{i}")))
+                    .collect();
+                let (cnt, assigned) = r
+                    .publish_work_queue_batch_and_assign_concurrent("jobs.ram", batch, None, 200)
+                    .unwrap();
+                assert_eq!(cnt, 50);
+                route_assignments(assigned, &ib);
+            }
+        }));
+    }
+
+    // Spawn 4 worker threads batch-acking their inboxes concurrently until all 2,000 jobs complete
+    let completed = Arc::new(Mutex::new(Vec::with_capacity(2_000)));
+    let mut workers = Vec::new();
+    for w in 0..4 {
+        let r = Arc::clone(&router);
+        let ib = Arc::clone(&inboxes);
+        let done = Arc::clone(&completed);
+        workers.push(std::thread::spawn(move || {
+            let cid = format!("worker-{w}");
+            loop {
+                let batch: Vec<u64> = {
+                    let mut guard = ib[w].lock().unwrap();
+                    std::mem::take(&mut *guard)
+                };
+                if !batch.is_empty() {
+                    let (acked, more) = r
+                        .ack_work_batch_concurrent("jobs.ram", &batch, &cid, 300)
+                        .unwrap();
+                    assert_eq!(acked, batch.len());
+                    route_assignments(more, &ib);
+                    let mut c = done.lock().unwrap();
+                    c.extend(batch);
+                    if c.len() >= 2_000 {
+                        break;
+                    }
+                } else {
+                    if done.lock().unwrap().len() >= 2_000 {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }));
+    }
+
+    for p in producers {
+        p.join().unwrap();
+    }
+    for w in workers {
+        w.join().unwrap();
+    }
+
+    let done_ids = completed.lock().unwrap();
+    assert_eq!(done_ids.len(), 2_000);
+    let unique: HashSet<u64> = done_ids.iter().copied().collect();
+    assert_eq!(unique.len(), 2_000);
+
+    if let Some(QueueInstance::SingleConsumer { processor, .. }) = router.get_queue("jobs.ram") {
+        assert_eq!(processor.total_messages(), 0);
+    }
+    assert_eq!(router.unregister_work_consumer_all("worker-0"), 1);
+}

@@ -1,6 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axon_protocol::bytes::{Bytes, BytesMut};
@@ -24,6 +24,111 @@ use axon_protocol::{
 use crate::admin::{AdminRequest, handle_admin_request};
 
 pub const MAX_CONNECTION_IN_FLIGHT: usize = 256;
+pub const DEFAULT_WORK_PREFETCH: u32 = 64;
+pub const MAX_WORK_PREFETCH: u32 = 4096;
+
+struct PendingWorkSub {
+    correlation_id: u32,
+    queue: String,
+    initial_assigned: Vec<AxonFrame>,
+    buffered_live: Vec<AxonFrame>,
+}
+
+struct WorkSubGates {
+    has_pending: std::sync::atomic::AtomicBool,
+    entries: Mutex<VecDeque<PendingWorkSub>>,
+}
+
+impl WorkSubGates {
+    fn new() -> Self {
+        Self {
+            has_pending: std::sync::atomic::AtomicBool::new(false),
+            entries: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn begin_subscribe(&self, correlation_id: u32, queue: &str) {
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        guard.push_back(PendingWorkSub {
+            correlation_id,
+            queue: queue.to_string(),
+            initial_assigned: Vec::new(),
+            buffered_live: Vec::new(),
+        });
+        self.has_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn finish_subscribe(&self, correlation_id: u32, initial_assigned: Vec<AxonFrame>) {
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = guard
+            .iter_mut()
+            .find(|e| e.correlation_id == correlation_id)
+        {
+            entry.initial_assigned = initial_assigned;
+        }
+    }
+
+    fn abort_subscribe(&self, correlation_id: u32) {
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|e| e.correlation_id != correlation_id);
+        self.has_pending
+            .store(!guard.is_empty(), std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    fn try_buffer_live_push(
+        &self,
+        push: ServerPush,
+        subs: &std::sync::RwLock<Vec<(String, String)>>,
+    ) -> Option<AxonFrame> {
+        if !self.has_pending.load(std::sync::atomic::Ordering::Acquire) {
+            return server_push_to_frame(push, subs);
+        }
+        if let ServerPush::WorkQueueDeliver {
+            ref queue,
+            message_id,
+            ref payload,
+            ..
+        } = push
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = guard.iter_mut().rev().find(|e| e.queue == queue.as_ref()) {
+                let deliver_payload = encode_work_deliver(queue, message_id, payload);
+                entry
+                    .buffered_live
+                    .push(AxonFrame::Standard(StandardFrame::new(
+                        StandardOpcode::Deliver,
+                        0,
+                        deliver_payload,
+                    )));
+                return None;
+            }
+        }
+        server_push_to_frame(push, subs)
+    }
+
+    #[inline]
+    fn take_on_control_frame(&self, frame: &AxonFrame) -> Option<(Vec<AxonFrame>, Vec<AxonFrame>)> {
+        if !self.has_pending.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let AxonFrame::Standard(sf) = frame else {
+            return None;
+        };
+        if sf.opcode != StandardOpcode::SubAck {
+            return None;
+        }
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let idx = guard
+            .iter()
+            .position(|e| e.correlation_id == sf.correlation_id)?;
+        let removed = guard.remove(idx)?;
+        self.has_pending
+            .store(!guard.is_empty(), std::sync::atomic::Ordering::Release);
+        Some((removed.initial_assigned, removed.buffered_live))
+    }
+}
 
 enum PipelineSlot {
     Ready(AxonFrame),
@@ -64,9 +169,12 @@ enum StagedRaftOp {
         cmd: MeshCommand,
         tx: oneshot::Sender<AxonFrame>,
     },
-    Ack {
+    AckWork {
         correlation_id: u32,
-        cmd: MeshCommand,
+        queue: String,
+        message_ids: Vec<u64>,
+        consumer_id: String,
+        now_ms: u64,
         tx: oneshot::Sender<AxonFrame>,
     },
 }
@@ -83,17 +191,14 @@ enum PendingRaftReply {
         correlation_id: u32,
         tx: oneshot::Sender<AxonFrame>,
     },
-    Ack {
-        correlation_id: u32,
-        tx: oneshot::Sender<AxonFrame>,
-    },
+    AckBatch(Vec<(u32, oneshot::Sender<AxonFrame>)>),
 }
 
 #[inline]
 fn complete_pending_raft_reply(
     reply: PendingRaftReply,
     write_res: Result<MeshResponse, String>,
-    dispatcher: &Arc<axon_mesh::dispatch::SessionDispatcher>,
+    multi_raft: &Arc<MultiRaftNode>,
 ) {
     match reply {
         PendingRaftReply::Publish {
@@ -108,7 +213,7 @@ fn complete_pending_raft_reply(
                 deliver_at_ms,
                 now_ms,
                 queue,
-                dispatcher,
+                multi_raft,
                 write_res,
             ) {
                 let _ = tx.send(resp);
@@ -119,14 +224,16 @@ fn complete_pending_raft_reply(
                 let _ = tx.send(resp);
             }
         }
-        PendingRaftReply::Ack { correlation_id, tx } => {
+        PendingRaftReply::AckBatch(waiters) => {
             let _ = write_res;
-            let cmd_ack = StandardFrame::new(
-                StandardOpcode::CmdAck,
-                correlation_id,
-                Bytes::from_static(br#"{"status":"ok"}"#),
-            );
-            let _ = tx.send(AxonFrame::Standard(cmd_ack));
+            for (correlation_id, tx) in waiters {
+                let cmd_ack = StandardFrame::new(
+                    StandardOpcode::CmdAck,
+                    correlation_id,
+                    Bytes::from_static(br#"{"status":"ok"}"#),
+                );
+                let _ = tx.send(AxonFrame::Standard(cmd_ack));
+            }
         }
     }
 }
@@ -143,8 +250,8 @@ pub struct ConnectionHandler {
     push_rx: Option<mpsc::Receiver<ServerPush>>,
     session_registered: bool,
     shared_subs: Arc<std::sync::RwLock<Vec<(String, String)>>>,
-    watch_tx: Option<mpsc::Sender<ServerPush>>,
-    watched_queues: HashSet<String>,
+    work_sub_gates: Arc<WorkSubGates>,
+    subscribed_work_queues: Vec<(String, bool)>,
     known_non_pubsub_queues: HashSet<String>,
     session_id: Option<String>,
     authenticated_role: Option<String>,
@@ -161,7 +268,7 @@ impl ConnectionHandler {
         let shard_hint = ctx
             .conn_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
-        let (push_tx, push_rx) = mpsc::channel::<ServerPush>(4096);
+        let (push_tx, push_rx) = mpsc::channel::<ServerPush>(8192);
         Self {
             ctx,
             conn_id,
@@ -174,8 +281,8 @@ impl ConnectionHandler {
             push_rx: Some(push_rx),
             session_registered: false,
             shared_subs: Arc::new(std::sync::RwLock::new(Vec::new())),
-            watch_tx: None,
-            watched_queues: HashSet::new(),
+            work_sub_gates: Arc::new(WorkSubGates::new()),
+            subscribed_work_queues: Vec::new(),
             known_non_pubsub_queues: HashSet::new(),
             session_id: None,
             authenticated_role: None,
@@ -184,6 +291,73 @@ impl ConnectionHandler {
             epoch: 0,
             grace_ms: 0,
             last_ping_time: Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn is_standalone_cluster(&self) -> bool {
+        self.ctx.peers.is_empty() && self.ctx.network_hub.state_machine_count() <= 1
+    }
+
+    fn ensure_session_dispatched(&mut self) {
+        if !self.session_registered
+            && let Some(ref s_id) = self.session_id
+        {
+            self.ctx.state_machine.dispatcher().register_session(
+                s_id,
+                self.conn_id,
+                self.push_tx.clone(),
+            );
+            self.session_registered = true;
+        }
+    }
+
+    fn track_work_queue_subscription(&mut self, queue: &str, is_standalone_mem: bool) {
+        if let Some(existing) = self
+            .subscribed_work_queues
+            .iter_mut()
+            .find(|(q, _)| q == queue)
+        {
+            existing.1 = is_standalone_mem;
+        } else {
+            self.subscribed_work_queues
+                .push((queue.to_string(), is_standalone_mem));
+        }
+    }
+
+    async fn unregister_work_queues_on_close(&mut self) {
+        let subs = std::mem::take(&mut self.subscribed_work_queues);
+        if subs.is_empty() {
+            return;
+        }
+        let Some(ref s_id) = self.session_id else {
+            return;
+        };
+        let s_id = s_id.clone();
+
+        // Always unregister standalone RAM queues immediately (0 Raft).
+        // If grace_ms > 0, DisconnectSession will follow and unregister all Raft-backed queues in 1 op.
+        let mut raft_queues = Vec::new();
+        {
+            let router = self.ctx.state_machine.router().read().await;
+            for (q, is_mem) in subs {
+                if is_mem {
+                    let _ = router.unregister_work_consumer_concurrent(&q, &s_id);
+                } else if self.grace_ms == 0 {
+                    raft_queues.push(q);
+                }
+            }
+        }
+        for q in raft_queues {
+            let cmd = MeshCommand::UnregisterWorkConsumer {
+                queue: q,
+                consumer_id: s_id.clone(),
+            };
+            let _ = self
+                .ctx
+                .multi_raft
+                .write_or_forward_with_hint(cmd, Some(self.shard_hint))
+                .await;
         }
     }
 
@@ -262,52 +436,10 @@ impl ConnectionHandler {
             }
             self.session_registered = false;
         }
-        if !self.watched_queues.is_empty() {
-            self.ctx
-                .state_machine
-                .dispatcher()
-                .unwatch_queues(self.watched_queues.iter().map(|s| s.as_str()), self.conn_id);
-            self.watched_queues.clear();
-        }
-        self.watch_tx = None;
         self.shared_subs
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-    }
-
-    fn register_work_queue_watcher(&mut self, queue: &str, data_tx: &mpsc::Sender<AxonFrame>) {
-        if !self.watched_queues.insert(queue.to_string()) {
-            return;
-        }
-        let watch_tx = if let Some(ref tx) = self.watch_tx {
-            tx.clone()
-        } else {
-            let (wtx, mut wrx) = mpsc::channel::<ServerPush>(512);
-            let ctx_clone = self.ctx.clone();
-            let cid = self
-                .session_id
-                .clone()
-                .unwrap_or_else(|| "anon".to_string());
-            let dtx = data_tx.clone();
-            let closed = self.conn_closed.clone();
-            spawn(async move {
-                while let Some(ev) = wrx.recv().await {
-                    if closed.load(std::sync::atomic::Ordering::Acquire) {
-                        break;
-                    }
-                    if let ServerPush::WorkQueueAvailable { queue: wq } = ev {
-                        acquire_work_queue_lease(&ctx_clone, &cid, &wq, &dtx).await;
-                    }
-                }
-            });
-            self.watch_tx = Some(wtx.clone());
-            wtx
-        };
-        self.ctx
-            .state_machine
-            .dispatcher()
-            .watch_queue(queue, self.conn_id, watch_tx);
     }
 
     fn scoped_queue(&self, raw_queue: &str) -> String {
@@ -359,6 +491,7 @@ impl ConnectionHandler {
             .take()
             .unwrap_or_else(|| mpsc::channel::<ServerPush>(1).1);
         let writer_subs = self.shared_subs.clone();
+        let writer_gates = self.work_sub_gates.clone();
 
         let (pipe_tx_opt, pipe_handle_opt, raft_op_driver_opt) = if self.ctx.pipelining_enabled {
             let (ptx, mut prx) = mpsc::channel::<PipelineSlot>(MAX_CONNECTION_IN_FLIGHT * 2);
@@ -394,7 +527,6 @@ impl ConnectionHandler {
 
             let (otx, mut orx) = mpsc::channel::<Vec<StagedRaftOp>>(MAX_CONNECTION_IN_FLIGHT * 8);
             let multi_raft = self.ctx.multi_raft.clone();
-            let dispatcher = self.ctx.state_machine.dispatcher().clone();
             let shard_hint = self.shard_hint;
             let op_driver = spawn(async move {
                 while let Some(mut ops) = orx.recv().await {
@@ -405,7 +537,8 @@ impl ConnectionHandler {
                     }
                     let mut cmds = Vec::with_capacity(ops.len());
                     let mut replies = Vec::with_capacity(ops.len());
-                    for op in ops {
+                    let mut iter = ops.into_iter().peekable();
+                    while let Some(op) = iter.next() {
                         match op {
                             StagedRaftOp::Publish {
                                 correlation_id,
@@ -432,13 +565,47 @@ impl ConnectionHandler {
                                 cmds.push(cmd);
                                 replies.push(PendingRaftReply::PublishBatch { correlation_id, tx });
                             }
-                            StagedRaftOp::Ack {
+                            StagedRaftOp::AckWork {
                                 correlation_id,
-                                cmd,
+                                queue,
+                                mut message_ids,
+                                consumer_id,
+                                mut now_ms,
                                 tx,
                             } => {
-                                cmds.push(cmd);
-                                replies.push(PendingRaftReply::Ack { correlation_id, tx });
+                                let mut waiters = vec![(correlation_id, tx)];
+                                while let Some(StagedRaftOp::AckWork {
+                                    queue: next_q,
+                                    consumer_id: next_cid,
+                                    ..
+                                }) = iter.peek()
+                                {
+                                    if next_q != &queue || next_cid != &consumer_id {
+                                        break;
+                                    }
+                                    let Some(StagedRaftOp::AckWork {
+                                        correlation_id: next_corr,
+                                        message_ids: next_ids,
+                                        now_ms: next_now,
+                                        tx: next_tx,
+                                        ..
+                                    }) = iter.next()
+                                    else {
+                                        break;
+                                    };
+                                    message_ids.extend(next_ids);
+                                    if next_now > now_ms {
+                                        now_ms = next_now;
+                                    }
+                                    waiters.push((next_corr, next_tx));
+                                }
+                                cmds.push(MeshCommand::AckWork {
+                                    queue,
+                                    message_ids,
+                                    consumer_id,
+                                    now_ms,
+                                });
+                                replies.push(PendingRaftReply::AckBatch(waiters));
                             }
                         }
                     }
@@ -448,12 +615,12 @@ impl ConnectionHandler {
                     match batch_res {
                         Ok(resps) => {
                             for (reply, resp) in replies.into_iter().zip(resps) {
-                                complete_pending_raft_reply(reply, Ok(resp), &dispatcher);
+                                complete_pending_raft_reply(reply, Ok(resp), &multi_raft);
                             }
                         }
                         Err(err) => {
                             for reply in replies {
-                                complete_pending_raft_reply(reply, Err(err.clone()), &dispatcher);
+                                complete_pending_raft_reply(reply, Err(err.clone()), &multi_raft);
                             }
                         }
                     }
@@ -480,15 +647,41 @@ impl ConnectionHandler {
                 };
                 match item {
                     OutboundItem::Control(Some(frame)) => {
+                        let gated = writer_gates.take_on_control_frame(&frame);
                         if let Err(e) = frame_sink.feed(frame).await {
                             log::debug!("Connection writer control feed error: {}", e);
                             break;
                         }
+                        if let Some((initial, live)) = gated {
+                            let mut feed_err = false;
+                            for df in initial.into_iter().chain(live) {
+                                if frame_sink.feed(df).await.is_err() {
+                                    feed_err = true;
+                                    break;
+                                }
+                            }
+                            if feed_err {
+                                break;
+                            }
+                        }
                         for _ in 0..(MAX_CONNECTION_IN_FLIGHT - 1) {
                             match control_rx.try_recv() {
                                 Some(next) => {
+                                    let next_gated = writer_gates.take_on_control_frame(&next);
                                     if frame_sink.feed(next).await.is_err() {
                                         break;
+                                    }
+                                    if let Some((initial, live)) = next_gated {
+                                        let mut feed_err = false;
+                                        for df in initial.into_iter().chain(live) {
+                                            if frame_sink.feed(df).await.is_err() {
+                                                feed_err = true;
+                                                break;
+                                            }
+                                        }
+                                        if feed_err {
+                                            break;
+                                        }
                                     }
                                 }
                                 None => break,
@@ -506,7 +699,15 @@ impl ConnectionHandler {
                         }
                         for _ in 0..63 {
                             if let Some(ctrl) = control_rx.try_recv() {
+                                let ctrl_gated = writer_gates.take_on_control_frame(&ctrl);
                                 let _ = frame_sink.feed(ctrl).await;
+                                if let Some((initial, live)) = ctrl_gated {
+                                    for df in initial.into_iter().chain(live) {
+                                        if frame_sink.feed(df).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
                                 break;
                             }
                             if let Some(next) = data_rx.try_recv() {
@@ -514,7 +715,8 @@ impl ConnectionHandler {
                                     break;
                                 }
                             } else if let Some(push) = push_rx.try_recv() {
-                                if let Some(pf) = server_push_to_frame(push, &writer_subs)
+                                if let Some(pf) =
+                                    writer_gates.try_buffer_live_push(push, &writer_subs)
                                     && frame_sink.feed(pf).await.is_err()
                                 {
                                     break;
@@ -530,7 +732,7 @@ impl ConnectionHandler {
                     }
                     OutboundItem::Push(Some(push)) => {
                         let mut fed = false;
-                        if let Some(pf) = server_push_to_frame(push, &writer_subs) {
+                        if let Some(pf) = writer_gates.try_buffer_live_push(push, &writer_subs) {
                             if let Err(e) = frame_sink.feed(pf).await {
                                 log::debug!("Connection writer push feed error: {}", e);
                                 break;
@@ -539,12 +741,23 @@ impl ConnectionHandler {
                         }
                         for _ in 0..63 {
                             if let Some(ctrl) = control_rx.try_recv() {
+                                let ctrl_gated = writer_gates.take_on_control_frame(&ctrl);
                                 let _ = frame_sink.feed(ctrl).await;
                                 fed = true;
+                                if let Some((initial, live)) = ctrl_gated {
+                                    for df in initial.into_iter().chain(live) {
+                                        if frame_sink.feed(df).await.is_err() {
+                                            break;
+                                        }
+                                        fed = true;
+                                    }
+                                }
                                 break;
                             }
                             if let Some(next_push) = push_rx.try_recv() {
-                                if let Some(pf) = server_push_to_frame(next_push, &writer_subs) {
+                                if let Some(pf) =
+                                    writer_gates.try_buffer_live_push(next_push, &writer_subs)
+                                {
                                     if frame_sink.feed(pf).await.is_err() {
                                         break;
                                     }
@@ -569,10 +782,19 @@ impl ConnectionHandler {
                     | OutboundItem::Push(None) => {
                         let mut pending = false;
                         while let Some(f) = control_rx.try_recv() {
+                            let gated = writer_gates.take_on_control_frame(&f);
                             if frame_sink.feed(f).await.is_err() {
                                 break;
                             }
                             pending = true;
+                            if let Some((initial, live)) = gated {
+                                for df in initial.into_iter().chain(live) {
+                                    if frame_sink.feed(df).await.is_err() {
+                                        break;
+                                    }
+                                    pending = true;
+                                }
+                            }
                         }
                         while let Some(f) = data_rx.try_recv() {
                             if frame_sink.feed(f).await.is_err() {
@@ -581,7 +803,7 @@ impl ConnectionHandler {
                             pending = true;
                         }
                         while let Some(p) = push_rx.try_recv() {
-                            if let Some(pf) = server_push_to_frame(p, &writer_subs) {
+                            if let Some(pf) = writer_gates.try_buffer_live_push(p, &writer_subs) {
                                 if frame_sink.feed(pf).await.is_err() {
                                     break;
                                 }
@@ -654,6 +876,8 @@ impl ConnectionHandler {
             let _ = pipe_handle.await;
         }
 
+        self.unregister_work_queues_on_close().await;
+
         // On connection drop: if session was active and has grace period, mark disconnected
         if let Some(ref s_id) = self.session_id
             && self.grace_ms > 0
@@ -706,6 +930,7 @@ impl ConnectionHandler {
             .take()
             .unwrap_or_else(|| mpsc::channel::<ServerPush>(1).1);
         let writer_subs = self.shared_subs.clone();
+        let writer_gates = self.work_sub_gates.clone();
 
         // Coalescing WebSocket writer task
         let writer_handle = spawn(async move {
@@ -736,19 +961,50 @@ impl ConnectionHandler {
                 };
                 match item {
                     OutboundWs::Control(Some(frame)) => {
+                        let gated = writer_gates.take_on_control_frame(&frame);
                         if let Some(msg) = encode_ws(frame, &mut encode_codec, &mut encode_buf)
                             && ws_sink.feed(msg).await.is_err()
                         {
                             break;
                         }
+                        if let Some((initial, live)) = gated {
+                            let mut feed_err = false;
+                            for df in initial.into_iter().chain(live) {
+                                if let Some(msg) = encode_ws(df, &mut encode_codec, &mut encode_buf)
+                                    && ws_sink.feed(msg).await.is_err()
+                                {
+                                    feed_err = true;
+                                    break;
+                                }
+                            }
+                            if feed_err {
+                                break;
+                            }
+                        }
                         for _ in 0..63 {
                             let Some(next) = control_rx.try_recv() else {
                                 break;
                             };
+                            let next_gated = writer_gates.take_on_control_frame(&next);
                             if let Some(msg) = encode_ws(next, &mut encode_codec, &mut encode_buf)
                                 && ws_sink.feed(msg).await.is_err()
                             {
                                 break;
+                            }
+                            if let Some((initial, live)) = next_gated {
+                                let mut feed_err = false;
+                                for df in initial.into_iter().chain(live) {
+                                    if let Some(msg) =
+                                        encode_ws(df, &mut encode_codec, &mut encode_buf)
+                                        && ws_sink.feed(msg).await.is_err()
+                                    {
+                                        feed_err = true;
+                                        break;
+                                    }
+                                }
+                                if feed_err {
+                                    break;
+                                }
                             }
                         }
                         if ws_sink.flush::<WsMessage>().await.is_err() {
@@ -763,10 +1019,21 @@ impl ConnectionHandler {
                         }
                         for _ in 0..63 {
                             if let Some(ctrl) = control_rx.try_recv() {
+                                let ctrl_gated = writer_gates.take_on_control_frame(&ctrl);
                                 if let Some(msg) =
                                     encode_ws(ctrl, &mut encode_codec, &mut encode_buf)
                                 {
                                     let _ = ws_sink.feed(msg).await;
+                                }
+                                if let Some((initial, live)) = ctrl_gated {
+                                    for df in initial.into_iter().chain(live) {
+                                        if let Some(msg) =
+                                            encode_ws(df, &mut encode_codec, &mut encode_buf)
+                                            && ws_sink.feed(msg).await.is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
                                 }
                                 break;
                             }
@@ -778,7 +1045,8 @@ impl ConnectionHandler {
                                     break;
                                 }
                             } else if let Some(push) = push_rx.try_recv() {
-                                if let Some(pf) = server_push_to_frame(push, &writer_subs)
+                                if let Some(pf) =
+                                    writer_gates.try_buffer_live_push(push, &writer_subs)
                                     && let Some(msg) =
                                         encode_ws(pf, &mut encode_codec, &mut encode_buf)
                                     && ws_sink.feed(msg).await.is_err()
@@ -795,7 +1063,7 @@ impl ConnectionHandler {
                     }
                     OutboundWs::Push(Some(push)) => {
                         let mut fed = false;
-                        if let Some(pf) = server_push_to_frame(push, &writer_subs)
+                        if let Some(pf) = writer_gates.try_buffer_live_push(push, &writer_subs)
                             && let Some(msg) = encode_ws(pf, &mut encode_codec, &mut encode_buf)
                         {
                             if ws_sink.feed(msg).await.is_err() {
@@ -805,16 +1073,29 @@ impl ConnectionHandler {
                         }
                         for _ in 0..63 {
                             if let Some(ctrl) = control_rx.try_recv() {
+                                let ctrl_gated = writer_gates.take_on_control_frame(&ctrl);
                                 if let Some(msg) =
                                     encode_ws(ctrl, &mut encode_codec, &mut encode_buf)
                                 {
                                     let _ = ws_sink.feed(msg).await;
                                     fed = true;
                                 }
+                                if let Some((initial, live)) = ctrl_gated {
+                                    for df in initial.into_iter().chain(live) {
+                                        if let Some(msg) =
+                                            encode_ws(df, &mut encode_codec, &mut encode_buf)
+                                            && ws_sink.feed(msg).await.is_err()
+                                        {
+                                            break;
+                                        }
+                                        fed = true;
+                                    }
+                                }
                                 break;
                             }
                             if let Some(next_push) = push_rx.try_recv() {
-                                if let Some(pf) = server_push_to_frame(next_push, &writer_subs)
+                                if let Some(pf) =
+                                    writer_gates.try_buffer_live_push(next_push, &writer_subs)
                                     && let Some(msg) =
                                         encode_ws(pf, &mut encode_codec, &mut encode_buf)
                                 {
@@ -843,11 +1124,24 @@ impl ConnectionHandler {
                     OutboundWs::Control(None) | OutboundWs::Data(None) | OutboundWs::Push(None) => {
                         let mut pending = false;
                         while let Some(f) = control_rx.try_recv() {
+                            let gated = writer_gates.take_on_control_frame(&f);
                             if let Some(msg) = encode_ws(f, &mut encode_codec, &mut encode_buf) {
                                 if ws_sink.feed(msg).await.is_err() {
                                     break;
                                 }
                                 pending = true;
+                            }
+                            if let Some((initial, live)) = gated {
+                                for df in initial.into_iter().chain(live) {
+                                    if let Some(msg) =
+                                        encode_ws(df, &mut encode_codec, &mut encode_buf)
+                                    {
+                                        if ws_sink.feed(msg).await.is_err() {
+                                            break;
+                                        }
+                                        pending = true;
+                                    }
+                                }
                             }
                         }
                         while let Some(f) = data_rx.try_recv() {
@@ -859,7 +1153,7 @@ impl ConnectionHandler {
                             }
                         }
                         while let Some(p) = push_rx.try_recv() {
-                            if let Some(pf) = server_push_to_frame(p, &writer_subs)
+                            if let Some(pf) = writer_gates.try_buffer_live_push(p, &writer_subs)
                                 && let Some(msg) = encode_ws(pf, &mut encode_codec, &mut encode_buf)
                             {
                                 if ws_sink.feed(msg).await.is_err() {
@@ -913,6 +1207,7 @@ impl ConnectionHandler {
         }
 
         self.cleanup_dispatcher();
+        self.unregister_work_queues_on_close().await;
 
         if let Some(ref s_id) = self.session_id
             && self.grace_ms > 0
@@ -999,6 +1294,7 @@ impl ConnectionHandler {
             StandardOpcode::Disconnect => {
                 self.drain_pipeline(pipe_tx).await;
                 self.cleanup_dispatcher();
+                self.subscribed_work_queues.clear();
                 if let Some(ref s_id) = self.session_id {
                     let now_ms = current_time_ms();
                     let cmd = MeshCommand::DisconnectSession {
@@ -1035,8 +1331,14 @@ impl ConnectionHandler {
             }
 
             StandardOpcode::Ack => {
-                self.handle_ack(correlation_id, &frame.payload, control_tx, pipe_tx)
-                    .await;
+                self.handle_ack(
+                    correlation_id,
+                    frame.flags,
+                    &frame.payload,
+                    control_tx,
+                    pipe_tx,
+                )
+                .await;
                 true
             }
 
@@ -1255,6 +1557,7 @@ impl ConnectionHandler {
 
         if self.session_id.is_some() {
             self.cleanup_dispatcher();
+            self.unregister_work_queues_on_close().await;
             self.ctx
                 .state_machine
                 .quotas()
@@ -1379,9 +1682,62 @@ impl ConnectionHandler {
                             }
                         }
 
-                        for wq in work_queues {
-                            self.register_work_queue_watcher(&wq, data_tx);
-                            acquire_work_queue_lease(&self.ctx, &session_id, &wq, data_tx).await;
+                        if !work_queues.is_empty() {
+                            self.ensure_session_dispatched();
+                            let is_standalone = self.is_standalone_cluster();
+                            for wq in work_queues {
+                                let is_mem = is_standalone
+                                    && {
+                                        let router = self.ctx.state_machine.router().read().await;
+                                        matches!(
+                                            router.get_queue(&wq),
+                                            Some(axon_engine::QueueInstance::SingleConsumer { processor, .. })
+                                                if processor.storage_tier() == StorageTier::Memory
+                                        )
+                                    };
+                                let assigned = if is_mem {
+                                    let router = self.ctx.state_machine.router().read().await;
+                                    router
+                                        .register_work_consumer_concurrent(
+                                            &wq,
+                                            &session_id,
+                                            DEFAULT_WORK_PREFETCH,
+                                            self.ctx.default_lease_timeout_ms,
+                                            now_ms,
+                                        )
+                                        .unwrap_or_default()
+                                } else {
+                                    let cmd = MeshCommand::RegisterWorkConsumer {
+                                        queue: wq.clone(),
+                                        consumer_id: session_id.clone(),
+                                        prefetch: DEFAULT_WORK_PREFETCH,
+                                        lease_timeout_ms: self.ctx.default_lease_timeout_ms,
+                                        now_ms,
+                                    };
+                                    match self
+                                        .ctx
+                                        .multi_raft
+                                        .write_or_forward_with_hint(cmd, Some(self.shard_hint))
+                                        .await
+                                    {
+                                        Ok(MeshResponse::WorkConsumerRegistered { assigned }) => {
+                                            assigned
+                                        }
+                                        _ => Vec::new(),
+                                    }
+                                };
+                                self.track_work_queue_subscription(&wq, is_mem);
+                                for item in assigned {
+                                    let deliver_payload =
+                                        encode_work_deliver(&wq, item.message_id, &item.payload);
+                                    let deliver_frame = StandardFrame::new(
+                                        StandardOpcode::Deliver,
+                                        0,
+                                        deliver_payload,
+                                    );
+                                    let _ = data_tx.send(AxonFrame::Standard(deliver_frame)).await;
+                                }
+                            }
                         }
                     }
 
@@ -1628,60 +1984,111 @@ impl ConnectionHandler {
                 }
             }
 
-            // Fast path: standalone MultiConsumer stream in PageCache or Memory tier (single pwrite batch, zero Raft F_FULLFSYNC)
-            if self.ctx.peers.is_empty() {
-                let is_direct_stream = {
+            // Fast path: standalone MultiConsumer stream (PageCache | Memory) or SingleConsumer WorkQueue (Memory)
+            if self.is_standalone_cluster() {
+                enum DirectBatchKind {
+                    None,
+                    Stream,
+                    WorkMemory,
+                }
+                let direct_kind = {
                     let router = self.ctx.state_machine.router().read().await;
-                    matches!(
-                        router.get_queue(&queue),
+                    match router.get_queue(&queue) {
                         Some(axon_engine::QueueInstance::MultiConsumer { processor, .. })
                             if matches!(
                                 processor.storage_tier(),
                                 StorageTier::PageCache | StorageTier::Memory
-                            )
-                    )
+                            ) =>
+                        {
+                            DirectBatchKind::Stream
+                        }
+                        Some(axon_engine::QueueInstance::SingleConsumer { processor, .. })
+                            if processor.storage_tier() == StorageTier::Memory =>
+                        {
+                            DirectBatchKind::WorkMemory
+                        }
+                        _ => DirectBatchKind::None,
+                    }
                 };
 
-                if is_direct_stream {
-                    let byte_items: Vec<Bytes> = items.into_iter().map(Bytes::from).collect();
-                    let direct_res = {
-                        let router = self.ctx.state_machine.router().read().await;
-                        router.publish_stream_batch_partition_concurrent(
-                            &queue, 0, byte_items, now_ms,
-                        )
-                    };
-                    let reply = match direct_res {
-                        Ok(offsets) => {
-                            let count = offsets.len();
-                            if count > 0 {
-                                self.ctx.state_machine.dispatcher().notify_queue_watchers(
-                                    &queue,
-                                    ServerPush::StreamAvailable {
-                                        queue: Arc::from(queue.as_str()),
-                                    },
-                                );
-                            }
-                            let resp_flags = FrameFlags {
-                                batch: true,
-                                ..Default::default()
-                            };
-                            AxonFrame::Standard(
-                                StandardFrame::new(
-                                    StandardOpcode::PubAck,
-                                    correlation_id,
-                                    encode_fast_batch_puback(count),
-                                )
-                                .with_flags(resp_flags),
+                match direct_kind {
+                    DirectBatchKind::Stream => {
+                        let byte_items: Vec<Bytes> = items.into_iter().map(Bytes::from).collect();
+                        let direct_res = {
+                            let router = self.ctx.state_machine.router().read().await;
+                            router.publish_stream_batch_partition_concurrent(
+                                &queue, 0, byte_items, now_ms,
                             )
-                        }
-                        Err(e) => AxonFrame::Standard(StandardFrame::new(
-                            StandardOpcode::Error,
-                            correlation_id,
-                            Bytes::from(e.to_string()),
-                        )),
-                    };
-                    self.send_reply(reply, control_tx, pipe_tx).await;
-                    return;
+                        };
+                        let reply = match direct_res {
+                            Ok(offsets) => {
+                                let count = offsets.len();
+                                if count > 0 {
+                                    self.ctx.state_machine.dispatcher().notify_queue_watchers(
+                                        &queue,
+                                        ServerPush::StreamAvailable {
+                                            queue: Arc::from(queue.as_str()),
+                                        },
+                                    );
+                                }
+                                let resp_flags = FrameFlags {
+                                    batch: true,
+                                    ..Default::default()
+                                };
+                                AxonFrame::Standard(
+                                    StandardFrame::new(
+                                        StandardOpcode::PubAck,
+                                        correlation_id,
+                                        encode_fast_batch_puback(count),
+                                    )
+                                    .with_flags(resp_flags),
+                                )
+                            }
+                            Err(e) => AxonFrame::Standard(StandardFrame::new(
+                                StandardOpcode::Error,
+                                correlation_id,
+                                Bytes::from(e.to_string()),
+                            )),
+                        };
+                        self.send_reply(reply, control_tx, pipe_tx).await;
+                        return;
+                    }
+                    DirectBatchKind::WorkMemory => {
+                        let byte_items: Vec<Bytes> = items.into_iter().map(Bytes::from).collect();
+                        let direct_res = {
+                            let router = self.ctx.state_machine.router().read().await;
+                            router.publish_work_queue_batch_and_assign_concurrent(
+                                &queue, byte_items, None, now_ms,
+                            )
+                        };
+                        let reply = match direct_res {
+                            Ok((count, assigned)) => {
+                                self.ctx
+                                    .state_machine
+                                    .dispatch_assigned_work(&queue, assigned);
+                                let resp_flags = FrameFlags {
+                                    batch: true,
+                                    ..Default::default()
+                                };
+                                AxonFrame::Standard(
+                                    StandardFrame::new(
+                                        StandardOpcode::PubAck,
+                                        correlation_id,
+                                        encode_fast_batch_puback(count as usize),
+                                    )
+                                    .with_flags(resp_flags),
+                                )
+                            }
+                            Err(e) => AxonFrame::Standard(StandardFrame::new(
+                                StandardOpcode::Error,
+                                correlation_id,
+                                Bytes::from(e.to_string()),
+                            )),
+                        };
+                        self.send_reply(reply, control_tx, pipe_tx).await;
+                        return;
+                    }
+                    DirectBatchKind::None => {}
                 }
             }
 
@@ -1841,75 +2248,141 @@ impl ConnectionHandler {
             data
         };
 
-        // Fast path: standalone MultiConsumer stream in PageCache or Memory tier (zero Raft F_FULLFSYNC)
-        if self.ctx.peers.is_empty() {
-            let is_direct_stream = {
+        // Fast path: standalone MultiConsumer stream (PageCache | Memory) or SingleConsumer WorkQueue (Memory)
+        if self.is_standalone_cluster() {
+            enum DirectSingleKind {
+                None,
+                Stream,
+                WorkMemory,
+            }
+            let direct_kind = {
                 let router = self.ctx.state_machine.router().read().await;
-                matches!(
-                    router.get_queue(&queue),
+                match router.get_queue(&queue) {
                     Some(axon_engine::QueueInstance::MultiConsumer { processor, .. })
                         if matches!(
                             processor.storage_tier(),
                             StorageTier::PageCache | StorageTier::Memory
-                        )
-                )
+                        ) =>
+                    {
+                        DirectSingleKind::Stream
+                    }
+                    Some(axon_engine::QueueInstance::SingleConsumer { processor, .. })
+                        if processor.storage_tier() == StorageTier::Memory =>
+                    {
+                        DirectSingleKind::WorkMemory
+                    }
+                    _ => DirectSingleKind::None,
+                }
             };
 
-            if is_direct_stream {
-                let payload_bytes = Bytes::from(data);
-                let direct_res = {
-                    let router = self.ctx.state_machine.router().read().await;
-                    if let Some(pid) = partition {
-                        router
-                            .publish_stream_partition_concurrent(
+            match direct_kind {
+                DirectSingleKind::Stream => {
+                    let payload_bytes = Bytes::from(data);
+                    let direct_res = {
+                        let router = self.ctx.state_machine.router().read().await;
+                        if let Some(pid) = partition {
+                            router
+                                .publish_stream_partition_concurrent(
+                                    &queue,
+                                    pid,
+                                    payload_bytes,
+                                    if topic.is_empty() { None } else { Some(topic) },
+                                    now_ms,
+                                )
+                                .map(|off| (pid, off))
+                        } else if !topic.is_empty() {
+                            router.publish_stream_keyed_concurrent(
                                 &queue,
-                                pid,
+                                &topic,
                                 payload_bytes,
-                                if topic.is_empty() { None } else { Some(topic) },
                                 now_ms,
                             )
-                            .map(|off| (pid, off))
-                    } else if !topic.is_empty() {
-                        router.publish_stream_keyed_concurrent(
+                        } else {
+                            router
+                                .publish_stream_partition_concurrent(
+                                    &queue,
+                                    0,
+                                    payload_bytes,
+                                    None,
+                                    now_ms,
+                                )
+                                .map(|off| (0usize, off))
+                        }
+                    };
+                    let reply = match direct_res {
+                        Ok((pid, offset)) => {
+                            self.ctx.state_machine.dispatcher().notify_queue_watchers(
+                                &queue,
+                                ServerPush::StreamAvailable {
+                                    queue: Arc::from(queue.as_str()),
+                                },
+                            );
+                            AxonFrame::Standard(StandardFrame::new(
+                                StandardOpcode::PubAck,
+                                correlation_id,
+                                encode_fast_puback(offset, pid, false),
+                            ))
+                        }
+                        Err(e) => AxonFrame::Standard(StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from(format!("Publish rejected: {}", e)),
+                        )),
+                    };
+                    self.send_reply(reply, control_tx, pipe_tx).await;
+                    return;
+                }
+                DirectSingleKind::WorkMemory => {
+                    let payload_bytes = Bytes::from(data);
+                    let direct_res = {
+                        let router = self.ctx.state_machine.router().read().await;
+                        router.publish_work_queue_and_assign_concurrent(
                             &queue,
-                            &topic,
                             payload_bytes,
+                            deliver_at_ms,
+                            job_id,
+                            priority,
+                            repeat_every_ms,
+                            Vec::new(),
                             now_ms,
                         )
-                    } else {
-                        router
-                            .publish_stream_partition_concurrent(
-                                &queue,
-                                0,
-                                payload_bytes,
-                                None,
-                                now_ms,
-                            )
-                            .map(|off| (0usize, off))
-                    }
-                };
-                let reply = match direct_res {
-                    Ok((pid, offset)) => {
-                        self.ctx.state_machine.dispatcher().notify_queue_watchers(
-                            &queue,
-                            ServerPush::StreamAvailable {
-                                queue: Arc::from(queue.as_str()),
-                            },
-                        );
-                        AxonFrame::Standard(StandardFrame::new(
-                            StandardOpcode::PubAck,
+                    };
+                    let reply = match direct_res {
+                        Ok((msg_id, deduplicated, assigned)) => {
+                            self.ctx
+                                .state_machine
+                                .dispatch_assigned_work(&queue, assigned);
+                            if !deduplicated
+                                && let Some(target_time) = deliver_at_ms
+                                && target_time > now_ms
+                            {
+                                let delay_dur = Duration::from_millis(
+                                    target_time.saturating_sub(now_ms).saturating_add(2),
+                                );
+                                let sm_clone = self.ctx.state_machine.clone();
+                                let q_name = queue.clone();
+                                spawn(async move {
+                                    sleep(delay_dur).await;
+                                    let promo_now = current_time_ms().max(target_time);
+                                    sm_clone.promote_delayed_memory(&q_name, promo_now).await;
+                                });
+                            }
+                            AxonFrame::Standard(StandardFrame::new(
+                                StandardOpcode::PubAck,
+                                correlation_id,
+                                encode_fast_puback(msg_id, 0, deduplicated),
+                            ))
+                        }
+                        Err(e) => AxonFrame::Standard(StandardFrame::new(
+                            StandardOpcode::Error,
                             correlation_id,
-                            encode_fast_puback(offset, pid, false),
-                        ))
-                    }
-                    Err(e) => AxonFrame::Standard(StandardFrame::new(
-                        StandardOpcode::Error,
-                        correlation_id,
-                        Bytes::from(format!("Publish rejected: {}", e)),
-                    )),
-                };
-                self.send_reply(reply, control_tx, pipe_tx).await;
-                return;
+                            Bytes::from(format!("Publish rejected: {}", e)),
+                        )),
+                    };
+                    self.send_reply(reply, control_tx, pipe_tx).await;
+                    return;
+                }
+                DirectSingleKind::None => {}
             }
         }
 
@@ -1954,7 +2427,7 @@ impl ConnectionHandler {
                 deliver_at_ms,
                 now_ms,
                 queue,
-                self.ctx.state_machine.dispatcher(),
+                &self.ctx.multi_raft,
                 write_res,
             ) {
                 let _ = control_tx.send(resp).await;
@@ -1979,7 +2452,7 @@ impl ConnectionHandler {
             return;
         }
 
-        let (raw_queue, pattern) = match parse_subscribe_payload(payload) {
+        let (raw_queue, pattern, raw_prefetch) = match parse_subscribe_payload(payload) {
             Some(res) => res,
             None => {
                 let err = StandardFrame::new(
@@ -2032,18 +2505,113 @@ impl ConnectionHandler {
 
         enum SubQueueKind {
             PubSub,
-            WorkQueue,
+            WorkQueue { is_standalone_mem: bool },
             Stream,
         }
 
+        let is_standalone = self.is_standalone_cluster();
         let queue_kind = {
             let router = self.ctx.state_machine.router().read().await;
             match router.get_queue(&queue) {
-                Some(axon_engine::QueueInstance::SingleConsumer { .. }) => SubQueueKind::WorkQueue,
+                Some(axon_engine::QueueInstance::SingleConsumer { processor, .. }) => {
+                    SubQueueKind::WorkQueue {
+                        is_standalone_mem: is_standalone
+                            && processor.storage_tier() == StorageTier::Memory,
+                    }
+                }
                 Some(axon_engine::QueueInstance::MultiConsumer { .. }) => SubQueueKind::Stream,
                 _ => SubQueueKind::PubSub,
             }
         };
+
+        if let SubQueueKind::WorkQueue { is_standalone_mem } = queue_kind {
+            let max_leases = self
+                .ctx
+                .state_machine
+                .quotas()
+                .read()
+                .await
+                .get_tenant_quotas(&self.authenticated_tenant)
+                .max_inflight_leases;
+            let effective_prefetch = if max_leases > 0 && max_leases < usize::MAX {
+                raw_prefetch.min(max_leases as u32).max(1)
+            } else {
+                raw_prefetch.max(1)
+            };
+
+            let Some(cid) = self.session_id.clone() else {
+                return;
+            };
+            self.ensure_session_dispatched();
+            self.work_sub_gates.begin_subscribe(correlation_id, &queue);
+
+            let now_ms = current_time_ms();
+            let reg_res = if is_standalone_mem {
+                let router = self.ctx.state_machine.router().read().await;
+                router
+                    .register_work_consumer_concurrent(
+                        &queue,
+                        &cid,
+                        effective_prefetch,
+                        self.ctx.default_lease_timeout_ms,
+                        now_ms,
+                    )
+                    .map_err(|e| e.to_string())
+            } else {
+                let cmd = MeshCommand::RegisterWorkConsumer {
+                    queue: queue.clone(),
+                    consumer_id: cid,
+                    prefetch: effective_prefetch,
+                    lease_timeout_ms: self.ctx.default_lease_timeout_ms,
+                    now_ms,
+                };
+                match self
+                    .ctx
+                    .multi_raft
+                    .write_or_forward_with_hint(cmd, Some(self.shard_hint))
+                    .await
+                {
+                    Ok(MeshResponse::WorkConsumerRegistered { assigned }) => Ok(assigned),
+                    Ok(MeshResponse::Error(err)) => Err(err),
+                    Err(err) => Err(format!("Raft subscribe error: {}", err)),
+                    _ => Ok(Vec::new()),
+                }
+            };
+
+            match reg_res {
+                Ok(assigned) => {
+                    self.track_work_queue_subscription(&queue, is_standalone_mem);
+                    let mut initial_frames = Vec::with_capacity(assigned.len());
+                    for item in assigned {
+                        let deliver_payload =
+                            encode_work_deliver(&queue, item.message_id, &item.payload);
+                        initial_frames.push(AxonFrame::Standard(StandardFrame::new(
+                            StandardOpcode::Deliver,
+                            0,
+                            deliver_payload,
+                        )));
+                    }
+                    self.work_sub_gates
+                        .finish_subscribe(correlation_id, initial_frames);
+                    let sub_ack = StandardFrame::new(
+                        StandardOpcode::SubAck,
+                        correlation_id,
+                        Bytes::from_static(br#"{"status":"ok"}"#),
+                    );
+                    let _ = control_tx.send(AxonFrame::Standard(sub_ack)).await;
+                }
+                Err(err_msg) => {
+                    self.work_sub_gates.abort_subscribe(correlation_id);
+                    let err = StandardFrame::new(
+                        StandardOpcode::Error,
+                        correlation_id,
+                        Bytes::from(err_msg),
+                    );
+                    let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                }
+            }
+            return;
+        }
 
         if matches!(queue_kind, SubQueueKind::PubSub) {
             {
@@ -2053,16 +2621,7 @@ impl ConnectionHandler {
                     guard.push(pair);
                 }
             }
-            if !self.session_registered
-                && let Some(ref s_id) = self.session_id
-            {
-                self.ctx.state_machine.dispatcher().register_session(
-                    s_id,
-                    self.conn_id,
-                    self.push_tx.clone(),
-                );
-                self.session_registered = true;
-            }
+            self.ensure_session_dispatched();
         }
 
         // Register in session registry and router via Raft
@@ -2087,54 +2646,43 @@ impl ConnectionHandler {
         );
         let _ = control_tx.send(AxonFrame::Standard(sub_ack)).await;
 
-        match queue_kind {
-            SubQueueKind::PubSub => {
-                // Read retained messages matching pattern (read lock only — MeshCommand::Subscribe already registered!)
-                let retained_list: Vec<(String, Bytes)> = {
-                    let router = self.ctx.state_machine.router().read().await;
-                    if let Some(axon_engine::QueueInstance::PubSub { processor, .. }) =
-                        router.get_queue(&queue)
-                    {
-                        processor
-                            .export_retained()
-                            .into_iter()
-                            .filter(|(top, _)| matches_topic(&pattern, top))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    }
-                };
-                for (top, val) in retained_list {
-                    let deliver_payload = encode_pubsub_deliver(&queue, &top, &val);
-                    let deliver_frame =
-                        StandardFrame::new(StandardOpcode::Deliver, 0, deliver_payload).with_flags(
-                            FrameFlags {
-                                retain: true,
-                                ..Default::default()
-                            },
-                        );
-                    let _ = data_tx.send(AxonFrame::Standard(deliver_frame)).await;
+        if matches!(queue_kind, SubQueueKind::PubSub) {
+            // Read retained messages matching pattern (read lock only — MeshCommand::Subscribe already registered!)
+            let retained_list: Vec<(String, Bytes)> = {
+                let router = self.ctx.state_machine.router().read().await;
+                if let Some(axon_engine::QueueInstance::PubSub { processor, .. }) =
+                    router.get_queue(&queue)
+                {
+                    processor
+                        .export_retained()
+                        .into_iter()
+                        .filter(|(top, _)| matches_topic(&pattern, top))
+                        .collect()
+                } else {
+                    Vec::new()
                 }
+            };
+            for (top, val) in retained_list {
+                let deliver_payload = encode_pubsub_deliver(&queue, &top, &val);
+                let deliver_frame = StandardFrame::new(StandardOpcode::Deliver, 0, deliver_payload)
+                    .with_flags(FrameFlags {
+                        retain: true,
+                        ..Default::default()
+                    });
+                let _ = data_tx.send(AxonFrame::Standard(deliver_frame)).await;
             }
-            SubQueueKind::WorkQueue => {
-                self.register_work_queue_watcher(&queue, data_tx);
-                if let Some(ref cid) = self.session_id {
-                    let cid_owned = cid.clone();
-                    acquire_work_queue_lease(&self.ctx, &cid_owned, &queue, data_tx).await;
-                }
-            }
-            SubQueueKind::Stream => {}
         }
     }
 
     async fn handle_ack(
         &mut self,
         correlation_id: u32,
+        flags: FrameFlags,
         payload: &[u8],
         control_tx: &mpsc::Sender<AxonFrame>,
         pipe_tx: Option<&mpsc::Sender<PipelineSlot>>,
     ) {
-        let (raw_queue, message_id) = match parse_ack_payload(payload) {
+        let (raw_queue, message_ids) = match parse_ack_payload(flags, payload) {
             Some(res) => res,
             None => {
                 let err = StandardFrame::new(
@@ -2186,27 +2734,57 @@ impl ConnectionHandler {
             .session_id
             .clone()
             .unwrap_or_else(|| "anon".to_string());
-        let cmd = MeshCommand::Ack {
-            queue,
-            message_id,
-            consumer_id,
-        };
+        let now_ms = current_time_ms();
+        let ack_count = message_ids.len().max(1) as i64;
 
         self.ctx
             .state_machine
             .quotas()
             .read()
             .await
-            .record_storage_delta(&self.authenticated_tenant, -512);
+            .record_storage_delta(&self.authenticated_tenant, -512 * ack_count);
+
+        if self.is_standalone_cluster() {
+            let is_mem = {
+                let router = self.ctx.state_machine.router().read().await;
+                matches!(
+                    router.get_queue(&queue),
+                    Some(axon_engine::QueueInstance::SingleConsumer { processor, .. })
+                        if processor.storage_tier() == StorageTier::Memory
+                )
+            };
+            if is_mem {
+                let res = {
+                    let router = self.ctx.state_machine.router().read().await;
+                    router.ack_work_batch_concurrent(&queue, &message_ids, &consumer_id, now_ms)
+                };
+                if let Ok((_acked, assigned)) = res {
+                    self.ctx
+                        .state_machine
+                        .dispatch_assigned_work(&queue, assigned);
+                }
+                let cmd_ack = StandardFrame::new(
+                    StandardOpcode::CmdAck,
+                    correlation_id,
+                    Bytes::from_static(br#"{"status":"ok"}"#),
+                );
+                self.send_reply(AxonFrame::Standard(cmd_ack), control_tx, pipe_tx)
+                    .await;
+                return;
+            }
+        }
 
         if let Some(ptx) = pipe_tx {
             let (tx, rx) = oneshot::channel();
             self.in_flight_pending
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if ptx.send(PipelineSlot::InFlight(rx)).await.is_ok() {
-                self.stage_raft_op(StagedRaftOp::Ack {
+                self.stage_raft_op(StagedRaftOp::AckWork {
                     correlation_id,
-                    cmd,
+                    queue,
+                    message_ids,
+                    consumer_id,
+                    now_ms,
                     tx,
                 });
             } else {
@@ -2214,6 +2792,12 @@ impl ConnectionHandler {
                     .fetch_sub(1, std::sync::atomic::Ordering::Release);
             }
         } else {
+            let cmd = MeshCommand::AckWork {
+                queue,
+                message_ids,
+                consumer_id,
+                now_ms,
+            };
             let _ = self
                 .ctx
                 .multi_raft
@@ -2283,36 +2867,78 @@ impl ConnectionHandler {
             .clone()
             .unwrap_or_else(|| "anon".to_string());
         let now_ms = current_time_ms();
-        let cmd = MeshCommand::Nack {
-            queue: queue.clone(),
-            message_id,
-            consumer_id,
-            max_retries,
-            backoff_delay_ms: backoff_ms,
-            now_ms,
+        let is_standalone_mem = self.is_standalone_cluster() && {
+            let router = self.ctx.state_machine.router().read().await;
+            matches!(
+                router.get_queue(&queue),
+                Some(axon_engine::QueueInstance::SingleConsumer { processor, .. })
+                    if processor.storage_tier() == StorageTier::Memory
+            )
         };
 
-        let _ = self
-            .ctx
-            .multi_raft
-            .write_or_forward_with_hint(cmd, Some(self.shard_hint))
-            .await;
+        if is_standalone_mem {
+            let res = {
+                let router = self.ctx.state_machine.router().read().await;
+                router.nack_work_and_assign_concurrent(
+                    &queue,
+                    message_id,
+                    &consumer_id,
+                    max_retries,
+                    backoff_ms,
+                    now_ms,
+                )
+            };
+            if let Ok((_outcome, assigned)) = res {
+                self.ctx
+                    .state_machine
+                    .dispatch_queue_assigned_work(assigned);
+            }
+        } else {
+            let cmd = MeshCommand::Nack {
+                queue: queue.clone(),
+                message_id,
+                consumer_id,
+                max_retries,
+                backoff_delay_ms: backoff_ms,
+                now_ms,
+            };
+            let _ = self
+                .ctx
+                .multi_raft
+                .write_or_forward_with_hint(cmd, Some(self.shard_hint))
+                .await;
+        }
 
         if let Some(delay) = backoff_ms
             && delay > 0
         {
-            let delay_dur = Duration::from_millis(delay);
-            let dispatcher = self.ctx.state_machine.dispatcher().clone();
+            let target_time = now_ms.saturating_add(delay);
+            let delay_dur = Duration::from_millis(delay.saturating_add(2));
             let q_name = queue;
-            spawn(async move {
-                sleep(delay_dur).await;
-                dispatcher.notify_queue_watchers(
-                    &q_name,
-                    ServerPush::WorkQueueAvailable {
-                        queue: Arc::from(q_name.as_str()),
-                    },
-                );
-            });
+            if is_standalone_mem {
+                let sm_clone = self.ctx.state_machine.clone();
+                spawn(async move {
+                    sleep(delay_dur).await;
+                    let promo_now = current_time_ms().max(target_time);
+                    sm_clone.promote_delayed_memory(&q_name, promo_now).await;
+                });
+            } else {
+                let mr_clone = self.ctx.multi_raft.clone();
+                let shard_hint = self.shard_hint;
+                spawn(async move {
+                    sleep(delay_dur).await;
+                    let promo_now = current_time_ms().max(target_time);
+                    let _ = mr_clone
+                        .write_or_forward_with_hint(
+                            MeshCommand::PromoteDelayed {
+                                queue: q_name,
+                                now_ms: promo_now,
+                            },
+                            Some(shard_hint),
+                        )
+                        .await;
+                });
+            }
         }
 
         let cmd_ack = StandardFrame::new(
@@ -2349,19 +2975,42 @@ impl ConnectionHandler {
             .clone()
             .unwrap_or_else(|| "anon".to_string());
 
-        let cmd = MeshCommand::JobProgress {
-            queue,
-            message_id,
-            consumer_id,
-            progress,
-            data,
+        let is_standalone_mem = self.is_standalone_cluster() && {
+            let router = self.ctx.state_machine.router().read().await;
+            matches!(
+                router.get_queue(&queue),
+                Some(axon_engine::QueueInstance::SingleConsumer { processor, .. })
+                    if processor.storage_tier() == StorageTier::Memory
+            )
         };
 
-        let _ = self
-            .ctx
-            .multi_raft
-            .write_or_forward_with_hint(cmd, Some(self.shard_hint))
-            .await;
+        if is_standalone_mem {
+            let now_ms = current_time_ms();
+            let router = self.ctx.state_machine.router().read().await;
+            let _ = router.update_work_progress_concurrent(
+                &queue,
+                message_id,
+                &consumer_id,
+                progress,
+                data.map(Bytes::from),
+                None,
+                now_ms,
+            );
+        } else {
+            let cmd = MeshCommand::JobProgress {
+                queue,
+                message_id,
+                consumer_id,
+                progress,
+                data,
+            };
+
+            let _ = self
+                .ctx
+                .multi_raft
+                .write_or_forward_with_hint(cmd, Some(self.shard_hint))
+                .await;
+        }
 
         let cmd_ack = StandardFrame::new(
             StandardOpcode::CmdAck,
@@ -3061,36 +3710,6 @@ fn server_push_to_frame(
     }
 }
 
-async fn acquire_work_queue_lease(
-    ctx: &ConnectionContext,
-    consumer_id: &str,
-    queue: &str,
-    data_tx: &mpsc::Sender<AxonFrame>,
-) {
-    let now_ms = current_time_ms();
-    let cmd = MeshCommand::AcquireLease {
-        queue: queue.to_string(),
-        consumer_id: consumer_id.to_string(),
-        now_ms,
-        lease_timeout_ms: ctx.default_lease_timeout_ms,
-    };
-
-    let lease_res = ctx.multi_raft.write_or_forward(cmd).await;
-    if let Ok(MeshResponse::LeaseAcquired {
-        message_id,
-        payload,
-        attempts: _,
-        ..
-    }) = lease_res
-    {
-        let deliver_payload = encode_work_deliver(queue, message_id, &payload);
-        let deliver_frame = StandardFrame::new(StandardOpcode::Deliver, 0, deliver_payload);
-        let _ = data_tx.send(AxonFrame::Standard(deliver_frame)).await;
-    } else {
-        log::debug!("acquire_work_queue_lease result: {:?}", lease_res);
-    }
-}
-
 fn build_publish_batch_response_frame(
     correlation_id: u32,
     write_res: Result<MeshResponse, String>,
@@ -3128,7 +3747,7 @@ fn build_publish_response_frame(
     deliver_at_ms: Option<u64>,
     now_ms: u64,
     queue: String,
-    dispatcher: &Arc<axon_mesh::dispatch::SessionDispatcher>,
+    multi_raft: &Arc<MultiRaftNode>,
     write_res: Result<MeshResponse, String>,
 ) -> Option<AxonFrame> {
     match write_res {
@@ -3137,20 +3756,23 @@ fn build_publish_response_frame(
             deduplicated,
             partition,
         }) => {
-            if let Some(target_time) = deliver_at_ms
+            if !deduplicated
+                && let Some(target_time) = deliver_at_ms
                 && target_time > now_ms
             {
-                let delay_dur = Duration::from_millis(target_time.saturating_sub(now_ms));
-                let disp_clone = Arc::clone(dispatcher);
+                let delay_dur =
+                    Duration::from_millis(target_time.saturating_sub(now_ms).saturating_add(2));
+                let mr_clone = Arc::clone(multi_raft);
                 let q_name = queue;
                 spawn(async move {
                     sleep(delay_dur).await;
-                    disp_clone.notify_queue_watchers(
-                        &q_name,
-                        ServerPush::WorkQueueAvailable {
-                            queue: Arc::from(q_name.as_str()),
-                        },
-                    );
+                    let promo_now = current_time_ms().max(target_time);
+                    let _ = mr_clone
+                        .write_or_forward(MeshCommand::PromoteDelayed {
+                            queue: q_name,
+                            now_ms: promo_now,
+                        })
+                        .await;
                 });
             }
 
@@ -3436,26 +4058,36 @@ fn parse_publish_batch_payload(payload: &[u8]) -> Option<(String, String, Vec<Ve
     None
 }
 
-fn parse_subscribe_payload(payload: &[u8]) -> Option<(String, String)> {
+fn parse_subscribe_payload(payload: &[u8]) -> Option<(String, String, u32)> {
     if payload.starts_with(b"{")
         && let Ok(val) = json::from_slice::<json::Value>(payload)
         && let Some(queue) = val["queue"].as_str()
     {
         let pattern = val["pattern"].as_str().unwrap_or_default().to_string();
-        return Some((queue.to_string(), pattern));
+        let prefetch = val["prefetch"]
+            .as_u64()
+            .map(|n| (n as u32).clamp(1, MAX_WORK_PREFETCH))
+            .unwrap_or(DEFAULT_WORK_PREFETCH);
+        return Some((queue.to_string(), pattern, prefetch));
     }
 
-    // Binary format: [queue_len: u16 BE][queue][pattern_len: u16 BE][pattern]
+    // Binary format: [queue_len: u16 BE][queue][pattern_len: u16 BE][pattern][optional prefetch: u32 BE]
     if payload.len() >= 4 {
         let q_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
         if payload.len() >= 2 + q_len + 2 {
             let queue = std::str::from_utf8(&payload[2..2 + q_len]).ok()?;
             let p_start = 2 + q_len;
             let p_len = u16::from_be_bytes([payload[p_start], payload[p_start + 1]]) as usize;
-            if payload.len() >= p_start + 2 + p_len {
-                let pattern =
-                    std::str::from_utf8(&payload[p_start + 2..p_start + 2 + p_len]).ok()?;
-                return Some((queue.to_string(), pattern.to_string()));
+            let end_pat = p_start + 2 + p_len;
+            if payload.len() >= end_pat {
+                let pattern = std::str::from_utf8(&payload[p_start + 2..end_pat]).ok()?;
+                let prefetch = if payload.len() >= end_pat + 4 {
+                    u32::from_be_bytes(payload[end_pat..end_pat + 4].try_into().ok()?)
+                        .clamp(1, MAX_WORK_PREFETCH)
+                } else {
+                    DEFAULT_WORK_PREFETCH
+                };
+                return Some((queue.to_string(), pattern.to_string(), prefetch));
             }
         }
     }
@@ -3472,26 +4104,59 @@ fn parse_subscribe_payload(payload: &[u8]) -> Option<(String, String)> {
     } else {
         String::new()
     };
-    Some((q, pat))
+    Some((q, pat, DEFAULT_WORK_PREFETCH))
 }
 
-fn parse_ack_payload(payload: &[u8]) -> Option<(String, u64)> {
+fn parse_ack_payload(flags: FrameFlags, payload: &[u8]) -> Option<(String, Vec<u64>)> {
     if payload.starts_with(b"{")
         && let Ok(val) = json::from_slice::<json::Value>(payload)
         && let Some(queue) = val["queue"].as_str()
-        && let Some(message_id) = val["message_id"].as_u64()
     {
-        return Some((queue.to_string(), message_id));
+        if let Some(arr) = val["message_ids"].as_array() {
+            let ids: Vec<u64> = arr.iter().filter_map(|v| v.as_u64()).collect();
+            if !ids.is_empty() {
+                return Some((queue.to_string(), ids));
+            }
+        }
+        if let Some(message_id) = val["message_id"].as_u64() {
+            return Some((queue.to_string(), vec![message_id]));
+        }
+        return None;
     }
 
-    // Binary format: [queue_len: u16 BE][queue][message_id: u64 BE]
+    // Batch binary format (flags.batch == true): [queue_len: u16 BE][queue][count: u32 BE][message_id: u64 BE]*
+    if flags.batch {
+        if payload.len() < 6 {
+            return None;
+        }
+        let q_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+        if payload.len() < 2 + q_len + 4 {
+            return None;
+        }
+        let queue = std::str::from_utf8(&payload[2..2 + q_len]).ok()?;
+        let c_start = 2 + q_len;
+        let count = u32::from_be_bytes(payload[c_start..c_start + 4].try_into().ok()?) as usize;
+        let ids_start = c_start + 4;
+        if count == 0 || payload.len() < ids_start + count.saturating_mul(8) {
+            return None;
+        }
+        let mut ids = Vec::with_capacity(count.min(65_536));
+        for i in 0..count {
+            let off = ids_start + i * 8;
+            let id = u64::from_be_bytes(payload[off..off + 8].try_into().ok()?);
+            ids.push(id);
+        }
+        return Some((queue.to_string(), ids));
+    }
+
+    // Single binary format: [queue_len: u16 BE][queue][message_id: u64 BE]
     if payload.len() >= 10 {
         let q_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
         if payload.len() >= 2 + q_len + 8 {
             let queue = std::str::from_utf8(&payload[2..2 + q_len]).ok()?;
             let m_start = 2 + q_len;
             let msg_id = u64::from_be_bytes(payload[m_start..m_start + 8].try_into().ok()?);
-            return Some((queue.to_string(), msg_id));
+            return Some((queue.to_string(), vec![msg_id]));
         }
     }
 

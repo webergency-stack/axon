@@ -1,7 +1,7 @@
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use webergency_stack_core::rt::AsyncRwLock as RwLock;
 
 use axon_protocol::bytes::Bytes;
@@ -17,9 +17,10 @@ use webergency_stack_core::consensus::{
 
 use axon_engine::processor::pubsub::OverflowPolicy;
 use axon_engine::{
-    AclEngine, AclRule, AclSnapshot, AxonApiKeyEntry, AxonUserEntry, NackOutcome, Permission,
-    QueueConfig, QueueRouter, QueueRouterError, QueueRouterSnapshot, QueueType, QuotaManager,
-    QuotaSnapshot, SessionRegistry, SessionRegistrySnapshot, SessionState, StorageTier,
+    AclEngine, AclRule, AclSnapshot, AssignedWorkItem, AxonApiKeyEntry, AxonUserEntry, Permission,
+    QueueAssignedWorkItem, QueueConfig, QueueRouter, QueueRouterError, QueueRouterSnapshot,
+    QueueType, QuotaManager, QuotaSnapshot, SessionRegistry, SessionRegistrySnapshot, SessionState,
+    StorageTier,
 };
 
 use crate::dispatch::{ServerPush, SessionDispatcher};
@@ -266,6 +267,7 @@ pub struct AxonStateMachine {
     quotas: Arc<RwLock<QuotaManager>>,
     dispatcher: Arc<SessionDispatcher>,
     disconnected_grace_flag: Arc<AtomicBool>,
+    last_observed_now_ms: Arc<AtomicU64>,
     last_applied_log: Arc<RwLock<Option<LogId<u64>>>>,
     last_membership: Arc<RwLock<StoredMembership<u64, BasicNode>>>,
     current_snapshot: Arc<RwLock<Option<Snapshot<MeshTypeConfig>>>>,
@@ -308,6 +310,7 @@ impl AxonStateMachine {
             quotas,
             dispatcher: Arc::new(SessionDispatcher::new()),
             disconnected_grace_flag: Arc::new(AtomicBool::new(false)),
+            last_observed_now_ms: Arc::new(AtomicU64::new(0)),
             last_applied_log: Arc::new(RwLock::new(None)),
             last_membership: Arc::new(RwLock::new(StoredMembership::default())),
             current_snapshot: Arc::new(RwLock::new(None)),
@@ -343,6 +346,7 @@ impl AxonStateMachine {
             quotas: self.quotas.clone(),
             dispatcher: self.dispatcher.clone(),
             disconnected_grace_flag: self.disconnected_grace_flag.clone(),
+            last_observed_now_ms: self.last_observed_now_ms.clone(),
             last_applied_log: Arc::new(RwLock::new(None)),
             last_membership: Arc::new(RwLock::new(StoredMembership::default())),
             current_snapshot: Arc::new(RwLock::new(None)),
@@ -376,6 +380,68 @@ impl AxonStateMachine {
     #[inline]
     pub fn has_disconnected_grace_sessions(&self) -> bool {
         self.disconnected_grace_flag.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn observe_now_ms(&self, now_ms: u64) {
+        if now_ms > 0 {
+            self.last_observed_now_ms
+                .fetch_max(now_ms, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn observed_now_ms(&self) -> u64 {
+        self.last_observed_now_ms.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn dispatch_assigned_work(&self, queue: &str, assigned: Vec<AssignedWorkItem>) {
+        if assigned.is_empty() {
+            return;
+        }
+        let q_arc: Arc<str> = Arc::from(queue);
+        for item in assigned {
+            self.dispatcher.deliver_to_session(
+                &item.consumer_id,
+                ServerPush::WorkQueueDeliver {
+                    queue: Arc::clone(&q_arc),
+                    message_id: item.message_id,
+                    payload: item.payload,
+                    attempts: item.attempts,
+                },
+            );
+        }
+    }
+
+    #[inline]
+    pub fn dispatch_queue_assigned_work(&self, assigned: Vec<QueueAssignedWorkItem>) {
+        if assigned.is_empty() {
+            return;
+        }
+        for item in assigned {
+            self.dispatcher.deliver_to_session(
+                &item.assignment.consumer_id,
+                ServerPush::WorkQueueDeliver {
+                    queue: Arc::from(item.queue.as_str()),
+                    message_id: item.assignment.message_id,
+                    payload: item.assignment.payload,
+                    attempts: item.assignment.attempts,
+                },
+            );
+        }
+    }
+
+    /// Standalone `StorageTier::Memory` delayed/backoff promotion helper.
+    pub async fn promote_delayed_memory(&self, queue: &str, now_ms: u64) {
+        self.observe_now_ms(now_ms);
+        let res = {
+            let router = self.router.read().await;
+            router.promote_delayed_and_assign_concurrent(queue, now_ms)
+        };
+        if let Ok((_promoted, assigned)) = res {
+            self.dispatch_assigned_work(queue, assigned);
+        }
     }
 
     /// Delivers an ephemeral `!retain` PubSub message received from a cluster peer node
@@ -727,8 +793,9 @@ impl AxonStateMachine {
                 repeat_every_ms,
                 now_ms,
             } => {
+                self.observe_now_ms(now_ms);
                 let payload = Bytes::from(payload);
-                // Fast concurrent read-lock path for MultiConsumer streams and unbounded !retain PubSub
+                // Fast concurrent read-lock path for MultiConsumer streams, SingleConsumer work queues, and unbounded !retain PubSub
                 {
                     let router = self.router.read().await;
                     match router.get_queue(&queue) {
@@ -766,6 +833,30 @@ impl AxonStateMachine {
                                         offset,
                                         deduplicated: false,
                                         partition: pid,
+                                    }
+                                }
+                                Err(e) => MeshResponse::Error(e.to_string()),
+                            };
+                        }
+                        Some(q) if q.config().queue_type == QueueType::SingleConsumer => {
+                            let res = router.publish_work_queue_and_assign_concurrent(
+                                &queue,
+                                payload,
+                                deliver_at_ms,
+                                job_id,
+                                priority,
+                                repeat_every_ms,
+                                vec![],
+                                now_ms,
+                            );
+                            drop(router);
+                            return match res {
+                                Ok((msg_id, deduplicated, assigned)) => {
+                                    self.dispatch_assigned_work(&queue, assigned);
+                                    MeshResponse::Published {
+                                        offset: msg_id,
+                                        deduplicated,
+                                        partition: 0,
                                     }
                                 }
                                 Err(e) => MeshResponse::Error(e.to_string()),
@@ -834,7 +925,7 @@ impl AxonStateMachine {
                             }
                         }
                         QueueType::SingleConsumer => {
-                            let res = router.publish_work_queue_advanced(
+                            let res = router.publish_work_queue_and_assign_concurrent(
                                 &queue,
                                 payload,
                                 deliver_at_ms,
@@ -846,18 +937,8 @@ impl AxonStateMachine {
                             );
                             drop(router);
                             match res {
-                                Ok((msg_id, deduplicated)) => {
-                                    if msg_id != u64::MAX
-                                        && !deduplicated
-                                        && deliver_at_ms.is_none_or(|d| d <= now_ms)
-                                    {
-                                        self.dispatcher.notify_queue_watchers(
-                                            &queue,
-                                            ServerPush::WorkQueueAvailable {
-                                                queue: Arc::from(queue.as_str()),
-                                            },
-                                        );
-                                    }
+                                Ok((msg_id, deduplicated, assigned)) => {
+                                    self.dispatch_assigned_work(&queue, assigned);
                                     MeshResponse::Published {
                                         offset: msg_id,
                                         deduplicated,
@@ -919,6 +1000,7 @@ impl AxonStateMachine {
                 deliver_at_ms,
                 now_ms,
             } => {
+                self.observe_now_ms(now_ms);
                 {
                     let router = self.router.read().await;
                     match router.get_queue(&queue) {
@@ -940,6 +1022,25 @@ impl AxonStateMachine {
                             }
                             return MeshResponse::BatchPublished {
                                 count: published_count,
+                            };
+                        }
+                        Some(q) if q.queue_type() == QueueType::SingleConsumer => {
+                            let byte_payloads = payloads.into_iter().map(Bytes::from).collect();
+                            let res = router.publish_work_queue_batch_and_assign_concurrent(
+                                &queue,
+                                byte_payloads,
+                                deliver_at_ms,
+                                now_ms,
+                            );
+                            drop(router);
+                            return match res {
+                                Ok((published_count, assigned)) => {
+                                    self.dispatch_assigned_work(&queue, assigned);
+                                    MeshResponse::BatchPublished {
+                                        count: published_count,
+                                    }
+                                }
+                                Err(e) => MeshResponse::Error(e.to_string()),
                             };
                         }
                         _ => {}
@@ -1001,31 +1102,17 @@ impl AxonStateMachine {
                             }
                         }
                         QueueType::SingleConsumer => {
-                            for payload in payloads {
-                                match router.publish_work_queue_with_options(
-                                    &queue,
-                                    Bytes::from(payload),
-                                    deliver_at_ms,
-                                    None,
-                                    None,
-                                    now_ms,
-                                ) {
-                                    Ok((msg_id, _)) => {
-                                        if msg_id != u64::MAX {
-                                            published_count += 1;
-                                        }
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
+                            let byte_payloads = payloads.into_iter().map(Bytes::from).collect();
+                            let res = router.publish_work_queue_batch_and_assign_concurrent(
+                                &queue,
+                                byte_payloads,
+                                deliver_at_ms,
+                                now_ms,
+                            );
                             drop(router);
-                            if published_count > 0 && deliver_at_ms.is_none_or(|d| d <= now_ms) {
-                                self.dispatcher.notify_queue_watchers(
-                                    &queue,
-                                    ServerPush::WorkQueueAvailable {
-                                        queue: Arc::from(queue.as_str()),
-                                    },
-                                );
+                            if let Ok((count, assigned)) = res {
+                                published_count = count;
+                                self.dispatch_assigned_work(&queue, assigned);
                             }
                         }
                         QueueType::MultiConsumer => {
@@ -1083,6 +1170,7 @@ impl AxonStateMachine {
                 {
                     let mut router = self.router.write().await;
                     let _ = router.unsubscribe_pubsub(&queue, &session_id, raw_pattern);
+                    let _ = router.unregister_work_consumer_concurrent(&queue, &session_id);
                 }
                 {
                     let mut sessions = self.sessions.write().await;
@@ -1098,6 +1186,7 @@ impl AxonStateMachine {
                 now_ms,
                 lease_timeout_ms,
             } => {
+                self.observe_now_ms(now_ms);
                 let mut router = self.router.write().await;
                 match router.acquire_lease(&queue, &consumer_id, now_ms, lease_timeout_ms) {
                     Ok(Some(item)) => MeshResponse::LeaseAcquired {
@@ -1111,30 +1200,82 @@ impl AxonStateMachine {
                 }
             }
 
+            MeshCommand::RegisterWorkConsumer {
+                queue,
+                consumer_id,
+                prefetch,
+                lease_timeout_ms,
+                now_ms,
+            } => {
+                self.observe_now_ms(now_ms);
+                let res = {
+                    let router = self.router.read().await;
+                    router.register_work_consumer_concurrent(
+                        &queue,
+                        &consumer_id,
+                        prefetch,
+                        lease_timeout_ms,
+                        now_ms,
+                    )
+                };
+                match res {
+                    Ok(assigned) => {
+                        let full_sub = format!("{}:", queue);
+                        let mut sessions = self.sessions.write().await;
+                        sessions.add_subscription(&consumer_id, &full_sub);
+                        MeshResponse::WorkConsumerRegistered { assigned }
+                    }
+                    Err(e) => MeshResponse::Error(e.to_string()),
+                }
+            }
+
+            MeshCommand::UnregisterWorkConsumer { queue, consumer_id } => {
+                let router = self.router.read().await;
+                let _ = router.unregister_work_consumer_concurrent(&queue, &consumer_id);
+                MeshResponse::Ok
+            }
+
             MeshCommand::Ack {
                 queue,
                 message_id,
                 consumer_id,
             } => {
-                let has_ready = {
-                    let mut router = self.router.write().await;
-                    let acked = router
-                        .ack(&queue, message_id, &consumer_id)
-                        .unwrap_or(false);
-                    acked
-                        && matches!(
-                            router.get_queue(&queue),
-                            Some(axon_engine::QueueInstance::SingleConsumer { processor, .. })
-                                if processor.ready_len() > 0
-                        )
+                let now_ms = self.observed_now_ms();
+                let res = {
+                    let router = self.router.read().await;
+                    router.ack_work_and_assign_concurrent(&queue, message_id, &consumer_id, now_ms)
                 };
-                if has_ready {
-                    self.dispatcher.notify_queue_watchers(
-                        &queue,
-                        ServerPush::WorkQueueAvailable {
-                            queue: Arc::from(queue.as_str()),
-                        },
-                    );
+                if let Ok((_acked, assigned)) = res {
+                    self.dispatch_assigned_work(&queue, assigned);
+                }
+                MeshResponse::Ok
+            }
+
+            MeshCommand::AckWork {
+                queue,
+                message_ids,
+                consumer_id,
+                now_ms,
+            } => {
+                self.observe_now_ms(now_ms);
+                let res = {
+                    let router = self.router.read().await;
+                    router.ack_work_batch_concurrent(&queue, &message_ids, &consumer_id, now_ms)
+                };
+                if let Ok((_acked, assigned)) = res {
+                    self.dispatch_assigned_work(&queue, assigned);
+                }
+                MeshResponse::Ok
+            }
+
+            MeshCommand::PromoteDelayed { queue, now_ms } => {
+                self.observe_now_ms(now_ms);
+                let res = {
+                    let router = self.router.read().await;
+                    router.promote_delayed_and_assign_concurrent(&queue, now_ms)
+                };
+                if let Ok((_promoted, assigned)) = res {
+                    self.dispatch_assigned_work(&queue, assigned);
                 }
                 MeshResponse::Ok
             }
@@ -1147,44 +1288,20 @@ impl AxonStateMachine {
                 backoff_delay_ms,
                 now_ms,
             } => {
-                let (outcome, dlq_target) = {
-                    let mut router = self.router.write().await;
-                    let dlq = router
-                        .get_queue(&queue)
-                        .and_then(|q| q.config().dlq.clone());
-                    let res = router
-                        .nack_with_backoff(
-                            &queue,
-                            message_id,
-                            &consumer_id,
-                            max_retries,
-                            backoff_delay_ms,
-                            now_ms,
-                        )
-                        .ok()
-                        .flatten();
-                    (res, dlq)
+                self.observe_now_ms(now_ms);
+                let res = {
+                    let router = self.router.read().await;
+                    router.nack_work_and_assign_concurrent(
+                        &queue,
+                        message_id,
+                        &consumer_id,
+                        max_retries,
+                        backoff_delay_ms,
+                        now_ms,
+                    )
                 };
-                match outcome {
-                    Some(NackOutcome::Requeued) if backoff_delay_ms.is_none_or(|d| d == 0) => {
-                        self.dispatcher.notify_queue_watchers(
-                            &queue,
-                            ServerPush::WorkQueueAvailable {
-                                queue: Arc::from(queue.as_str()),
-                            },
-                        );
-                    }
-                    Some(NackOutcome::DeadLetter(_)) => {
-                        if let Some(dlq_name) = dlq_target {
-                            self.dispatcher.notify_queue_watchers(
-                                &dlq_name,
-                                ServerPush::WorkQueueAvailable {
-                                    queue: Arc::from(dlq_name.as_str()),
-                                },
-                            );
-                        }
-                    }
-                    _ => {}
+                if let Ok((_outcome, assigned)) = res {
+                    self.dispatch_queue_assigned_work(assigned);
                 }
                 MeshResponse::Ok
             }
@@ -1196,13 +1313,16 @@ impl AxonStateMachine {
                 progress,
                 data,
             } => {
-                let mut router = self.router.write().await;
-                let _ = router.update_progress(
+                let now_ms = self.observed_now_ms();
+                let router = self.router.read().await;
+                let _ = router.update_work_progress_concurrent(
                     &queue,
                     message_id,
                     &consumer_id,
                     progress,
                     data.map(Bytes::from),
+                    None,
+                    now_ms,
                 );
                 MeshResponse::Ok
             }
@@ -1239,6 +1359,11 @@ impl AxonStateMachine {
             }
 
             MeshCommand::DisconnectSession { session_id, now_ms } => {
+                self.observe_now_ms(now_ms);
+                {
+                    let router = self.router.read().await;
+                    let _ = router.unregister_work_consumer_all(&session_id);
+                }
                 let mut sessions = self.sessions.write().await;
                 let _ = sessions.disconnect_session(&session_id, now_ms);
                 self.disconnected_grace_flag.store(
@@ -1253,6 +1378,7 @@ impl AxonStateMachine {
                 resume_token,
                 now_ms,
             } => {
+                self.observe_now_ms(now_ms);
                 let mut sessions = self.sessions.write().await;
                 let res = sessions.resume_session(&session_id, &resume_token, now_ms);
                 self.disconnected_grace_flag.store(
@@ -1271,6 +1397,7 @@ impl AxonStateMachine {
             }
 
             MeshCommand::ExpireSession { now_ms } => {
+                self.observe_now_ms(now_ms);
                 let expired_subs: Vec<(String, Vec<String>)> = {
                     let mut sessions = self.sessions.write().await;
                     let expired_ids = sessions.expire_sessions(now_ms);
@@ -1290,6 +1417,7 @@ impl AxonStateMachine {
                 if !expired_subs.is_empty() {
                     let mut router = self.router.write().await;
                     for (sid, subs) in expired_subs {
+                        let _ = router.unregister_work_consumer_all(&sid);
                         for sub in subs {
                             if let Some((q, pat)) = sub.split_once(':') {
                                 let _ = router.unsubscribe_pubsub(q, &sid, pat);
@@ -1305,45 +1433,13 @@ impl AxonStateMachine {
                 now_ms,
                 max_retries,
             } => {
-                let mut any_requeued = false;
-                let mut dlq_notified: Option<String> = None;
-                {
-                    let mut router = self.router.write().await;
-                    if let Some(axon_engine::QueueInstance::SingleConsumer { config, processor }) =
-                        router.get_queue_mut(&queue)
-                    {
-                        let dlq_target = config.dlq.clone();
-                        let outcomes = processor.expire_leases(now_ms, max_retries);
-                        for (_id, outcome) in outcomes {
-                            match outcome {
-                                axon_engine::LeaseExpiryOutcome::Requeued => {
-                                    any_requeued = true;
-                                }
-                                axon_engine::LeaseExpiryOutcome::DeadLetter(item) => {
-                                    if let Some(ref dlq_name) = dlq_target {
-                                        let _ = router.publish_work_queue(dlq_name, item.payload);
-                                        dlq_notified = Some(dlq_name.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if any_requeued {
-                    self.dispatcher.notify_queue_watchers(
-                        &queue,
-                        ServerPush::WorkQueueAvailable {
-                            queue: Arc::from(queue.as_str()),
-                        },
-                    );
-                }
-                if let Some(dlq_name) = dlq_notified {
-                    self.dispatcher.notify_queue_watchers(
-                        &dlq_name,
-                        ServerPush::WorkQueueAvailable {
-                            queue: Arc::from(dlq_name.as_str()),
-                        },
-                    );
+                self.observe_now_ms(now_ms);
+                let res = {
+                    let router = self.router.read().await;
+                    router.expire_work_leases_and_assign_concurrent(&queue, now_ms, max_retries)
+                };
+                if let Ok((_outcomes, assigned)) = res {
+                    self.dispatch_queue_assigned_work(assigned);
                 }
                 MeshResponse::Ok
             }
@@ -1440,20 +1536,14 @@ impl AxonStateMachine {
                 target_queue,
                 limit,
             } => {
+                let now_ms = self.observed_now_ms();
                 let res = {
-                    let mut router = self.router.write().await;
-                    router.replay_dlq(&dlq_name, &target_queue, limit)
+                    let router = self.router.read().await;
+                    router.replay_dlq_and_assign_concurrent(&dlq_name, &target_queue, limit, now_ms)
                 };
                 match res {
-                    Ok(count) => {
-                        if count > 0 {
-                            self.dispatcher.notify_queue_watchers(
-                                &target_queue,
-                                ServerPush::WorkQueueAvailable {
-                                    queue: Arc::from(target_queue.as_str()),
-                                },
-                            );
-                        }
+                    Ok((count, assigned)) => {
+                        self.dispatch_assigned_work(&target_queue, assigned);
                         MeshResponse::Replayed { count }
                     }
                     Err(e) => MeshResponse::Error(e.to_string()),
@@ -1461,8 +1551,8 @@ impl AxonStateMachine {
             }
 
             MeshCommand::PurgeQueue { queue_name } => {
-                let mut router = self.router.write().await;
-                match router.purge_queue(&queue_name) {
+                let router = self.router.read().await;
+                match router.purge_queue_concurrent(&queue_name) {
                     Ok(count) => MeshResponse::Purged { count },
                     Err(e) => MeshResponse::Error(e.to_string()),
                 }
@@ -1596,25 +1686,36 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
                     ) =>
                 {
                     let pid = partition.unwrap_or(0);
-                    let stream_meta = {
+                    let coalesce_meta = {
                         let router = self.router.read().await;
                         match router.get_queue(&queue) {
                             Some(axon_engine::QueueInstance::MultiConsumer {
                                 config,
                                 processor,
                             }) => Some((
+                                QueueType::MultiConsumer,
                                 config.max_messages,
                                 processor.len(),
                                 processor.num_partitions(),
+                            )),
+                            Some(axon_engine::QueueInstance::SingleConsumer {
+                                config,
+                                processor,
+                            }) if partition.is_none() => Some((
+                                QueueType::SingleConsumer,
+                                config.max_messages,
+                                processor.total_messages(),
+                                1,
                             )),
                             _ => None,
                         }
                     };
 
-                    if let Some((max_msgs, cur_len, num_parts)) = stream_meta
+                    if let Some((q_type, max_msgs, cur_len, num_parts)) = coalesce_meta
                         && pid < num_parts
                         && cur_len.saturating_add(2) <= max_msgs
                     {
+                        let mut max_now_ms = now_ms;
                         let mut batch_payloads = Vec::with_capacity(64);
                         batch_payloads.push(Bytes::from(payload));
 
@@ -1640,45 +1741,78 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
                             latest_log_id = Some(*next_entry.get_log_id());
                             if let EntryPayload::Normal(MeshCommand::Publish {
                                 payload: next_payload,
+                                now_ms: next_now_ms,
                                 ..
                             }) = next_entry.payload
                             {
+                                max_now_ms = max_now_ms.max(next_now_ms);
                                 batch_payloads.push(Bytes::from(next_payload));
                             }
                         }
 
+                        self.observe_now_ms(max_now_ms);
                         let run_len = batch_payloads.len();
-                        let batch_res = {
-                            let router = self.router.read().await;
-                            router.publish_stream_batch_partition_concurrent(
-                                &queue,
-                                pid,
-                                batch_payloads,
-                                now_ms,
-                            )
-                        };
-                        match batch_res {
-                            Ok(offsets) => {
-                                if !offsets.is_empty() {
-                                    self.dispatcher.notify_queue_watchers(
-                                        &queue,
-                                        ServerPush::StreamAvailable {
-                                            queue: Arc::from(queue.as_str()),
-                                        },
-                                    );
+                        if q_type == QueueType::MultiConsumer {
+                            let batch_res = {
+                                let router = self.router.read().await;
+                                router.publish_stream_batch_partition_concurrent(
+                                    &queue,
+                                    pid,
+                                    batch_payloads,
+                                    max_now_ms,
+                                )
+                            };
+                            match batch_res {
+                                Ok(offsets) => {
+                                    if !offsets.is_empty() {
+                                        self.dispatcher.notify_queue_watchers(
+                                            &queue,
+                                            ServerPush::StreamAvailable {
+                                                queue: Arc::from(queue.as_str()),
+                                            },
+                                        );
+                                    }
+                                    for offset in offsets {
+                                        responses.push(MeshResponse::Published {
+                                            offset,
+                                            deduplicated: false,
+                                            partition: pid,
+                                        });
+                                    }
                                 }
-                                for offset in offsets {
-                                    responses.push(MeshResponse::Published {
-                                        offset,
-                                        deduplicated: false,
-                                        partition: pid,
-                                    });
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    for _ in 0..run_len {
+                                        responses.push(MeshResponse::Error(msg.clone()));
+                                    }
                                 }
                             }
-                            Err(e) => {
-                                let msg = e.to_string();
-                                for _ in 0..run_len {
-                                    responses.push(MeshResponse::Error(msg.clone()));
+                        } else {
+                            let batch_res = {
+                                let router = self.router.read().await;
+                                router.publish_work_queue_batch_ids_and_assign_concurrent(
+                                    &queue,
+                                    batch_payloads,
+                                    None,
+                                    max_now_ms,
+                                )
+                            };
+                            match batch_res {
+                                Ok((ids, assigned)) => {
+                                    self.dispatch_assigned_work(&queue, assigned);
+                                    for id in ids {
+                                        responses.push(MeshResponse::Published {
+                                            offset: id,
+                                            deduplicated: false,
+                                            partition: 0,
+                                        });
+                                    }
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    for _ in 0..run_len {
+                                        responses.push(MeshResponse::Error(msg.clone()));
+                                    }
                                 }
                             }
                         }
@@ -1698,6 +1832,61 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
                             })
                             .await;
                         responses.push(resp);
+                    }
+                }
+                EntryPayload::Normal(MeshCommand::AckWork {
+                    queue,
+                    mut message_ids,
+                    consumer_id,
+                    now_ms,
+                }) if matches!(
+                    iter.peek().map(|e| &e.payload),
+                    Some(EntryPayload::Normal(MeshCommand::AckWork {
+                        queue: q2,
+                        consumer_id: c2,
+                        ..
+                    })) if q2 == &queue && c2 == &consumer_id
+                ) =>
+                {
+                    let mut max_now_ms = now_ms;
+                    let mut run_entries = 1usize;
+                    while matches!(
+                        iter.peek().map(|e| &e.payload),
+                        Some(EntryPayload::Normal(MeshCommand::AckWork {
+                            queue: q2,
+                            consumer_id: c2,
+                            ..
+                        })) if q2 == &queue && c2 == &consumer_id
+                    ) {
+                        let next_entry = iter.next().unwrap();
+                        latest_log_id = Some(*next_entry.get_log_id());
+                        if let EntryPayload::Normal(MeshCommand::AckWork {
+                            message_ids: next_ids,
+                            now_ms: next_now_ms,
+                            ..
+                        }) = next_entry.payload
+                        {
+                            max_now_ms = max_now_ms.max(next_now_ms);
+                            message_ids.extend(next_ids);
+                            run_entries += 1;
+                        }
+                    }
+
+                    self.observe_now_ms(max_now_ms);
+                    let res = {
+                        let router = self.router.read().await;
+                        router.ack_work_batch_concurrent(
+                            &queue,
+                            &message_ids,
+                            &consumer_id,
+                            max_now_ms,
+                        )
+                    };
+                    if let Ok((_acked, assigned)) = res {
+                        self.dispatch_assigned_work(&queue, assigned);
+                    }
+                    for _ in 0..run_entries {
+                        responses.push(MeshResponse::Ok);
                     }
                 }
                 EntryPayload::Normal(cmd) => {
