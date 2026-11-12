@@ -338,3 +338,127 @@ fn test_handshake_frame_codec_roundtrip() {
         _ => panic!("Expected standard frame"),
     }
 }
+
+#[test]
+fn test_fetch_batch_binary_roundtrip_and_wire_size() {
+    use axon_protocol::{
+        FETCH_BATCH_HEADER_LEN, FETCH_RECORD_FIXED_LEN, FetchOffsetRequest, FetchRecord,
+        decode_fetch_batch, decode_fetch_batch_slice, decode_fetch_offset_request,
+        decode_publish_batch, encode_fetch_batch, encode_fetch_offset_request,
+        encode_publish_batch,
+    };
+
+    // 1. Empty batch
+    let empty_encoded = encode_fetch_batch(&[]);
+    assert_eq!(empty_encoded.len(), FETCH_BATCH_HEADER_LEN);
+    assert_eq!(&empty_encoded[..], &[0, 0, 0, 0]);
+    assert!(decode_fetch_batch(&empty_encoded).unwrap().is_empty());
+
+    // 2. Mixed keyed, unkeyed, and zero-length tombstone records
+    let mixed = vec![
+        FetchRecord {
+            offset: 0,
+            timestamp_ms: 1_700_000_000_001,
+            key: None,
+            payload: Bytes::from_static(b"unkeyed-event-0"),
+        },
+        FetchRecord {
+            offset: 1,
+            timestamp_ms: 1_700_000_000_002,
+            key: Some("customer:42".to_string()),
+            payload: Bytes::from_static(&[0x00, 0xFF, 0x5B, 0x7B, 0xA8, 0x01]),
+        },
+        FetchRecord {
+            offset: 2,
+            timestamp_ms: 1_700_000_000_003,
+            key: Some("customer:42".to_string()),
+            payload: Bytes::new(),
+        },
+    ];
+    let mixed_encoded = encode_fetch_batch(&mixed);
+    let mixed_decoded = decode_fetch_batch(&mixed_encoded).unwrap();
+    assert_eq!(mixed_decoded, mixed);
+    assert_eq!(decode_fetch_batch_slice(&mixed_encoded).unwrap(), mixed);
+
+    // 3. 100 x 1 KiB unkeyed batch wire size regression check (~1.02x, NOT 314,891 B / 3.08x!)
+    let batch_100: Vec<FetchRecord> = (0..100u64)
+        .map(|i| FetchRecord {
+            offset: i,
+            timestamp_ms: 1_700_000_000_000 + i,
+            key: None,
+            payload: Bytes::from(vec![(i as u8).wrapping_mul(37); 1024]),
+        })
+        .collect();
+    let encoded_100 = encode_fetch_batch(&batch_100);
+    let expected_payload_len = FETCH_BATCH_HEADER_LEN + 100 * (FETCH_RECORD_FIXED_LEN + 1024);
+    assert_eq!(encoded_100.len(), expected_payload_len); // 104,604 B (1.0215x)
+    assert!(
+        encoded_100.len() < 106_000,
+        "Expected ~1.02x compact binary batch, got {} bytes",
+        encoded_100.len()
+    );
+
+    let mut frame_buf = BytesMut::new();
+    let mut codec = AxonFrameCodec::default();
+    codec
+        .encode(
+            AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::FetchResp,
+                77,
+                encoded_100.clone(),
+            )),
+            &mut frame_buf,
+        )
+        .unwrap();
+    assert_eq!(frame_buf.len(), 16 + expected_payload_len); // 104,620 B total wire frame
+
+    let decoded_frame = codec.decode(&mut frame_buf).unwrap().unwrap();
+    match decoded_frame {
+        AxonFrame::Standard(sf) => {
+            assert_eq!(sf.opcode, StandardOpcode::FetchResp);
+            let decoded_100 = decode_fetch_batch(&sf.payload).unwrap();
+            assert_eq!(decoded_100, batch_100);
+        }
+        _ => panic!("Expected StandardFrame"),
+    }
+
+    // 4. Legacy JSON '[' array fallback compatibility
+    let legacy_json =
+        br#"[{"offset":7,"payload":[79,114,100,101,114],"key":"ord-7","timestamp_ms":999}]"#;
+    let legacy_bytes = Bytes::from_static(legacy_json);
+    let legacy_decoded = decode_fetch_batch(&legacy_bytes).unwrap();
+    assert_eq!(legacy_decoded.len(), 1);
+    assert_eq!(legacy_decoded[0].offset, 7);
+    assert_eq!(legacy_decoded[0].key.as_deref(), Some("ord-7"));
+    assert_eq!(legacy_decoded[0].timestamp_ms, 999);
+    assert_eq!(legacy_decoded[0].payload.as_ref(), b"Order");
+
+    // 5. Reject bogus / huge count without panicking or OOM
+    let bogus_huge_count = Bytes::from_static(&[0x0A, 0xFF, 0xFF, 0xFF]);
+    assert!(matches!(
+        decode_fetch_batch(&bogus_huge_count),
+        Err(AxonCodecError::InvalidBatchPayload(_))
+    ));
+
+    // 6. FetchOffsetRequest and PublishBatch helpers roundtrip
+    let fetch_req_bin = encode_fetch_offset_request("orders.stream", "cg-1", 42, 250, 3);
+    assert_eq!(
+        decode_fetch_offset_request(&fetch_req_bin).unwrap(),
+        FetchOffsetRequest {
+            queue: "orders.stream".to_string(),
+            group_id: "cg-1".to_string(),
+            offset: 42,
+            max_count: 250,
+            partition: 3,
+        }
+    );
+
+    let pub_items = [b"alpha".as_slice(), b"beta-payload".as_slice()];
+    let pub_batch_bin = encode_publish_batch("orders.stream", "eu-west", pub_items);
+    let (pq, pt, pvecs) = decode_publish_batch(&pub_batch_bin).unwrap();
+    assert_eq!(pq, "orders.stream");
+    assert_eq!(pt, "eu-west");
+    assert_eq!(pvecs.len(), 2);
+    assert_eq!(pvecs[0].as_ref(), b"alpha");
+    assert_eq!(pvecs[1].as_ref(), b"beta-payload");
+}

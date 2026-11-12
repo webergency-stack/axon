@@ -788,14 +788,9 @@ fn test_ae5_quorum_durability_survives_single_node_crash() {
         let fetch_resp = client2.next().await.unwrap().unwrap();
         if let AxonFrame::Standard(f) = fetch_resp {
             assert_eq!(f.opcode, StandardOpcode::FetchResp);
-            let records: Vec<serde_json::Value> = serde_json::from_slice(&f.payload).unwrap();
+            let records = axon_protocol::decode_fetch_batch(&f.payload).unwrap();
             assert!(!records.is_empty(), "Expected at least 1 record");
-            let payload_bytes = records[0]["payload"].as_array().unwrap();
-            let payload_vec: Vec<u8> = payload_bytes
-                .iter()
-                .filter_map(|v| v.as_u64().map(|b| b as u8))
-                .collect();
-            assert_eq!(&payload_vec[..], b"Order-M99-payload");
+            assert_eq!(records[0].payload.as_ref(), b"Order-M99-payload");
         } else {
             panic!("Expected FetchResp");
         }
@@ -862,6 +857,8 @@ fn test_ae6_acl_blocks_unauthorized_queue_publish() {
         let fetch_resp = client.next().await.unwrap().unwrap();
         if let AxonFrame::Standard(f) = fetch_resp {
             assert_eq!(f.opcode, StandardOpcode::FetchResp);
+            let records = axon_protocol::decode_fetch_batch(&f.payload).unwrap();
+            assert!(records.is_empty());
         } else {
             panic!("Expected FetchResp on authorized session");
         }
@@ -3618,6 +3615,69 @@ fn test_unset_admin_token_connect_info_loopback_and_413_body_limit() {
             raw_resp.starts_with("HTTP/1.1 413"),
             "Expected 413 Payload Too Large, got: {raw_resp}"
         );
+
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn test_e2e_binary_fetch_offset_batch_wire_compactness() {
+    Runtime::new().unwrap().block_on(async {
+        let server = create_test_server(1, vec![], MeshNetworkHub::new()).await;
+        sleep(Duration::from_millis(120)).await;
+
+        let mut client = connect_client(server.ht_addr().unwrap()).await;
+        let _ = send_auth(&mut client, "admin-token-secret", 0, None, None).await;
+
+        // 1. PublishBatch 100 x 1 KiB binary items to orders.stream
+        let items: Vec<Vec<u8>> = (0..100u8).map(|i| vec![i.wrapping_mul(19); 1024]).collect();
+        let batch_payload = axon_protocol::encode_publish_batch("orders.stream", "", &items);
+        let batch_frame = StandardFrame::new(StandardOpcode::Publish, 10, batch_payload)
+            .with_flags(axon_protocol::FrameFlags {
+                batch: true,
+                ack_quorum: true,
+                ..Default::default()
+            });
+        client.send(AxonFrame::Standard(batch_frame)).await.unwrap();
+
+        let pub_ack = client.next().await.unwrap().unwrap();
+        match pub_ack {
+            AxonFrame::Standard(f) => assert_eq!(f.opcode, StandardOpcode::PubAck),
+            other => panic!("Expected PubAck, got: {:?}", other),
+        }
+
+        // 2. FetchOffset 100 x 1 KiB via binary request and assert exact compact binary FetchResp
+        let fetch_req =
+            axon_protocol::encode_fetch_offset_request("orders.stream", "bench-cg", 0, 100, 0);
+        client
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::FetchOffset,
+                11,
+                fetch_req,
+            )))
+            .await
+            .unwrap();
+
+        let fetch_resp = client.next().await.unwrap().unwrap();
+        match fetch_resp {
+            AxonFrame::Standard(f) => {
+                assert_eq!(f.opcode, StandardOpcode::FetchResp);
+                // 4 B header + 100 * (22 B fixed record header + 1024 B raw payload) = 104,604 B (1.0215x)
+                assert_eq!(
+                    f.payload.len(),
+                    axon_protocol::FETCH_BATCH_HEADER_LEN
+                        + 100 * (axon_protocol::FETCH_RECORD_FIXED_LEN + 1024)
+                );
+                let records = axon_protocol::decode_fetch_batch(&f.payload).unwrap();
+                assert_eq!(records.len(), 100);
+                for (idx, rec) in records.iter().enumerate() {
+                    assert_eq!(rec.offset, idx as u64);
+                    assert_eq!(rec.key, None);
+                    assert_eq!(rec.payload.as_ref(), items[idx].as_slice());
+                }
+            }
+            other => panic!("Expected FetchResp, got: {:?}", other),
+        }
 
         server.shutdown().await;
     });

@@ -107,12 +107,13 @@ impl StreamPartition {
     }
 
     pub fn fetch_offset(&self, start_offset: u64, limit: usize) -> Vec<StreamRecord> {
+        self.fetch_offset_slice(start_offset, limit).to_vec()
+    }
+
+    pub fn fetch_offset_slice(&self, start_offset: u64, limit: usize) -> &[StreamRecord] {
         let start_idx = self.records.partition_point(|r| r.offset < start_offset);
-        self.records[start_idx..]
-            .iter()
-            .take(limit)
-            .cloned()
-            .collect()
+        let avail = &self.records[start_idx..];
+        &avail[..avail.len().min(limit)]
     }
 
     pub fn compact(&mut self, tombstone_grace_ms: u64, now_ms: u64) -> usize {
@@ -334,12 +335,23 @@ impl MultiConsumerProcessor {
         start_offset: u64,
         limit: usize,
     ) -> Result<Vec<StreamRecord>, String> {
+        Ok(self
+            .fetch_partition_offset_slice(partition_id, start_offset, limit)?
+            .to_vec())
+    }
+
+    pub fn fetch_partition_offset_slice(
+        &self,
+        partition_id: usize,
+        start_offset: u64,
+        limit: usize,
+    ) -> Result<&[StreamRecord], String> {
         let total = self.partitions.len();
         let p = self
             .partitions
             .get(partition_id)
             .ok_or_else(|| format!("Invalid partition {} (stream has {})", partition_id, total))?;
-        Ok(p.fetch_offset(start_offset, limit))
+        Ok(p.fetch_offset_slice(start_offset, limit))
     }
 
     /// Kafka-style Log Compaction across all partitions:

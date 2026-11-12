@@ -774,6 +774,10 @@ fn format_scalar_value(v: &ConfigValue) -> String {
         ConfigValue::Integer(n) => n.to_string(),
         ConfigValue::Float(f) => f.to_string(),
         ConfigValue::String(s) => s.clone(),
+        ConfigValue::Bytes(b) => match std::str::from_utf8(b) {
+            Ok(s) => s.to_string(),
+            Err(_) => format!("<{} bytes>", b.len()),
+        },
         ConfigValue::Array(arr) => {
             let items: Vec<String> = arr.iter().map(format_scalar_value).collect();
             items.join(", ")
@@ -2257,15 +2261,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .get_u64("start-offset")
                         .or_else(|| args.get_u64("start_offset"))
                         .unwrap_or(0);
+                    let partition = args.get_usize("partition").unwrap_or(0) as u32;
 
-                    let req = json_codec::to_vec(&json!({
-                        "queue": queue,
-                        "group_id": group,
-                        "offset": start_offset as i64,
-                        "max_count": limit as i64
-                    }));
-                    let resp = client.request(StandardOpcode::FetchOffset, req)?;
-                    if let Ok(v) = json_codec::from_slice::<ConfigValue>(&resp.payload) {
+                    let req = axon_protocol::encode_fetch_offset_request(
+                        queue,
+                        group,
+                        start_offset,
+                        limit.min(u32::MAX as usize) as u32,
+                        partition,
+                    );
+                    let resp = client.request(StandardOpcode::FetchOffset, req.to_vec())?;
+                    if let Ok(records) = axon_protocol::decode_fetch_batch_slice(&resp.payload) {
+                        let items: Vec<ConfigValue> = records
+                            .into_iter()
+                            .map(|r| {
+                                let mut m = std::collections::BTreeMap::new();
+                                m.insert(
+                                    "offset".to_string(),
+                                    ConfigValue::Integer(r.offset as i64),
+                                );
+                                m.insert(
+                                    "timestamp_ms".to_string(),
+                                    ConfigValue::Integer(r.timestamp_ms as i64),
+                                );
+                                m.insert(
+                                    "key".to_string(),
+                                    r.key.map(ConfigValue::String).unwrap_or(ConfigValue::Null),
+                                );
+                                let payload_val = match std::str::from_utf8(&r.payload) {
+                                    Ok(s) => ConfigValue::String(s.to_string()),
+                                    Err(_) => ConfigValue::Array(
+                                        r.payload
+                                            .iter()
+                                            .map(|&b| ConfigValue::Integer(b as i64))
+                                            .collect(),
+                                    ),
+                                };
+                                m.insert("payload".to_string(), payload_val);
+                                ConfigValue::Object(m)
+                            })
+                            .collect();
+                        print_value_with_format(
+                            "Stream Records",
+                            &ConfigValue::Array(items),
+                            out_fmt,
+                        );
+                    } else if let Ok(v) = json_codec::from_slice::<ConfigValue>(&resp.payload) {
                         print_value_with_format("Stream Records", &v, out_fmt);
                     } else {
                         println!("Stream Records: {}", String::from_utf8_lossy(&resp.payload));

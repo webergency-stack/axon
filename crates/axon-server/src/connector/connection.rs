@@ -1507,19 +1507,33 @@ impl ConnectionHandler {
             }
         }
 
-        let router = self.ctx.state_machine.router().read().await;
-        if let Some(axon_engine::QueueInstance::MultiConsumer { processor, .. }) =
-            router.get_queue(&queue)
-        {
-            let records = processor
-                .fetch_partition_offset(partition, &group_id, offset, max_count)
-                .unwrap_or_default();
-            let resp_payload = json::to_vec(&records).unwrap_or_default();
-            let fetch_resp = StandardFrame::new(
-                StandardOpcode::FetchResp,
-                correlation_id,
-                Bytes::from(resp_payload),
-            );
+        let resp_payload = {
+            let router = self.ctx.state_machine.router().read().await;
+            if let Some(axon_engine::QueueInstance::MultiConsumer { processor, .. }) =
+                router.get_queue(&queue)
+            {
+                let _ = group_id;
+                let records = processor
+                    .fetch_partition_offset_slice(partition, offset, max_count)
+                    .unwrap_or(&[]);
+                Some(axon_protocol::encode_fetch_records(records.iter().map(
+                    |r| {
+                        (
+                            r.offset,
+                            r.timestamp_ms,
+                            r.key.as_deref(),
+                            r.payload.as_ref(),
+                        )
+                    },
+                )))
+            } else {
+                None
+            }
+        };
+
+        if let Some(resp_payload) = resp_payload {
+            let fetch_resp =
+                StandardFrame::new(StandardOpcode::FetchResp, correlation_id, resp_payload);
             let _ = data_tx.send(AxonFrame::Standard(fetch_resp)).await;
         } else {
             let err = StandardFrame::new(
@@ -2274,6 +2288,7 @@ fn parse_publish_payload(payload: &[u8], now_ms: u64) -> Option<ParsedPublish> {
         && let Some(p_val) = val.get("payload").or_else(|| val.get("data"))
     {
         let data = match p_val {
+            json::Value::Bytes(b) => b.to_vec(),
             json::Value::String(s) => s.as_bytes().to_vec(),
             json::Value::Array(arr) => arr
                 .iter()
@@ -2343,6 +2358,7 @@ fn parse_publish_batch_payload(payload: &[u8]) -> Option<(String, String, Vec<Ve
         let items = items_arr
             .iter()
             .map(|v| match v {
+                json::Value::Bytes(b) => b.to_vec(),
                 json::Value::String(s) => s.as_bytes().to_vec(),
                 json::Value::Array(arr) => arr
                     .iter()
@@ -2509,63 +2525,18 @@ fn parse_job_progress_payload(payload: &[u8]) -> Option<(String, u64, u8, Option
     None
 }
 
-fn default_fetch_count() -> usize {
-    100
-}
-
 fn parse_fetch_offset_payload(payload: &[u8]) -> Option<(String, String, u64, usize, usize)> {
-    if payload.starts_with(b"{")
-        && let Ok(val) = json::from_slice::<json::Value>(payload)
-        && let Some(queue) = val["queue"].as_str()
-        && let Some(group_id) = val["group_id"].as_str()
-        && let Some(offset) = val["offset"].as_u64()
-    {
-        let max_count = val["max_count"]
-            .as_u64()
-            .map(|n| n as usize)
-            .unwrap_or_else(default_fetch_count);
-        let partition = val["partition"].as_u64().map(|n| n as usize).unwrap_or(0);
-        return Some((
-            queue.to_string(),
-            group_id.to_string(),
-            offset,
-            max_count,
-            partition,
-        ));
-    }
-
-    // Binary format: [queue_len: u16 BE][queue][group_len: u16 BE][group][offset: u64 BE][max_count: u32 BE][optional partition: u32 BE]
-    if payload.len() >= 16 {
-        let q_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
-        let mut idx = 2 + q_len;
-        if payload.len() >= idx + 2 {
-            let queue = std::str::from_utf8(&payload[2..idx]).ok()?;
-            let g_len = u16::from_be_bytes([payload[idx], payload[idx + 1]]) as usize;
-            idx += 2;
-            if payload.len() >= idx + g_len + 8 + 4 {
-                let group_id = std::str::from_utf8(&payload[idx..idx + g_len]).ok()?;
-                idx += g_len;
-                let offset = u64::from_be_bytes(payload[idx..idx + 8].try_into().ok()?);
-                idx += 8;
-                let max_count = u32::from_be_bytes(payload[idx..idx + 4].try_into().ok()?) as usize;
-                idx += 4;
-                let partition = if payload.len() >= idx + 4 {
-                    u32::from_be_bytes(payload[idx..idx + 4].try_into().ok()?) as usize
-                } else {
-                    0
-                };
-                return Some((
-                    queue.to_string(),
-                    group_id.to_string(),
-                    offset,
-                    max_count,
-                    partition,
-                ));
-            }
-        }
-    }
-
-    None
+    axon_protocol::decode_fetch_offset_request(payload)
+        .ok()
+        .map(|req| {
+            (
+                req.queue,
+                req.group_id,
+                req.offset,
+                req.max_count as usize,
+                req.partition as usize,
+            )
+        })
 }
 
 fn parse_commit_offset_payload(payload: &[u8]) -> Option<(String, String, u64, usize)> {

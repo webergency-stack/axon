@@ -9,6 +9,7 @@ pub enum AxonCodecError {
     InvalidPayloadChecksum { expected: u32, computed: u32 },
     FrameTooLarge { len: usize, max: usize },
     PayloadTruncated(usize),
+    InvalidBatchPayload(String),
     Io(String),
 }
 
@@ -50,6 +51,7 @@ impl fmt::Display for AxonCodecError {
                 "Payload truncated for integrity check: payload len {} < 4",
                 len
             ),
+            Self::InvalidBatchPayload(msg) => write!(f, "Invalid batch payload: {}", msg),
             Self::Io(msg) => write!(f, "IO error: {}", msg),
         }
     }

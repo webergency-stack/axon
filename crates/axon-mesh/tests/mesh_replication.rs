@@ -848,3 +848,119 @@ fn test_dynamic_cluster_elasticity_membership_expansion_and_shard_rebalancing() 
         let _ = raft4.shutdown().await;
     });
 }
+
+#[test]
+fn test_raft_entry_publish_and_batch_binary_size_no_amplification() {
+    use webergency_stack_core::codec::binary::{from_binary_bytes, to_binary_bytes};
+    use webergency_stack_core::codec::{FromJson, ToJson};
+    use webergency_stack_core::consensus::{Entry, EntryPayload, LeaderId, LogId};
+
+    // 1. Single 1 KiB Publish Raft entry must encode at ~1.0x (~1.1-1.25 KiB, NOT 9,555 B!)
+    let payload_1k: Vec<u8> = (0..1024usize).map(|i| (i & 0xFF) as u8).collect();
+    let single_entry = Entry::<MeshTypeConfig> {
+        log_id: LogId {
+            leader_id: LeaderId {
+                term: 1,
+                node_id: 1,
+            },
+            index: 42,
+        },
+        payload: EntryPayload::Normal(MeshCommand::Publish {
+            queue: "orders.stream".into(),
+            topic: "orders/created".into(),
+            payload: payload_1k.clone(),
+            retain: false,
+            deliver_at_ms: None,
+            job_id: None,
+            priority: None,
+            partition: Some(0),
+            repeat_every_ms: None,
+            now_ms: 1_700_000_000_000,
+        }),
+    };
+
+    let encoded_single = to_binary_bytes(&single_entry.to_json());
+    println!(
+        "Entry<MeshCommand::Publish>(1 KiB) binary size = {} B ({:.3}x)",
+        encoded_single.len(),
+        encoded_single.len() as f64 / 1024.0
+    );
+    // 1029 B raw payload TLV + ~341 B fixed Entry/MeshCommand envelope = ~1,370 B (down from 9,555 B!)
+    assert!(
+        encoded_single.len() < 1450,
+        "Expected ~1.0x payload + fixed Entry header (< 1450 B) for 1 KiB Publish, got {} bytes",
+        encoded_single.len()
+    );
+    let decoded_single_ast = from_binary_bytes(&encoded_single).unwrap();
+    let decoded_single = Entry::<MeshTypeConfig>::from_json(&decoded_single_ast).unwrap();
+    assert_eq!(decoded_single, single_entry);
+
+    // 1b. 16 KiB Publish Raft entry scales at 1.00x marginal byte cost (~16,730 B vs legacy 147,795 B!)
+    let single_16k = Entry::<MeshTypeConfig> {
+        log_id: LogId {
+            leader_id: LeaderId {
+                term: 1,
+                node_id: 1,
+            },
+            index: 43,
+        },
+        payload: EntryPayload::Normal(MeshCommand::Publish {
+            queue: "orders.stream".into(),
+            topic: "orders/created".into(),
+            payload: vec![0xAB; 16 * 1024],
+            retain: false,
+            deliver_at_ms: None,
+            job_id: None,
+            priority: None,
+            partition: Some(0),
+            repeat_every_ms: None,
+            now_ms: 1_700_000_000_000,
+        }),
+    };
+    let encoded_16k = to_binary_bytes(&single_16k.to_json());
+    println!(
+        "Entry<MeshCommand::Publish>(16 KiB) binary size = {} B ({:.3}x)",
+        encoded_16k.len(),
+        encoded_16k.len() as f64 / (16.0 * 1024.0)
+    );
+    assert!(
+        encoded_16k.len() < 16_850,
+        "Expected ~1.02x (< 16,850 B) for 16 KiB Publish, got {} bytes",
+        encoded_16k.len()
+    );
+
+    // 2. PublishBatch of 100 x 1 KiB (102,400 B) must encode near ~1.01x (< 105,000 B, NOT ~922 KB!)
+    let batch_payloads: Vec<Vec<u8>> = (0..100u8).map(|b| vec![b.wrapping_add(17); 1024]).collect();
+    let batch_entry = Entry::<MeshTypeConfig> {
+        log_id: LogId {
+            leader_id: LeaderId {
+                term: 1,
+                node_id: 1,
+            },
+            index: 43,
+        },
+        payload: EntryPayload::Normal(MeshCommand::PublishBatch {
+            queue: "orders.stream".into(),
+            topic: String::new(),
+            payloads: batch_payloads,
+            retain: false,
+            deliver_at_ms: None,
+            now_ms: 1_700_000_000_001,
+        }),
+    };
+
+    let encoded_batch = to_binary_bytes(&batch_entry.to_json());
+    println!(
+        "Entry<MeshCommand::PublishBatch>(100 x 1 KiB) binary size = {} B ({:.4}x)",
+        encoded_batch.len(),
+        encoded_batch.len() as f64 / (100.0 * 1024.0)
+    );
+    assert!(
+        encoded_batch.len() < 105_000,
+        "Expected ~1.01x Raft binary size (< 105,000 B) for 100x1KiB PublishBatch, got {} bytes",
+        encoded_batch.len()
+    );
+    let decoded_batch_ast = from_binary_bytes(&encoded_batch).unwrap();
+    let decoded_batch = Entry::<MeshTypeConfig>::from_json(&decoded_batch_ast).unwrap();
+    assert_eq!(decoded_batch, batch_entry);
+}
