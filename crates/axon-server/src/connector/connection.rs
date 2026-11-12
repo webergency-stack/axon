@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -7,10 +8,11 @@ use axon_protocol::codec::{AsyncStream, Decoder, Encoder, Framed};
 use axon_protocol::{json, log};
 use webergency_stack_core::consensus::Raft;
 use webergency_stack_core::net::TcpStream;
-use webergency_stack_core::rt::{broadcast, mpsc, select, sleep, spawn};
+use webergency_stack_core::rt::{mpsc, select, sleep, spawn};
 
 use axon_engine::processor::pubsub::matches_topic;
 use axon_engine::{AuthProvider, Permission};
+use axon_mesh::dispatch::ServerPush;
 use axon_mesh::network::MeshNetworkHub;
 use axon_mesh::state_machine::AxonStateMachine;
 use axon_mesh::types::{MeshCommand, MeshResponse, MeshTypeConfig};
@@ -21,26 +23,15 @@ use axon_protocol::{
 
 use crate::admin::{AdminRequest, handle_admin_request};
 
-#[derive(Debug, Clone)]
-pub enum BrokerEvent {
-    PubSubMessage {
-        queue: String,
-        topic: String,
-        payload: Bytes,
-        retain: bool,
-    },
-    WorkQueueAvailable {
-        queue: String,
-    },
-}
-
 #[derive(Clone)]
 pub struct ConnectionContext {
+    pub node_id: u64,
     pub raft: Raft<MeshTypeConfig>,
     pub network_hub: Arc<MeshNetworkHub>,
     pub state_machine: AxonStateMachine,
     pub auth_provider: Arc<AuthProvider>,
-    pub event_tx: broadcast::Sender<BrokerEvent>,
+    pub peers: Arc<Vec<String>>,
+    pub cluster_secret: Arc<str>,
     pub default_grace_period_ms: u64,
     pub max_grace_period_ms: u64,
     pub default_lease_timeout_ms: u64,
@@ -50,31 +41,99 @@ pub struct ConnectionContext {
 
 pub struct ConnectionHandler {
     ctx: ConnectionContext,
+    conn_id: u64,
+    push_tx: mpsc::Sender<ServerPush>,
+    push_rx: Option<mpsc::Receiver<ServerPush>>,
+    session_registered: bool,
+    shared_subs: Arc<std::sync::RwLock<Vec<(String, String)>>>,
+    watch_tx: Option<mpsc::Sender<ServerPush>>,
+    watched_queues: HashSet<String>,
+    known_non_pubsub_queues: HashSet<String>,
     session_id: Option<String>,
     authenticated_role: Option<String>,
     authenticated_tenant: String,
     authenticated_roles: Vec<String>,
     epoch: u64,
     grace_ms: u64,
-    subscriptions: HashSet<(String, String)>,
-    work_queue_subs: HashSet<String>,
     last_ping_time: Instant,
 }
 
 impl ConnectionHandler {
     pub fn new(ctx: ConnectionContext) -> Self {
+        let conn_id = ctx.state_machine.dispatcher().alloc_conn_id();
+        let (push_tx, push_rx) = mpsc::channel::<ServerPush>(4096);
         Self {
             ctx,
+            conn_id,
+            push_tx,
+            push_rx: Some(push_rx),
+            session_registered: false,
+            shared_subs: Arc::new(std::sync::RwLock::new(Vec::new())),
+            watch_tx: None,
+            watched_queues: HashSet::new(),
+            known_non_pubsub_queues: HashSet::new(),
             session_id: None,
             authenticated_role: None,
             authenticated_tenant: "default".to_string(),
             authenticated_roles: Vec::new(),
             epoch: 0,
             grace_ms: 0,
-            subscriptions: HashSet::new(),
-            work_queue_subs: HashSet::new(),
             last_ping_time: Instant::now(),
         }
+    }
+
+    fn cleanup_dispatcher(&mut self) {
+        if self.session_registered {
+            if let Some(ref s_id) = self.session_id {
+                self.ctx
+                    .state_machine
+                    .dispatcher()
+                    .unregister_session(s_id, self.conn_id);
+            }
+            self.session_registered = false;
+        }
+        if !self.watched_queues.is_empty() {
+            self.ctx
+                .state_machine
+                .dispatcher()
+                .unwatch_queues(self.watched_queues.iter().map(|s| s.as_str()), self.conn_id);
+            self.watched_queues.clear();
+        }
+        self.watch_tx = None;
+        self.shared_subs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn register_work_queue_watcher(&mut self, queue: &str, data_tx: &mpsc::Sender<AxonFrame>) {
+        if !self.watched_queues.insert(queue.to_string()) {
+            return;
+        }
+        let watch_tx = if let Some(ref tx) = self.watch_tx {
+            tx.clone()
+        } else {
+            let (wtx, mut wrx) = mpsc::channel::<ServerPush>(512);
+            let ctx_clone = self.ctx.clone();
+            let cid = self
+                .session_id
+                .clone()
+                .unwrap_or_else(|| "anon".to_string());
+            let dtx = data_tx.clone();
+            spawn(async move {
+                while let Some(ev) = wrx.recv().await {
+                    if let ServerPush::WorkQueueAvailable { queue: wq } = ev {
+                        acquire_work_queue_lease(&ctx_clone, &cid, &wq, &dtx).await;
+                    }
+                }
+            });
+            self.watch_tx = Some(wtx.clone());
+            wtx
+        };
+        self.ctx
+            .state_machine
+            .dispatcher()
+            .watch_queue(queue, self.conn_id, watch_tx);
     }
 
     fn scoped_queue(&self, raw_queue: &str) -> String {
@@ -118,31 +177,35 @@ impl ConnectionHandler {
         let framed = Framed::new(stream, codec);
         let (mut frame_sink, mut frame_stream) = framed.try_split()?;
 
-        // Priority outbound channels: control preempts data
+        // Priority outbound channels: control preempts data and server push
         let (control_tx, mut control_rx) = mpsc::channel::<AxonFrame>(64);
         let (data_tx, mut data_rx) = mpsc::channel::<AxonFrame>(1024);
+        let mut push_rx = self
+            .push_rx
+            .take()
+            .unwrap_or_else(|| mpsc::channel::<ServerPush>(1).1);
+        let writer_subs = self.shared_subs.clone();
 
-        let mut event_rx = self.ctx.event_tx.subscribe();
-
-        // Biased writer task with batch coalescing (feed + flush)
-        let _writer_handle = spawn(async move {
+        // Coalescing writer task (control preempts data & push; batches up to 64 frames per flush)
+        let writer_handle = spawn(async move {
             enum OutboundItem {
                 Control(Option<AxonFrame>),
                 Data(Option<AxonFrame>),
+                Push(Option<ServerPush>),
             }
             loop {
                 let item = select! {
                     c = control_rx.recv() => OutboundItem::Control(c),
                     d = data_rx.recv() => OutboundItem::Data(d),
+                    p = push_rx.recv() => OutboundItem::Push(p),
                 };
                 match item {
-                    OutboundItem::Control(c) => {
-                        let Some(frame) = c else { break };
+                    OutboundItem::Control(Some(frame)) => {
                         if let Err(e) = frame_sink.feed(frame).await {
                             log::debug!("Connection writer control feed error: {}", e);
                             break;
                         }
-                        for _ in 0..127 {
+                        for _ in 0..63 {
                             match control_rx.try_recv() {
                                 Some(next) => {
                                     if frame_sink.feed(next).await.is_err() {
@@ -157,24 +220,28 @@ impl ConnectionHandler {
                             break;
                         }
                     }
-                    OutboundItem::Data(d) => {
-                        let Some(frame) = d else { break };
+                    OutboundItem::Data(Some(frame)) => {
                         if let Err(e) = frame_sink.feed(frame).await {
                             log::debug!("Connection writer data feed error: {}", e);
                             break;
                         }
-                        for _ in 0..127 {
+                        for _ in 0..63 {
                             if let Some(ctrl) = control_rx.try_recv() {
                                 let _ = frame_sink.feed(ctrl).await;
                                 break;
                             }
-                            match data_rx.try_recv() {
-                                Some(next) => {
-                                    if frame_sink.feed(next).await.is_err() {
-                                        break;
-                                    }
+                            if let Some(next) = data_rx.try_recv() {
+                                if frame_sink.feed(next).await.is_err() {
+                                    break;
                                 }
-                                None => break,
+                            } else if let Some(push) = push_rx.try_recv() {
+                                if let Some(pf) = server_push_to_frame(push, &writer_subs)
+                                    && frame_sink.feed(pf).await.is_err()
+                                {
+                                    break;
+                                }
+                            } else {
+                                break;
                             }
                         }
                         if let Err(e) = frame_sink.flush::<AxonFrame>().await {
@@ -182,42 +249,95 @@ impl ConnectionHandler {
                             break;
                         }
                     }
+                    OutboundItem::Push(Some(push)) => {
+                        let mut fed = false;
+                        if let Some(pf) = server_push_to_frame(push, &writer_subs) {
+                            if let Err(e) = frame_sink.feed(pf).await {
+                                log::debug!("Connection writer push feed error: {}", e);
+                                break;
+                            }
+                            fed = true;
+                        }
+                        for _ in 0..63 {
+                            if let Some(ctrl) = control_rx.try_recv() {
+                                let _ = frame_sink.feed(ctrl).await;
+                                fed = true;
+                                break;
+                            }
+                            if let Some(next_push) = push_rx.try_recv() {
+                                if let Some(pf) = server_push_to_frame(next_push, &writer_subs) {
+                                    if frame_sink.feed(pf).await.is_err() {
+                                        break;
+                                    }
+                                    fed = true;
+                                }
+                            } else if let Some(next_data) = data_rx.try_recv() {
+                                if frame_sink.feed(next_data).await.is_err() {
+                                    break;
+                                }
+                                fed = true;
+                            } else {
+                                break;
+                            }
+                        }
+                        if fed && let Err(e) = frame_sink.flush::<AxonFrame>().await {
+                            log::debug!("Connection writer push flush error: {}", e);
+                            break;
+                        }
+                    }
+                    OutboundItem::Control(None)
+                    | OutboundItem::Data(None)
+                    | OutboundItem::Push(None) => {
+                        let mut pending = false;
+                        while let Some(f) = control_rx.try_recv() {
+                            if frame_sink.feed(f).await.is_err() {
+                                break;
+                            }
+                            pending = true;
+                        }
+                        while let Some(f) = data_rx.try_recv() {
+                            if frame_sink.feed(f).await.is_err() {
+                                break;
+                            }
+                            pending = true;
+                        }
+                        while let Some(p) = push_rx.try_recv() {
+                            if let Some(pf) = server_push_to_frame(p, &writer_subs) {
+                                if frame_sink.feed(pf).await.is_err() {
+                                    break;
+                                }
+                                pending = true;
+                            }
+                        }
+                        if pending {
+                            let _ = frame_sink.flush::<AxonFrame>().await;
+                        }
+                        break;
+                    }
                 }
             }
         });
 
-        // Main reader loop
-        loop {
-            select! {
-                // Inbound network frames
-                inbound = frame_stream.next() => {
-                    match inbound {
-                        Some(Ok(frame)) => {
-                            let should_continue = self.handle_inbound_frame(frame, &control_tx, &data_tx).await;
-                            if !should_continue {
-                                sleep(Duration::from_millis(50)).await;
-                                break;
-                            }
-                        }
-                        Some(Err(err)) => {
-                            log::debug!("Connection decode error: {}", err);
-                            break;
-                        }
-                        None => {
-                            // Socket closed by client
-                            break;
-                        }
+        // Pure inbound socket reader loop (never cancelled by outbound broker events)
+        while let Some(inbound) = frame_stream.next().await {
+            match inbound {
+                Ok(frame) => {
+                    let should_continue = self
+                        .handle_inbound_frame(frame, &control_tx, &data_tx)
+                        .await;
+                    if !should_continue {
+                        sleep(Duration::from_millis(50)).await;
+                        break;
                     }
-                },
-
-                // Inbound broker broadcast events (PubSub deliveries & work queue wakeups)
-                ev_res = event_rx.recv() => {
-                    if let Ok(event) = ev_res {
-                        self.handle_broker_event(event, &data_tx).await;
-                    }
+                }
+                Err(err) => {
+                    log::debug!("Connection decode error: {}", err);
+                    break;
                 }
             }
         }
+
+        self.cleanup_dispatcher();
 
         // On connection drop: if session was active and has grace period, mark disconnected
         if let Some(ref s_id) = self.session_id
@@ -233,6 +353,7 @@ impl ConnectionHandler {
 
         drop(control_tx);
         drop(data_tx);
+        let _ = writer_handle.await;
 
         if self.session_id.is_some() {
             self.ctx
@@ -254,38 +375,184 @@ impl ConnectionHandler {
     where
         S: AsyncStream,
     {
+        use webergency_stack_core::net::ws::WsMessage;
+
         let ws_stream = crate::connector::websocket::accept_async(stream).await?;
         let (mut ws_sink, mut ws_source) = ws_stream.try_split()?;
 
         let (control_tx, mut control_rx) = mpsc::channel::<AxonFrame>(64);
         let (data_tx, mut data_rx) = mpsc::channel::<AxonFrame>(1024);
-        let mut event_rx = self.ctx.event_tx.subscribe();
+        let mut push_rx = self
+            .push_rx
+            .take()
+            .unwrap_or_else(|| mpsc::channel::<ServerPush>(1).1);
+        let writer_subs = self.shared_subs.clone();
 
-        // Biased writer task
-        let _writer_handle = spawn(async move {
+        // Coalescing WebSocket writer task
+        let writer_handle = spawn(async move {
+            enum OutboundWs {
+                Control(Option<AxonFrame>),
+                Data(Option<AxonFrame>),
+                Push(Option<ServerPush>),
+            }
+            let mut encode_codec = AxonFrameCodec::new(max_frame_size);
+            let mut encode_buf = BytesMut::with_capacity(4096);
+
+            let encode_ws = |frame: AxonFrame,
+                             codec: &mut AxonFrameCodec,
+                             buf: &mut BytesMut|
+             -> Option<WsMessage> {
+                buf.clear();
+                codec
+                    .encode(frame, buf)
+                    .ok()
+                    .map(|()| WsMessage::Binary(buf.to_vec()))
+            };
+
             loop {
-                select! {
-                    c = control_rx.recv() => {
-                        let Some(frame) = c else { break; };
-                        let mut buf = BytesMut::new();
-                        let mut codec = AxonFrameCodec::new(max_frame_size);
-                        if codec.encode(frame, &mut buf).is_ok() {
-                            let msg = webergency_stack_core::net::ws::WsMessage::Binary(buf.to_vec());
-                            if ws_sink.send(msg).await.is_err() {
+                let item = select! {
+                    c = control_rx.recv() => OutboundWs::Control(c),
+                    d = data_rx.recv() => OutboundWs::Data(d),
+                    p = push_rx.recv() => OutboundWs::Push(p),
+                };
+                match item {
+                    OutboundWs::Control(Some(frame)) => {
+                        if let Some(msg) = encode_ws(frame, &mut encode_codec, &mut encode_buf)
+                            && ws_sink.feed(msg).await.is_err()
+                        {
+                            break;
+                        }
+                        for _ in 0..63 {
+                            let Some(next) = control_rx.try_recv() else {
+                                break;
+                            };
+                            if let Some(msg) = encode_ws(next, &mut encode_codec, &mut encode_buf)
+                                && ws_sink.feed(msg).await.is_err()
+                            {
                                 break;
                             }
                         }
-                    },
-                    d = data_rx.recv() => {
-                        let Some(frame) = d else { break; };
-                        let mut buf = BytesMut::new();
-                        let mut codec = AxonFrameCodec::new(max_frame_size);
-                        if codec.encode(frame, &mut buf).is_ok() {
-                            let msg = webergency_stack_core::net::ws::WsMessage::Binary(buf.to_vec());
-                            if ws_sink.send(msg).await.is_err() {
+                        if ws_sink.flush::<WsMessage>().await.is_err() {
+                            break;
+                        }
+                    }
+                    OutboundWs::Data(Some(frame)) => {
+                        if let Some(msg) = encode_ws(frame, &mut encode_codec, &mut encode_buf)
+                            && ws_sink.feed(msg).await.is_err()
+                        {
+                            break;
+                        }
+                        for _ in 0..63 {
+                            if let Some(ctrl) = control_rx.try_recv() {
+                                if let Some(msg) =
+                                    encode_ws(ctrl, &mut encode_codec, &mut encode_buf)
+                                {
+                                    let _ = ws_sink.feed(msg).await;
+                                }
+                                break;
+                            }
+                            if let Some(next) = data_rx.try_recv() {
+                                if let Some(msg) =
+                                    encode_ws(next, &mut encode_codec, &mut encode_buf)
+                                    && ws_sink.feed(msg).await.is_err()
+                                {
+                                    break;
+                                }
+                            } else if let Some(push) = push_rx.try_recv() {
+                                if let Some(pf) = server_push_to_frame(push, &writer_subs)
+                                    && let Some(msg) =
+                                        encode_ws(pf, &mut encode_codec, &mut encode_buf)
+                                    && ws_sink.feed(msg).await.is_err()
+                                {
+                                    break;
+                                }
+                            } else {
                                 break;
                             }
                         }
+                        if ws_sink.flush::<WsMessage>().await.is_err() {
+                            break;
+                        }
+                    }
+                    OutboundWs::Push(Some(push)) => {
+                        let mut fed = false;
+                        if let Some(pf) = server_push_to_frame(push, &writer_subs)
+                            && let Some(msg) = encode_ws(pf, &mut encode_codec, &mut encode_buf)
+                        {
+                            if ws_sink.feed(msg).await.is_err() {
+                                break;
+                            }
+                            fed = true;
+                        }
+                        for _ in 0..63 {
+                            if let Some(ctrl) = control_rx.try_recv() {
+                                if let Some(msg) =
+                                    encode_ws(ctrl, &mut encode_codec, &mut encode_buf)
+                                {
+                                    let _ = ws_sink.feed(msg).await;
+                                    fed = true;
+                                }
+                                break;
+                            }
+                            if let Some(next_push) = push_rx.try_recv() {
+                                if let Some(pf) = server_push_to_frame(next_push, &writer_subs)
+                                    && let Some(msg) =
+                                        encode_ws(pf, &mut encode_codec, &mut encode_buf)
+                                {
+                                    if ws_sink.feed(msg).await.is_err() {
+                                        break;
+                                    }
+                                    fed = true;
+                                }
+                            } else if let Some(next_data) = data_rx.try_recv() {
+                                if let Some(msg) =
+                                    encode_ws(next_data, &mut encode_codec, &mut encode_buf)
+                                {
+                                    if ws_sink.feed(msg).await.is_err() {
+                                        break;
+                                    }
+                                    fed = true;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        if fed && ws_sink.flush::<WsMessage>().await.is_err() {
+                            break;
+                        }
+                    }
+                    OutboundWs::Control(None) | OutboundWs::Data(None) | OutboundWs::Push(None) => {
+                        let mut pending = false;
+                        while let Some(f) = control_rx.try_recv() {
+                            if let Some(msg) = encode_ws(f, &mut encode_codec, &mut encode_buf) {
+                                if ws_sink.feed(msg).await.is_err() {
+                                    break;
+                                }
+                                pending = true;
+                            }
+                        }
+                        while let Some(f) = data_rx.try_recv() {
+                            if let Some(msg) = encode_ws(f, &mut encode_codec, &mut encode_buf) {
+                                if ws_sink.feed(msg).await.is_err() {
+                                    break;
+                                }
+                                pending = true;
+                            }
+                        }
+                        while let Some(p) = push_rx.try_recv() {
+                            if let Some(pf) = server_push_to_frame(p, &writer_subs)
+                                && let Some(msg) = encode_ws(pf, &mut encode_codec, &mut encode_buf)
+                            {
+                                if ws_sink.feed(msg).await.is_err() {
+                                    break;
+                                }
+                                pending = true;
+                            }
+                        }
+                        if pending {
+                            let _ = ws_sink.flush::<WsMessage>().await;
+                        }
+                        break;
                     }
                 }
             }
@@ -293,39 +560,40 @@ impl ConnectionHandler {
 
         let mut codec = AxonFrameCodec::new(max_frame_size);
         let mut read_buf = BytesMut::new();
+        let mut close_ws = false;
 
-        loop {
-            select! {
-                inbound = ws_source.next() => {
-                    match inbound {
-                        Some(Ok(webergency_stack_core::net::ws::WsMessage::Binary(bin))) => {
-                            read_buf.extend_from_slice(&bin);
-                            while let Ok(Some(frame)) = codec.decode(&mut read_buf) {
-                                let should_continue = self.handle_inbound_frame(frame, &control_tx, &data_tx).await;
-                                if !should_continue {
-                                    sleep(Duration::from_millis(50)).await;
-                                    break;
-                                }
-                            }
-                        }
-                        Some(Ok(webergency_stack_core::net::ws::WsMessage::Ping(_))) => {
-                            let _ = control_tx
-                                .send(AxonFrame::Compact(CompactFrame::new_pong(false)))
-                                .await;
-                        }
-                        Some(Ok(webergency_stack_core::net::ws::WsMessage::Close(_))) | None => {
+        // Pure WebSocket inbound reader loop
+        while let Some(inbound) = ws_source.next().await {
+            match inbound {
+                Ok(WsMessage::Binary(bin)) => {
+                    read_buf.extend_from_slice(&bin);
+                    while let Ok(Some(frame)) = codec.decode(&mut read_buf) {
+                        let should_continue = self
+                            .handle_inbound_frame(frame, &control_tx, &data_tx)
+                            .await;
+                        if !should_continue {
+                            sleep(Duration::from_millis(50)).await;
+                            close_ws = true;
                             break;
                         }
-                        _ => {}
                     }
-                },
-                ev_res = event_rx.recv() => {
-                    if let Ok(event) = ev_res {
-                        self.handle_broker_event(event, &data_tx).await;
+                    if close_ws {
+                        break;
                     }
                 }
+                Ok(WsMessage::Ping(_)) => {
+                    let _ = control_tx
+                        .send(AxonFrame::Compact(CompactFrame::new_pong(false)))
+                        .await;
+                }
+                Ok(WsMessage::Close(_)) | Err(_) => {
+                    break;
+                }
+                _ => {}
             }
         }
+
+        self.cleanup_dispatcher();
 
         if let Some(ref s_id) = self.session_id
             && self.grace_ms > 0
@@ -340,6 +608,7 @@ impl ConnectionHandler {
 
         drop(control_tx);
         drop(data_tx);
+        let _ = writer_handle.await;
 
         if self.session_id.is_some() {
             self.ctx
@@ -401,6 +670,7 @@ impl ConnectionHandler {
             }
 
             StandardOpcode::Disconnect => {
+                self.cleanup_dispatcher();
                 if let Some(ref s_id) = self.session_id {
                     let now_ms = current_time_ms();
                     let cmd = MeshCommand::DisconnectSession {
@@ -409,6 +679,7 @@ impl ConnectionHandler {
                     };
                     let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
                 }
+                self.grace_ms = 0;
                 false
             }
 
@@ -637,6 +908,16 @@ impl ConnectionHandler {
             return false;
         }
 
+        if self.session_id.is_some() {
+            self.cleanup_dispatcher();
+            self.ctx
+                .state_machine
+                .quotas()
+                .write()
+                .await
+                .record_connection_closed(&self.authenticated_tenant);
+        }
+
         self.ctx
             .state_machine
             .quotas()
@@ -669,6 +950,21 @@ impl ConnectionHandler {
                 }) => {
                     self.epoch = epoch;
 
+                    let resumed_subs: Vec<(String, String)> = {
+                        let sessions = self.ctx.state_machine.sessions().read().await;
+                        if let Some(sess) = sessions.get_session(&session_id) {
+                            sess.subscriptions
+                                .iter()
+                                .filter_map(|sub| {
+                                    sub.split_once(':')
+                                        .map(|(q, pat)| (q.to_string(), pat.to_string()))
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        }
+                    };
+
                     let mut flags = FrameFlags::default();
                     if overflow {
                         flags.missed_overflow = true;
@@ -690,11 +986,53 @@ impl ConnectionHandler {
                     .with_flags(flags);
                     let _ = control_tx.send(AxonFrame::Standard(auth_ok)).await;
 
-                    // Deliver missed messages in order
+                    // Deliver missed messages in order before live push registration
                     for msg in missed_messages {
                         let deliver_frame =
                             StandardFrame::new(StandardOpcode::Deliver, 0, Bytes::from(msg));
                         let _ = data_tx.send(AxonFrame::Standard(deliver_frame)).await;
+                    }
+
+                    if !resumed_subs.is_empty() {
+                        let mut pubsub_subs = Vec::new();
+                        let mut work_queues = Vec::new();
+                        {
+                            let router = self.ctx.state_machine.router().read().await;
+                            for (q, pat) in resumed_subs {
+                                match router.get_queue(&q) {
+                                    Some(axon_engine::QueueInstance::SingleConsumer { .. }) => {
+                                        work_queues.push(q);
+                                    }
+                                    Some(axon_engine::QueueInstance::MultiConsumer { .. }) => {}
+                                    _ => pubsub_subs.push((q, pat)),
+                                }
+                            }
+                        }
+
+                        if !pubsub_subs.is_empty() {
+                            {
+                                let mut guard =
+                                    self.shared_subs.write().unwrap_or_else(|e| e.into_inner());
+                                for pair in pubsub_subs {
+                                    if !guard.contains(&pair) {
+                                        guard.push(pair);
+                                    }
+                                }
+                            }
+                            if !self.session_registered {
+                                self.ctx.state_machine.dispatcher().register_session(
+                                    &session_id,
+                                    self.conn_id,
+                                    self.push_tx.clone(),
+                                );
+                                self.session_registered = true;
+                            }
+                        }
+
+                        for wq in work_queues {
+                            self.register_work_queue_watcher(&wq, data_tx);
+                            acquire_work_queue_lease(&self.ctx, &session_id, &wq, data_tx).await;
+                        }
                     }
 
                     return true;
@@ -867,10 +1205,73 @@ impl ConnectionHandler {
                 }
             }
 
+            // Fast path: ephemeral !retain PubSub batch (zero Raft log, zero WAL sync_data)
+            if !flags.retain
+                && !self.known_non_pubsub_queues.contains(&queue)
+                && !self.ctx.state_machine.has_disconnected_grace_sessions()
+            {
+                let is_pubsub = {
+                    let router = self.ctx.state_machine.router().read().await;
+                    match router.get_queue(&queue) {
+                        Some(axon_engine::QueueInstance::PubSub { .. }) => true,
+                        Some(_) => {
+                            self.known_non_pubsub_queues.insert(queue.clone());
+                            false
+                        }
+                        None => false,
+                    }
+                };
+
+                if is_pubsub {
+                    let count = items.len();
+                    let mut fast_err: Option<String> = None;
+                    for item in items {
+                        if let Err(e) = self
+                            .ctx
+                            .state_machine
+                            .publish_pubsub_ephemeral(
+                                self.ctx.node_id,
+                                &queue,
+                                &topic,
+                                Bytes::from(item),
+                                &self.ctx.network_hub,
+                                &self.ctx.peers,
+                            )
+                            .await
+                        {
+                            fast_err = Some(e.to_string());
+                            break;
+                        }
+                    }
+
+                    if let Some(err) = fast_err {
+                        let err_frame = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from(err),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+                    } else {
+                        let resp_flags = FrameFlags {
+                            batch: true,
+                            ..Default::default()
+                        };
+                        let pub_ack = StandardFrame::new(
+                            StandardOpcode::PubAck,
+                            correlation_id,
+                            encode_fast_batch_puback(count),
+                        )
+                        .with_flags(resp_flags);
+                        let _ = control_tx.send(AxonFrame::Standard(pub_ack)).await;
+                    }
+                    return;
+                }
+            }
+
             let cmd = MeshCommand::PublishBatch {
-                queue: queue.clone(),
-                topic: topic.clone(),
-                payloads: items.clone(),
+                queue,
+                topic,
+                payloads: items,
                 retain: flags.retain,
                 deliver_at_ms: None,
                 now_ms,
@@ -880,25 +1281,6 @@ impl ConnectionHandler {
 
             match write_res {
                 Ok(MeshResponse::BatchPublished { count }) => {
-                    for it in items {
-                        let _ = self.ctx.event_tx.send(BrokerEvent::PubSubMessage {
-                            queue: queue.clone(),
-                            topic: topic.clone(),
-                            payload: Bytes::from(it),
-                            retain: flags.retain,
-                        });
-                    }
-                    let _ = self.ctx.event_tx.send(BrokerEvent::WorkQueueAvailable {
-                        queue: queue.clone(),
-                    });
-
-                    let ack_payload = json::to_vec(&json::json!({
-                        "status": "ok",
-                        "batch": true,
-                        "count": count,
-                    }))
-                    .unwrap_or_default();
-
                     let resp_flags = FrameFlags {
                         batch: true,
                         ..Default::default()
@@ -906,7 +1288,7 @@ impl ConnectionHandler {
                     let pub_ack = StandardFrame::new(
                         StandardOpcode::PubAck,
                         correlation_id,
-                        Bytes::from(ack_payload),
+                        encode_fast_batch_puback(count as usize),
                     )
                     .with_flags(resp_flags);
                     let _ = control_tx.send(AxonFrame::Standard(pub_ack)).await;
@@ -1005,10 +1387,54 @@ impl ConnectionHandler {
             }
         }
 
+        // Fast path: ephemeral !retain PubSub single publish (zero Raft log, zero WAL sync_data)
+        let eligible_for_ephemeral = !flags.retain
+            && deliver_at_ms.is_none()
+            && job_id.is_none()
+            && repeat_every_ms.is_none()
+            && partition.is_none()
+            && priority.is_none()
+            && !self.known_non_pubsub_queues.contains(&queue)
+            && !self.ctx.state_machine.has_disconnected_grace_sessions();
+
+        let data = if eligible_for_ephemeral {
+            let data_bytes = Bytes::from(data);
+            match self
+                .ctx
+                .state_machine
+                .publish_pubsub_ephemeral(
+                    self.ctx.node_id,
+                    &queue,
+                    &topic,
+                    data_bytes.clone(),
+                    &self.ctx.network_hub,
+                    &self.ctx.peers,
+                )
+                .await
+            {
+                Ok((offset, _)) => {
+                    let pub_ack = StandardFrame::new(
+                        StandardOpcode::PubAck,
+                        correlation_id,
+                        encode_fast_puback(offset, 0, false),
+                    );
+                    let _ = control_tx.send(AxonFrame::Standard(pub_ack)).await;
+                    return;
+                }
+                Err(axon_engine::QueueRouterError::TypeMismatch { .. }) => {
+                    self.known_non_pubsub_queues.insert(queue.clone());
+                    data_bytes.to_vec()
+                }
+                Err(_) => data_bytes.to_vec(),
+            }
+        } else {
+            data
+        };
+
         let cmd = MeshCommand::Publish {
             queue: queue.clone(),
-            topic: topic.clone(),
-            payload: data.clone(),
+            topic,
+            payload: data,
             retain: flags.retain,
             deliver_at_ms,
             job_id,
@@ -1026,74 +1452,35 @@ impl ConnectionHandler {
                 deduplicated,
                 partition,
             }) => {
-                let is_delayed = deliver_at_ms.is_some_and(|t| t > now_ms);
-                if is_delayed {
-                    let target_time = deliver_at_ms.unwrap();
+                if let Some(target_time) = deliver_at_ms
+                    && target_time > now_ms
+                {
                     let delay_dur = Duration::from_millis(target_time.saturating_sub(now_ms));
-                    let event_tx = self.ctx.event_tx.clone();
-                    let q_name = queue.clone();
+                    let dispatcher = self.ctx.state_machine.dispatcher().clone();
+                    let q_name = queue;
                     spawn(async move {
                         sleep(delay_dur).await;
-                        let _ = event_tx.send(BrokerEvent::WorkQueueAvailable { queue: q_name });
-                    });
-                } else {
-                    let _ = self.ctx.event_tx.send(BrokerEvent::PubSubMessage {
-                        queue: queue.clone(),
-                        topic: topic.clone(),
-                        payload: Bytes::from(data),
-                        retain: flags.retain,
-                    });
-                    let _ = self.ctx.event_tx.send(BrokerEvent::WorkQueueAvailable {
-                        queue: queue.clone(),
+                        dispatcher.notify_queue_watchers(
+                            &q_name,
+                            ServerPush::WorkQueueAvailable {
+                                queue: Arc::from(q_name.as_str()),
+                            },
+                        );
                     });
                 }
-
-                let ack_payload = json::to_vec(&json::json!({
-                    "status": "ok",
-                    "offset": offset,
-                    "partition": partition,
-                    "deduplicated": deduplicated,
-                }))
-                .unwrap_or_default();
 
                 let pub_ack = StandardFrame::new(
                     StandardOpcode::PubAck,
                     correlation_id,
-                    Bytes::from(ack_payload),
+                    encode_fast_puback(offset, partition, deduplicated),
                 );
                 let _ = control_tx.send(AxonFrame::Standard(pub_ack)).await;
             }
             Ok(MeshResponse::Ok) => {
-                let is_work_queue = {
-                    let router = self.ctx.state_machine.router().read().await;
-                    matches!(
-                        router.get_queue(&queue),
-                        Some(axon_engine::QueueInstance::SingleConsumer { .. })
-                    )
-                };
-
-                if is_work_queue {
-                    let _ = self.ctx.event_tx.send(BrokerEvent::WorkQueueAvailable {
-                        queue: queue.clone(),
-                    });
-                } else {
-                    let _ = self.ctx.event_tx.send(BrokerEvent::PubSubMessage {
-                        queue: queue.clone(),
-                        topic: topic.clone(),
-                        payload: Bytes::from(data),
-                        retain: flags.retain,
-                    });
-                }
-
-                let ack_payload = json::to_vec(&json::json!({
-                    "status": "ok",
-                }))
-                .unwrap_or_default();
-
                 let pub_ack = StandardFrame::new(
                     StandardOpcode::PubAck,
                     correlation_id,
-                    Bytes::from(ack_payload),
+                    Bytes::from_static(br#"{"status":"ok"}"#),
                 );
                 let _ = control_tx.send(AxonFrame::Standard(pub_ack)).await;
             }
@@ -1185,46 +1572,76 @@ impl ConnectionHandler {
             }
         }
 
-        // Register in session registry and local subscription set
+        enum SubQueueKind {
+            PubSub,
+            WorkQueue,
+            Stream,
+        }
+
+        let queue_kind = {
+            let router = self.ctx.state_machine.router().read().await;
+            match router.get_queue(&queue) {
+                Some(axon_engine::QueueInstance::SingleConsumer { .. }) => SubQueueKind::WorkQueue,
+                Some(axon_engine::QueueInstance::MultiConsumer { .. }) => SubQueueKind::Stream,
+                _ => SubQueueKind::PubSub,
+            }
+        };
+
+        if matches!(queue_kind, SubQueueKind::PubSub) {
+            {
+                let mut guard = self.shared_subs.write().unwrap_or_else(|e| e.into_inner());
+                let pair = (queue.clone(), pattern.clone());
+                if !guard.contains(&pair) {
+                    guard.push(pair);
+                }
+            }
+            if !self.session_registered
+                && let Some(ref s_id) = self.session_id
+            {
+                self.ctx.state_machine.dispatcher().register_session(
+                    s_id,
+                    self.conn_id,
+                    self.push_tx.clone(),
+                );
+                self.session_registered = true;
+            }
+        }
+
+        // Register in session registry and router via Raft
         if let Some(ref s_id) = self.session_id {
             let full_sub = format!("{}:{}", queue, pattern);
             let cmd = MeshCommand::Subscribe {
                 queue: queue.clone(),
                 session_id: s_id.clone(),
-                pattern: full_sub.clone(),
+                pattern: full_sub,
             };
             let _ = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
-        }
-
-        let is_work_queue = {
-            let router = self.ctx.state_machine.router().read().await;
-            matches!(
-                router.get_queue(&queue),
-                Some(axon_engine::QueueInstance::SingleConsumer { .. })
-            )
-        };
-
-        if is_work_queue {
-            self.work_queue_subs.insert(queue.clone());
-        } else {
-            self.subscriptions.insert((queue.clone(), pattern.clone()));
         }
 
         let sub_ack = StandardFrame::new(
             StandardOpcode::SubAck,
             correlation_id,
-            Bytes::from(json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default()),
+            Bytes::from_static(br#"{"status":"ok"}"#),
         );
         let _ = control_tx.send(AxonFrame::Standard(sub_ack)).await;
 
-        // Check if queue is pubsub and has a retained message matching pattern
-        {
-            let mut router = self.ctx.state_machine.router().write().await;
-            if let Some(axon_engine::QueueInstance::PubSub { processor, .. }) =
-                router.get_queue_mut(&queue)
-            {
-                let session_name = self.session_id.clone().unwrap_or_default();
-                let retained_list = processor.subscribe(&session_name, &pattern);
+        match queue_kind {
+            SubQueueKind::PubSub => {
+                // Read retained messages matching pattern (read lock only — MeshCommand::Subscribe already registered!)
+                let retained_list: Vec<(String, Bytes)> = {
+                    let router = self.ctx.state_machine.router().read().await;
+                    if let Some(axon_engine::QueueInstance::PubSub { processor, .. }) =
+                        router.get_queue(&queue)
+                    {
+                        processor
+                            .export_retained()
+                            .into_iter()
+                            .filter(|(top, _)| matches_topic(&pattern, top))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                };
                 for (top, val) in retained_list {
                     let deliver_payload = encode_pubsub_deliver(&queue, &top, &val);
                     let deliver_frame =
@@ -1237,11 +1654,14 @@ impl ConnectionHandler {
                     let _ = data_tx.send(AxonFrame::Standard(deliver_frame)).await;
                 }
             }
-        }
-
-        // If queue is single consumer work queue, attempt immediate lease
-        if is_work_queue {
-            self.try_acquire_work_queue_lease(&queue, data_tx).await;
+            SubQueueKind::WorkQueue => {
+                self.register_work_queue_watcher(&queue, data_tx);
+                if let Some(ref cid) = self.session_id {
+                    let cid_owned = cid.clone();
+                    acquire_work_queue_lease(&self.ctx, &cid_owned, &queue, data_tx).await;
+                }
+            }
+            SubQueueKind::Stream => {}
         }
     }
 
@@ -1299,7 +1719,7 @@ impl ConnectionHandler {
             .clone()
             .unwrap_or_else(|| "anon".to_string());
         let cmd = MeshCommand::Ack {
-            queue: queue.clone(),
+            queue,
             message_id,
             consumer_id,
         };
@@ -1313,15 +1733,10 @@ impl ConnectionHandler {
             .await
             .record_storage_delta(&self.authenticated_tenant, -512);
 
-        let _ = self
-            .ctx
-            .event_tx
-            .send(BrokerEvent::WorkQueueAvailable { queue });
-
         let cmd_ack = StandardFrame::new(
             StandardOpcode::CmdAck,
             correlation_id,
-            Bytes::from(json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default()),
+            Bytes::from_static(br#"{"status":"ok"}"#),
         );
         let _ = control_tx.send(AxonFrame::Standard(cmd_ack)).await;
     }
@@ -1396,23 +1811,23 @@ impl ConnectionHandler {
             && delay > 0
         {
             let delay_dur = Duration::from_millis(delay);
-            let event_tx = self.ctx.event_tx.clone();
-            let q_name = queue.clone();
+            let dispatcher = self.ctx.state_machine.dispatcher().clone();
+            let q_name = queue;
             spawn(async move {
                 sleep(delay_dur).await;
-                let _ = event_tx.send(BrokerEvent::WorkQueueAvailable { queue: q_name });
+                dispatcher.notify_queue_watchers(
+                    &q_name,
+                    ServerPush::WorkQueueAvailable {
+                        queue: Arc::from(q_name.as_str()),
+                    },
+                );
             });
-        } else {
-            let _ = self
-                .ctx
-                .event_tx
-                .send(BrokerEvent::WorkQueueAvailable { queue });
         }
 
         let cmd_ack = StandardFrame::new(
             StandardOpcode::CmdAck,
             correlation_id,
-            Bytes::from(json::to_vec(&json::json!({ "status": "ok" })).unwrap_or_default()),
+            Bytes::from_static(br#"{"status":"ok"}"#),
         );
         let _ = control_tx.send(AxonFrame::Standard(cmd_ack)).await;
     }
@@ -2075,6 +2490,8 @@ impl ConnectionHandler {
             }
         };
 
+        self.known_non_pubsub_queues.clear();
+
         match handle_admin_request(&self.ctx.raft, admin_req).await {
             Ok(resp) => {
                 let resp_bytes = json::to_vec(&resp).unwrap_or_default();
@@ -2095,77 +2512,103 @@ impl ConnectionHandler {
             }
         }
     }
+}
 
-    async fn handle_broker_event(&mut self, event: BrokerEvent, data_tx: &mpsc::Sender<AxonFrame>) {
-        match event {
-            BrokerEvent::PubSubMessage {
-                queue,
-                topic,
-                payload,
-                retain,
-            } => {
-                let mut matched = false;
-                for (sub_q, sub_pat) in &self.subscriptions {
-                    if sub_q == &queue && matches_topic(sub_pat, &topic) {
-                        matched = true;
-                        break;
-                    }
+fn server_push_to_frame(
+    push: ServerPush,
+    subs: &std::sync::RwLock<Vec<(String, String)>>,
+) -> Option<AxonFrame> {
+    match push {
+        ServerPush::PubSub {
+            queue,
+            topic,
+            message_id: _,
+            payload,
+            retain,
+        } => {
+            let matched = {
+                let guard = subs.read().unwrap_or_else(|e| e.into_inner());
+                guard.iter().any(|(sub_q, sub_pat)| {
+                    sub_q == queue.as_ref() && matches_topic(sub_pat, &topic)
+                })
+            };
+            if matched {
+                let deliver_payload = encode_pubsub_deliver(&queue, &topic, &payload);
+                let mut flags = FrameFlags::default();
+                if retain {
+                    flags.retain = true;
                 }
-
-                if matched {
-                    let deliver_payload = encode_pubsub_deliver(&queue, &topic, &payload);
-                    let mut flags = FrameFlags::default();
-                    if retain {
-                        flags.retain = true;
-                    }
-                    let deliver_frame =
-                        StandardFrame::new(StandardOpcode::Deliver, 0, deliver_payload)
-                            .with_flags(flags);
-                    let _ = data_tx.send(AxonFrame::Standard(deliver_frame)).await;
-                }
-            }
-
-            BrokerEvent::WorkQueueAvailable { queue } => {
-                if self.work_queue_subs.contains(&queue) {
-                    self.try_acquire_work_queue_lease(&queue, data_tx).await;
-                }
+                Some(AxonFrame::Standard(
+                    StandardFrame::new(StandardOpcode::Deliver, 0, deliver_payload)
+                        .with_flags(flags),
+                ))
+            } else {
+                None
             }
         }
-    }
-
-    async fn try_acquire_work_queue_lease(
-        &mut self,
-        queue: &str,
-        data_tx: &mpsc::Sender<AxonFrame>,
-    ) {
-        let consumer_id = match self.session_id {
-            Some(ref s) => s.clone(),
-            None => return,
-        };
-
-        let now_ms = current_time_ms();
-        let cmd = MeshCommand::AcquireLease {
-            queue: queue.to_string(),
-            consumer_id,
-            now_ms,
-            lease_timeout_ms: self.ctx.default_lease_timeout_ms,
-        };
-
-        let lease_res = write_or_forward(&self.ctx.raft, &self.ctx.network_hub, cmd).await;
-        if let Ok(MeshResponse::LeaseAcquired {
+        ServerPush::WorkQueueDeliver {
+            queue,
             message_id,
             payload,
             attempts: _,
-            ..
-        }) = lease_res
-        {
-            let deliver_payload = encode_work_deliver(queue, message_id, &payload);
-            let deliver_frame = StandardFrame::new(StandardOpcode::Deliver, 0, deliver_payload);
-            let _ = data_tx.send(AxonFrame::Standard(deliver_frame)).await;
-        } else {
-            log::debug!("try_acquire_work_queue_lease result: {:?}", lease_res);
+        } => {
+            let deliver_payload = encode_work_deliver(&queue, message_id, &payload);
+            Some(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::Deliver,
+                0,
+                deliver_payload,
+            )))
         }
+        ServerPush::StreamAvailable { .. } | ServerPush::WorkQueueAvailable { .. } => None,
     }
+}
+
+async fn acquire_work_queue_lease(
+    ctx: &ConnectionContext,
+    consumer_id: &str,
+    queue: &str,
+    data_tx: &mpsc::Sender<AxonFrame>,
+) {
+    let now_ms = current_time_ms();
+    let cmd = MeshCommand::AcquireLease {
+        queue: queue.to_string(),
+        consumer_id: consumer_id.to_string(),
+        now_ms,
+        lease_timeout_ms: ctx.default_lease_timeout_ms,
+    };
+
+    let lease_res = write_or_forward(&ctx.raft, &ctx.network_hub, cmd).await;
+    if let Ok(MeshResponse::LeaseAcquired {
+        message_id,
+        payload,
+        attempts: _,
+        ..
+    }) = lease_res
+    {
+        let deliver_payload = encode_work_deliver(queue, message_id, &payload);
+        let deliver_frame = StandardFrame::new(StandardOpcode::Deliver, 0, deliver_payload);
+        let _ = data_tx.send(AxonFrame::Standard(deliver_frame)).await;
+    } else {
+        log::debug!("acquire_work_queue_lease result: {:?}", lease_res);
+    }
+}
+
+#[inline]
+fn encode_fast_puback(offset: u64, partition: usize, deduplicated: bool) -> Bytes {
+    let mut s = String::with_capacity(80);
+    let _ = write!(
+        s,
+        r#"{{"status":"ok","offset":{},"partition":{},"deduplicated":{}}}"#,
+        offset, partition, deduplicated
+    );
+    Bytes::from(s.into_bytes())
+}
+
+#[inline]
+fn encode_fast_batch_puback(count: usize) -> Bytes {
+    let mut s = String::with_capacity(64);
+    let _ = write!(s, r#"{{"status":"ok","batch":true,"count":{}}}"#, count);
+    Bytes::from(s.into_bytes())
 }
 
 fn current_time_ms() -> u64 {

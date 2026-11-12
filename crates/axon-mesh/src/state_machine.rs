@@ -1,6 +1,7 @@
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use webergency_stack_core::rt::{AsyncMutex, AsyncRwLock as RwLock};
 
 use axon_protocol::bytes::Bytes;
@@ -16,11 +17,13 @@ use webergency_stack_core::consensus::{
 
 use axon_engine::processor::pubsub::OverflowPolicy;
 use axon_engine::{
-    AclEngine, AclRule, AclSnapshot, AxonApiKeyEntry, AxonUserEntry, Permission, QueueConfig,
-    QueueRouter, QueueRouterSnapshot, QueueType, QuotaManager, QuotaSnapshot, SessionRegistry,
-    SessionRegistrySnapshot,
+    AclEngine, AclRule, AclSnapshot, AxonApiKeyEntry, AxonUserEntry, NackOutcome, Permission,
+    QueueConfig, QueueRouter, QueueRouterError, QueueRouterSnapshot, QueueType, QuotaManager,
+    QuotaSnapshot, SessionRegistry, SessionRegistrySnapshot, SessionState,
 };
 
+use crate::dispatch::{ServerPush, SessionDispatcher};
+use crate::network::{MeshNetworkHub, broadcast_ephemeral_pubsub};
 use crate::types::{MeshCommand, MeshResponse, MeshTypeConfig};
 
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
@@ -229,6 +232,8 @@ pub struct AxonStateMachine {
     sessions: Arc<RwLock<SessionRegistry>>,
     acls: Arc<RwLock<AclEngine>>,
     quotas: Arc<RwLock<QuotaManager>>,
+    dispatcher: Arc<SessionDispatcher>,
+    disconnected_grace_flag: Arc<AtomicBool>,
     last_applied_log: Arc<RwLock<Option<LogId<u64>>>>,
     last_membership: Arc<RwLock<StoredMembership<u64, BasicNode>>>,
     current_snapshot: Arc<RwLock<Option<Snapshot<MeshTypeConfig>>>>,
@@ -266,6 +271,8 @@ impl AxonStateMachine {
             sessions,
             acls,
             quotas,
+            dispatcher: Arc::new(SessionDispatcher::new()),
+            disconnected_grace_flag: Arc::new(AtomicBool::new(false)),
             last_applied_log: Arc::new(RwLock::new(None)),
             last_membership: Arc::new(RwLock::new(StoredMembership::default())),
             current_snapshot: Arc::new(RwLock::new(None)),
@@ -287,6 +294,111 @@ impl AxonStateMachine {
 
     pub fn cluster_secret(&self) -> &str {
         &self.cluster_secret
+    }
+
+    #[inline]
+    pub fn dispatcher(&self) -> &Arc<SessionDispatcher> {
+        &self.dispatcher
+    }
+
+    #[inline]
+    pub fn has_disconnected_grace_sessions(&self) -> bool {
+        self.disconnected_grace_flag.load(Ordering::Acquire)
+    }
+
+    /// Delivers an ephemeral `!retain` PubSub message received from a cluster peer node
+    /// directly to local `SessionDispatcher` subscribers (read-lock only, zero Raft/WAL).
+    pub async fn deliver_ephemeral_from_peer(
+        &self,
+        queue: &str,
+        topic: &str,
+        message_id: u64,
+        payload: Bytes,
+    ) -> Result<usize, QueueRouterError> {
+        let matched = {
+            let router = self.router.read().await;
+            let (_id, matched) = router.match_pubsub_ephemeral(queue, topic)?;
+            matched
+        };
+        if matched.is_empty() {
+            return Ok(0);
+        }
+        let q_arc: Arc<str> = Arc::from(queue);
+        let t_arc: Arc<str> = Arc::from(topic);
+        Ok(self
+            .dispatcher
+            .deliver_pubsub_matched(&matched, &q_arc, &t_arc, message_id, &payload, false))
+    }
+
+    /// Direct RAM + async peer-mesh fast path for `!retain` `QueueType::PubSub` and MQTT `QoS::AtMostOnce`.
+    ///
+    /// Acquires only a brief `router.read()` lock (~30 ns), drops it before dispatching to
+    /// `SessionDispatcher`, and asynchronously fans out to cluster peers without Raft or `sync_data()`.
+    pub async fn publish_pubsub_ephemeral(
+        &self,
+        origin_node_id: u64,
+        queue: &str,
+        topic: &str,
+        payload: Bytes,
+        hub: &MeshNetworkHub,
+        peers: &[String],
+    ) -> Result<(u64, usize), QueueRouterError> {
+        let (msg_id, matched) = {
+            let router = self.router.read().await;
+            router.match_pubsub_ephemeral(queue, topic)?
+        };
+
+        let has_cluster_peers = !peers.is_empty() || hub.state_machine_count() > 1;
+        if matched.is_empty() && !has_cluster_peers {
+            return Ok((msg_id, 0));
+        }
+
+        let q_arc: Arc<str> = Arc::from(queue);
+        let t_arc: Arc<str> = Arc::from(topic);
+        let delivered = self
+            .dispatcher
+            .deliver_pubsub_matched(&matched, &q_arc, &t_arc, msg_id, &payload, false);
+        if has_cluster_peers {
+            broadcast_ephemeral_pubsub(
+                origin_node_id,
+                hub,
+                peers,
+                &self.cluster_secret,
+                &q_arc,
+                &t_arc,
+                msg_id,
+                &payload,
+            );
+        }
+        Ok((msg_id, delivered))
+    }
+
+    async fn rehydrate_subscriptions_and_grace(&self) {
+        let active_subs: Vec<(String, String)> = {
+            let sessions = self.sessions.read().await;
+            self.disconnected_grace_flag.store(
+                sessions.has_disconnected_grace_sessions(),
+                Ordering::Release,
+            );
+            let mut pairs = Vec::new();
+            for (sid, sess) in sessions.sessions_iter() {
+                if sess.state != SessionState::Terminated {
+                    for sub in &sess.subscriptions {
+                        pairs.push((sid.clone(), sub.clone()));
+                    }
+                }
+            }
+            pairs
+        };
+
+        if !active_subs.is_empty() {
+            let mut router = self.router.write().await;
+            for (sid, sub) in active_subs {
+                if let Some((q, pat)) = sub.split_once(':') {
+                    let _ = router.subscribe_pubsub(q, &sid, pat);
+                }
+            }
+        }
     }
 
     async fn capture_snapshot_envelope_unlocked(
@@ -399,6 +511,7 @@ impl AxonStateMachine {
             .write()
             .await
             .import_snapshot(full_snapshot.quotas);
+        self.rehydrate_subscriptions_and_grace().await;
 
         let meta_path = dir.join("snapshot_meta.json");
         if meta_path.exists()
@@ -491,19 +604,27 @@ impl AxonStateMachine {
             } => {
                 let payload = Bytes::from(payload);
                 let mut router = self.router.write().await;
-                let q = router.get_queue(&queue);
-                if let Some(q) = q {
-                    match q.config().queue_type {
+                let q_type = router.get_queue(&queue).map(|q| q.config().queue_type);
+                if let Some(q_type) = q_type {
+                    match q_type {
                         QueueType::PubSub => {
                             let matched = router
                                 .publish_pubsub(&queue, &topic, payload.clone(), retain)
                                 .unwrap_or_default();
+                            drop(router);
 
-                            // Buffer missed messages for any matching disconnected sessions
                             if !matched.is_empty() {
-                                let mut sessions = self.sessions.write().await;
-                                for sub_id in matched {
-                                    sessions.buffer_missed_message(&sub_id, payload.clone());
+                                let q_arc: Arc<str> = Arc::from(queue.as_str());
+                                let t_arc: Arc<str> = Arc::from(topic.as_str());
+                                self.dispatcher.deliver_pubsub_matched(
+                                    &matched, &q_arc, &t_arc, 0, &payload, retain,
+                                );
+
+                                if self.has_disconnected_grace_sessions() {
+                                    let mut sessions = self.sessions.write().await;
+                                    for sub_id in &matched {
+                                        sessions.buffer_missed_message(sub_id, payload.clone());
+                                    }
                                 }
                             }
                             MeshResponse::Published {
@@ -513,7 +634,7 @@ impl AxonStateMachine {
                             }
                         }
                         QueueType::SingleConsumer => {
-                            match router.publish_work_queue_advanced(
+                            let res = router.publish_work_queue_advanced(
                                 &queue,
                                 payload,
                                 deliver_at_ms,
@@ -522,49 +643,64 @@ impl AxonStateMachine {
                                 repeat_every_ms,
                                 vec![],
                                 now_ms,
-                            ) {
-                                Ok((msg_id, deduplicated)) => MeshResponse::Published {
-                                    offset: msg_id,
-                                    deduplicated,
-                                    partition: 0,
-                                },
+                            );
+                            drop(router);
+                            match res {
+                                Ok((msg_id, deduplicated)) => {
+                                    if msg_id != u64::MAX
+                                        && !deduplicated
+                                        && deliver_at_ms.is_none_or(|d| d <= now_ms)
+                                    {
+                                        self.dispatcher.notify_queue_watchers(
+                                            &queue,
+                                            ServerPush::WorkQueueAvailable {
+                                                queue: Arc::from(queue.as_str()),
+                                            },
+                                        );
+                                    }
+                                    MeshResponse::Published {
+                                        offset: msg_id,
+                                        deduplicated,
+                                        partition: 0,
+                                    }
+                                }
                                 Err(e) => MeshResponse::Error(e.to_string()),
                             }
                         }
                         QueueType::MultiConsumer => {
-                            if let Some(pid) = partition {
-                                match router.publish_stream_partition(
-                                    &queue,
-                                    pid,
-                                    payload,
-                                    if topic.is_empty() { None } else { Some(topic) },
-                                    now_ms,
-                                ) {
-                                    Ok(offset) => MeshResponse::Published {
-                                        offset,
-                                        deduplicated: false,
-                                        partition: pid,
-                                    },
-                                    Err(e) => MeshResponse::Error(e.to_string()),
-                                }
+                            let res = if let Some(pid) = partition {
+                                router
+                                    .publish_stream_partition(
+                                        &queue,
+                                        pid,
+                                        payload,
+                                        if topic.is_empty() { None } else { Some(topic) },
+                                        now_ms,
+                                    )
+                                    .map(|off| (pid, off))
                             } else if !topic.is_empty() {
-                                match router.publish_stream_keyed(&queue, &topic, payload, now_ms) {
-                                    Ok((pid, offset)) => MeshResponse::Published {
+                                router.publish_stream_keyed(&queue, &topic, payload, now_ms)
+                            } else {
+                                router
+                                    .publish_stream(&queue, payload)
+                                    .map(|off| (0usize, off))
+                            };
+                            drop(router);
+                            match res {
+                                Ok((pid, offset)) => {
+                                    self.dispatcher.notify_queue_watchers(
+                                        &queue,
+                                        ServerPush::StreamAvailable {
+                                            queue: Arc::from(queue.as_str()),
+                                        },
+                                    );
+                                    MeshResponse::Published {
                                         offset,
                                         deduplicated: false,
                                         partition: pid,
-                                    },
-                                    Err(e) => MeshResponse::Error(e.to_string()),
+                                    }
                                 }
-                            } else {
-                                match router.publish_stream(&queue, payload) {
-                                    Ok(offset) => MeshResponse::Published {
-                                        offset,
-                                        deduplicated: false,
-                                        partition: 0,
-                                    },
-                                    Err(e) => MeshResponse::Error(e.to_string()),
-                                }
+                                Err(e) => MeshResponse::Error(e.to_string()),
                             }
                         }
                     }
@@ -587,7 +723,7 @@ impl AxonStateMachine {
                     let mut published_count = 0u32;
                     match q_type {
                         QueueType::PubSub => {
-                            let mut session_buffers = Vec::new();
+                            let mut batch_matches = Vec::with_capacity(payloads.len());
                             for payload in payloads {
                                 let payload_bytes = Bytes::from(payload);
                                 match router.publish_pubsub(
@@ -597,18 +733,41 @@ impl AxonStateMachine {
                                     retain,
                                 ) {
                                     Ok(matched) => {
-                                        for sub_id in matched {
-                                            session_buffers.push((sub_id, payload_bytes.clone()));
+                                        if !matched.is_empty() {
+                                            batch_matches.push((payload_bytes, matched));
                                         }
                                         published_count += 1;
                                     }
                                     Err(_) => break,
                                 }
                             }
-                            if !session_buffers.is_empty() {
-                                let mut sessions = self.sessions.write().await;
-                                for (sub_id, payload_bytes) in session_buffers {
-                                    sessions.buffer_missed_message(&sub_id, payload_bytes);
+                            drop(router);
+
+                            if !batch_matches.is_empty() {
+                                let q_arc: Arc<str> = Arc::from(queue.as_str());
+                                let t_arc: Arc<str> = Arc::from(topic.as_str());
+                                for (idx, (payload_bytes, matched)) in
+                                    batch_matches.iter().enumerate()
+                                {
+                                    self.dispatcher.deliver_pubsub_matched(
+                                        matched,
+                                        &q_arc,
+                                        &t_arc,
+                                        idx as u64,
+                                        payload_bytes,
+                                        retain,
+                                    );
+                                }
+                                if self.has_disconnected_grace_sessions() {
+                                    let mut sessions = self.sessions.write().await;
+                                    for (payload_bytes, matched) in &batch_matches {
+                                        for sub_id in matched {
+                                            sessions.buffer_missed_message(
+                                                sub_id,
+                                                payload_bytes.clone(),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -622,9 +781,22 @@ impl AxonStateMachine {
                                     None,
                                     now_ms,
                                 ) {
-                                    Ok(_) => published_count += 1,
+                                    Ok((msg_id, _)) => {
+                                        if msg_id != u64::MAX {
+                                            published_count += 1;
+                                        }
+                                    }
                                     Err(_) => break,
                                 }
+                            }
+                            drop(router);
+                            if published_count > 0 && deliver_at_ms.is_none_or(|d| d <= now_ms) {
+                                self.dispatcher.notify_queue_watchers(
+                                    &queue,
+                                    ServerPush::WorkQueueAvailable {
+                                        queue: Arc::from(queue.as_str()),
+                                    },
+                                );
                             }
                         }
                         QueueType::MultiConsumer => {
@@ -632,6 +804,15 @@ impl AxonStateMachine {
                             if let Ok(offsets) = router.publish_stream_batch(&queue, byte_payloads)
                             {
                                 published_count = offsets.len() as u32;
+                            }
+                            drop(router);
+                            if published_count > 0 {
+                                self.dispatcher.notify_queue_watchers(
+                                    &queue,
+                                    ServerPush::StreamAvailable {
+                                        queue: Arc::from(queue.as_str()),
+                                    },
+                                );
                             }
                         }
                     }
@@ -648,20 +829,37 @@ impl AxonStateMachine {
                 session_id,
                 pattern,
             } => {
-                let mut router = self.router.write().await;
-                let _ = router.subscribe_pubsub(&queue, &session_id, &pattern);
-                let mut sessions = self.sessions.write().await;
-                sessions.add_subscription(&session_id, &pattern);
+                let prefix = format!("{}:", queue);
+                let raw_pattern = pattern.strip_prefix(&prefix).unwrap_or(&pattern);
+                let full_sub = format!("{}:{}", queue, raw_pattern);
+                {
+                    let mut router = self.router.write().await;
+                    let _ = router.subscribe_pubsub(&queue, &session_id, raw_pattern);
+                }
+                {
+                    let mut sessions = self.sessions.write().await;
+                    sessions.add_subscription(&session_id, &full_sub);
+                }
                 MeshResponse::Ok
             }
 
             MeshCommand::Unsubscribe {
-                queue: _,
+                queue,
                 session_id,
                 pattern,
             } => {
-                let mut sessions = self.sessions.write().await;
-                sessions.remove_subscription(&session_id, &pattern);
+                let prefix = format!("{}:", queue);
+                let raw_pattern = pattern.strip_prefix(&prefix).unwrap_or(&pattern);
+                let full_sub = format!("{}:{}", queue, raw_pattern);
+                {
+                    let mut router = self.router.write().await;
+                    let _ = router.unsubscribe_pubsub(&queue, &session_id, raw_pattern);
+                }
+                {
+                    let mut sessions = self.sessions.write().await;
+                    sessions.remove_subscription(&session_id, &full_sub);
+                    sessions.remove_subscription(&session_id, raw_pattern);
+                }
                 MeshResponse::Ok
             }
 
@@ -689,8 +887,26 @@ impl AxonStateMachine {
                 message_id,
                 consumer_id,
             } => {
-                let mut router = self.router.write().await;
-                let _ = router.ack(&queue, message_id, &consumer_id);
+                let has_ready = {
+                    let mut router = self.router.write().await;
+                    let acked = router
+                        .ack(&queue, message_id, &consumer_id)
+                        .unwrap_or(false);
+                    acked
+                        && matches!(
+                            router.get_queue(&queue),
+                            Some(axon_engine::QueueInstance::SingleConsumer { processor, .. })
+                                if processor.ready_len() > 0
+                        )
+                };
+                if has_ready {
+                    self.dispatcher.notify_queue_watchers(
+                        &queue,
+                        ServerPush::WorkQueueAvailable {
+                            queue: Arc::from(queue.as_str()),
+                        },
+                    );
+                }
                 MeshResponse::Ok
             }
 
@@ -702,15 +918,45 @@ impl AxonStateMachine {
                 backoff_delay_ms,
                 now_ms,
             } => {
-                let mut router = self.router.write().await;
-                let _ = router.nack_with_backoff(
-                    &queue,
-                    message_id,
-                    &consumer_id,
-                    max_retries,
-                    backoff_delay_ms,
-                    now_ms,
-                );
+                let (outcome, dlq_target) = {
+                    let mut router = self.router.write().await;
+                    let dlq = router
+                        .get_queue(&queue)
+                        .and_then(|q| q.config().dlq.clone());
+                    let res = router
+                        .nack_with_backoff(
+                            &queue,
+                            message_id,
+                            &consumer_id,
+                            max_retries,
+                            backoff_delay_ms,
+                            now_ms,
+                        )
+                        .ok()
+                        .flatten();
+                    (res, dlq)
+                };
+                match outcome {
+                    Some(NackOutcome::Requeued) if backoff_delay_ms.is_none_or(|d| d == 0) => {
+                        self.dispatcher.notify_queue_watchers(
+                            &queue,
+                            ServerPush::WorkQueueAvailable {
+                                queue: Arc::from(queue.as_str()),
+                            },
+                        );
+                    }
+                    Some(NackOutcome::DeadLetter(_)) => {
+                        if let Some(dlq_name) = dlq_target {
+                            self.dispatcher.notify_queue_watchers(
+                                &dlq_name,
+                                ServerPush::WorkQueueAvailable {
+                                    queue: Arc::from(dlq_name.as_str()),
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
                 MeshResponse::Ok
             }
 
@@ -755,6 +1001,10 @@ impl AxonStateMachine {
                 let mut sessions = self.sessions.write().await;
                 let (token, epoch) =
                     sessions.register_session(&session_id, requested_grace_ms, max_grace_ms);
+                self.disconnected_grace_flag.store(
+                    sessions.has_disconnected_grace_sessions(),
+                    Ordering::Release,
+                );
                 MeshResponse::SessionRegistered {
                     resume_token: token,
                     epoch,
@@ -764,6 +1014,10 @@ impl AxonStateMachine {
             MeshCommand::DisconnectSession { session_id, now_ms } => {
                 let mut sessions = self.sessions.write().await;
                 let _ = sessions.disconnect_session(&session_id, now_ms);
+                self.disconnected_grace_flag.store(
+                    sessions.has_disconnected_grace_sessions(),
+                    Ordering::Release,
+                );
                 MeshResponse::Ok
             }
 
@@ -773,7 +1027,12 @@ impl AxonStateMachine {
                 now_ms,
             } => {
                 let mut sessions = self.sessions.write().await;
-                match sessions.resume_session(&session_id, &resume_token, now_ms) {
+                let res = sessions.resume_session(&session_id, &resume_token, now_ms);
+                self.disconnected_grace_flag.store(
+                    sessions.has_disconnected_grace_sessions(),
+                    Ordering::Release,
+                );
+                match res {
                     Ok((missed, overflow, _new_token, epoch)) => MeshResponse::SessionResumed {
                         missed_count: missed.len(),
                         missed_messages: missed.into_iter().map(|b| b.to_vec()).collect(),
@@ -785,8 +1044,32 @@ impl AxonStateMachine {
             }
 
             MeshCommand::ExpireSession { now_ms } => {
-                let mut sessions = self.sessions.write().await;
-                let _ = sessions.expire_sessions(now_ms);
+                let expired_subs: Vec<(String, Vec<String>)> = {
+                    let mut sessions = self.sessions.write().await;
+                    let expired_ids = sessions.expire_sessions(now_ms);
+                    self.disconnected_grace_flag.store(
+                        sessions.has_disconnected_grace_sessions(),
+                        Ordering::Release,
+                    );
+                    expired_ids
+                        .into_iter()
+                        .filter_map(|sid| {
+                            sessions
+                                .get_session(&sid)
+                                .map(|s| (sid, s.subscriptions.iter().cloned().collect()))
+                        })
+                        .collect()
+                };
+                if !expired_subs.is_empty() {
+                    let mut router = self.router.write().await;
+                    for (sid, subs) in expired_subs {
+                        for sub in subs {
+                            if let Some((q, pat)) = sub.split_once(':') {
+                                let _ = router.unsubscribe_pubsub(q, &sid, pat);
+                            }
+                        }
+                    }
+                }
                 MeshResponse::Ok
             }
 
@@ -795,19 +1078,45 @@ impl AxonStateMachine {
                 now_ms,
                 max_retries,
             } => {
-                let mut router = self.router.write().await;
-                if let Some(axon_engine::QueueInstance::SingleConsumer { config, processor }) =
-                    router.get_queue_mut(&queue)
+                let mut any_requeued = false;
+                let mut dlq_notified: Option<String> = None;
                 {
-                    let dlq_target = config.dlq.clone();
-                    let outcomes = processor.expire_leases(now_ms, max_retries);
-                    for (_id, outcome) in outcomes {
-                        if let axon_engine::LeaseExpiryOutcome::DeadLetter(item) = outcome
-                            && let Some(ref dlq_name) = dlq_target
-                        {
-                            let _ = router.publish_work_queue(dlq_name, item.payload);
+                    let mut router = self.router.write().await;
+                    if let Some(axon_engine::QueueInstance::SingleConsumer { config, processor }) =
+                        router.get_queue_mut(&queue)
+                    {
+                        let dlq_target = config.dlq.clone();
+                        let outcomes = processor.expire_leases(now_ms, max_retries);
+                        for (_id, outcome) in outcomes {
+                            match outcome {
+                                axon_engine::LeaseExpiryOutcome::Requeued => {
+                                    any_requeued = true;
+                                }
+                                axon_engine::LeaseExpiryOutcome::DeadLetter(item) => {
+                                    if let Some(ref dlq_name) = dlq_target {
+                                        let _ = router.publish_work_queue(dlq_name, item.payload);
+                                        dlq_notified = Some(dlq_name.clone());
+                                    }
+                                }
+                            }
                         }
                     }
+                }
+                if any_requeued {
+                    self.dispatcher.notify_queue_watchers(
+                        &queue,
+                        ServerPush::WorkQueueAvailable {
+                            queue: Arc::from(queue.as_str()),
+                        },
+                    );
+                }
+                if let Some(dlq_name) = dlq_notified {
+                    self.dispatcher.notify_queue_watchers(
+                        &dlq_name,
+                        ServerPush::WorkQueueAvailable {
+                            queue: Arc::from(dlq_name.as_str()),
+                        },
+                    );
                 }
                 MeshResponse::Ok
             }
@@ -895,9 +1204,22 @@ impl AxonStateMachine {
                 target_queue,
                 limit,
             } => {
-                let mut router = self.router.write().await;
-                match router.replay_dlq(&dlq_name, &target_queue, limit) {
-                    Ok(count) => MeshResponse::Replayed { count },
+                let res = {
+                    let mut router = self.router.write().await;
+                    router.replay_dlq(&dlq_name, &target_queue, limit)
+                };
+                match res {
+                    Ok(count) => {
+                        if count > 0 {
+                            self.dispatcher.notify_queue_watchers(
+                                &target_queue,
+                                ServerPush::WorkQueueAvailable {
+                                    queue: Arc::from(target_queue.as_str()),
+                                },
+                            );
+                        }
+                        MeshResponse::Replayed { count }
+                    }
                     Err(e) => MeshResponse::Error(e.to_string()),
                 }
             }
@@ -1082,6 +1404,7 @@ impl RaftStateMachine<MeshTypeConfig> for AxonStateMachine {
                     .write()
                     .await
                     .import_snapshot(full_snapshot.quotas);
+                self.rehydrate_subscriptions_and_grace().await;
             }
         }
 

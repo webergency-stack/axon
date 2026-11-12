@@ -805,3 +805,139 @@ fn test_stream_12_partitions_keyed_routing_and_independent_partition_cursors() {
         .unwrap();
     assert!(empty_records.is_empty());
 }
+
+#[test]
+fn test_pubsub_1000_fanout_slot_interning_dedup_and_slot_reuse() {
+    use axon_engine::processor::pubsub::MatchedSubscribers;
+
+    let mut ps = PubSubProcessor::new();
+
+    // 1. Subscribe 1,000 sessions to an exact topic -> Shared(Arc<[Arc<str>]>) zero-alloc snapshot
+    for i in 0..1_000 {
+        ps.subscribe(&format!("sub-{i}"), "telemetry/fleet/gps");
+    }
+    // Duplicate subscription by existing session must be idempotent
+    ps.subscribe("sub-0", "telemetry/fleet/gps");
+    assert_eq!(ps.active_subscriber_slots(), 1_000);
+    assert_eq!(ps.wildcard_subscription_count(), 0);
+
+    let exact_match = ps.match_subscribers("telemetry/fleet/gps");
+    assert_eq!(exact_match.len(), 1_000);
+    assert!(matches!(exact_match, MatchedSubscribers::Shared(_)));
+    assert!(exact_match.contains("sub-0"));
+    assert!(exact_match.contains("sub-999"));
+
+    // 2. Overlapping wildcards for the same & new sessions deduplicate cleanly via generation bitset
+    ps.subscribe("sub-0", "telemetry/+/gps");
+    ps.subscribe("sub-0", "telemetry/#");
+    ps.subscribe("sub-0", "#");
+    ps.subscribe("wildcard-only", "telemetry/+/gps");
+    ps.subscribe("wildcard-only", "telemetry/#");
+    assert_eq!(ps.active_subscriber_slots(), 1_001);
+    assert_eq!(ps.wildcard_subscription_count(), 5);
+
+    let multi_match = ps.match_subscribers("telemetry/fleet/gps");
+    assert_eq!(multi_match.len(), 1_001);
+    assert!(matches!(multi_match, MatchedSubscribers::Owned(_)));
+    assert!(multi_match.contains("sub-0"));
+    assert!(multi_match.contains("wildcard-only"));
+
+    // Single wildcard branch match (different leaf topic) still returns Shared without allocation
+    let single_wc = ps.match_subscribers("other/root/topic");
+    assert_eq!(single_wc.len(), 1);
+    assert!(matches!(single_wc, MatchedSubscribers::Shared(_)));
+    assert!(single_wc.contains("sub-0"));
+
+    // 3. Unsubscribe everything -> all slots & wildcard counters drop to 0 and free_slots are reused
+    ps.unsubscribe("sub-0", "telemetry/+/gps");
+    ps.unsubscribe("sub-0", "telemetry/#");
+    ps.unsubscribe("sub-0", "#");
+    ps.unsubscribe("wildcard-only", "telemetry/+/gps");
+    ps.unsubscribe("wildcard-only", "telemetry/#");
+    assert_eq!(ps.wildcard_subscription_count(), 0);
+    assert_eq!(ps.active_subscriber_slots(), 1_000);
+
+    for i in 0..1_000 {
+        ps.unsubscribe(&format!("sub-{i}"), "telemetry/fleet/gps");
+    }
+    assert_eq!(ps.active_subscriber_slots(), 0);
+    assert!(ps.match_subscribers("telemetry/fleet/gps").is_empty());
+
+    // Re-subscribing 50 new sessions reuses recycled SubscriberSlot indices
+    for i in 0..50 {
+        ps.subscribe(&format!("recycled-{i}"), "telemetry/fleet/gps");
+    }
+    assert_eq!(ps.active_subscriber_slots(), 50);
+    assert_eq!(ps.match_subscribers("telemetry/fleet/gps").len(), 50);
+}
+
+#[test]
+fn test_router_ephemeral_pubsub_and_session_grace_atomic_flag() {
+    let mut router = QueueRouter::new();
+    router
+        .create_queue(QueueConfig::new("live.events", QueueType::PubSub))
+        .unwrap();
+    router
+        .subscribe_pubsub("live.events", "s1", "orders/+")
+        .unwrap();
+    router
+        .subscribe_pubsub("live.events", "s2", "orders/eu")
+        .unwrap();
+
+    let (id1, matched1) = router
+        .match_pubsub_ephemeral("live.events", "orders/eu")
+        .unwrap();
+    let (id2, matched2) = router
+        .match_pubsub_ephemeral("live.events", "orders/us")
+        .unwrap();
+    assert_eq!(id2, id1 + 1);
+    assert_eq!(matched1.len(), 2);
+    assert_eq!(matched2.len(), 1);
+    assert!(matched2.contains("s1"));
+
+    router
+        .unsubscribe_pubsub("live.events", "s1", "orders/+")
+        .unwrap();
+    let (_, matched3) = router
+        .match_pubsub_ephemeral("live.events", "orders/us")
+        .unwrap();
+    assert!(matched3.is_empty());
+
+    // SessionRegistry atomic disconnected-grace tracking
+    let mut reg = SessionRegistry::new();
+    assert!(!reg.has_disconnected_grace_sessions());
+
+    // Zero-grace session disconnect terminates immediately -> counter stays 0
+    reg.register_session("ephemeral-client", 0, 10_000);
+    reg.disconnect_session("ephemeral-client", 100).unwrap();
+    assert!(!reg.has_disconnected_grace_sessions());
+
+    // Grace > 0 session disconnect increments counter; resume and expiry decrement it back to 0
+    let (tok, _) = reg.register_session("durable-client", 5_000, 10_000);
+    assert!(!reg.has_disconnected_grace_sessions());
+    reg.disconnect_session("durable-client", 200).unwrap();
+    assert!(reg.has_disconnected_grace_sessions());
+    assert_eq!(reg.disconnected_grace_count(), 1);
+
+    let (_, _, tok2, _) = reg.resume_session("durable-client", &tok, 500).unwrap();
+    assert!(!reg.has_disconnected_grace_sessions());
+
+    reg.disconnect_session("durable-client", 1_000).unwrap();
+    assert!(reg.has_disconnected_grace_sessions());
+    let snap = reg.export_snapshot();
+
+    let expired = reg.expire_sessions(7_000);
+    assert_eq!(expired.len(), 2);
+    assert!(expired.contains(&"durable-client".to_string()));
+    assert!(expired.contains(&"ephemeral-client".to_string()));
+    assert!(!reg.has_disconnected_grace_sessions());
+
+    // Snapshot import accurately reconstructs disconnected_grace_count
+    let mut reg_restored = SessionRegistry::new();
+    reg_restored.import_snapshot(snap);
+    assert!(reg_restored.has_disconnected_grace_sessions());
+    let _ = reg_restored
+        .resume_session("durable-client", &tok2, 2_000)
+        .unwrap();
+    assert!(!reg_restored.has_disconnected_grace_sessions());
+}

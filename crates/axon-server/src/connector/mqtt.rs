@@ -1,5 +1,7 @@
 use std::collections::HashSet;
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axon_protocol::bytes::{Bytes, BytesMut};
@@ -8,14 +10,15 @@ use webergency_stack_core::net::{
     MqttConnAck, MqttPacket, MqttProperties, MqttPubAck, MqttPublish, MqttQoS, MqttSubAck,
     MqttUnsubAck, MqttVersion, TopicAliasTable,
 };
-use webergency_stack_core::rt::select;
+use webergency_stack_core::rt::{mpsc, select, spawn};
 
 use axon_engine::Permission;
 use axon_engine::processor::pubsub::matches_topic;
+use axon_mesh::dispatch::ServerPush;
 use axon_mesh::types::{MeshCommand, MeshResponse};
 use axon_mesh::write_or_forward;
 
-use crate::connector::connection::{BrokerEvent, ConnectionContext};
+use crate::connector::connection::ConnectionContext;
 
 /// Codec for OASIS MQTT v3.1.1 and v5.0 packets backed by `webergency_stack_core::net::wire::mqtt`.
 #[derive(Debug, Clone)]
@@ -99,6 +102,125 @@ fn current_time_ms() -> u64 {
         .as_millis() as u64
 }
 
+#[inline]
+fn mqtt_version_to_u8(ver: MqttVersion) -> u8 {
+    match ver {
+        MqttVersion::V311 => 4,
+        MqttVersion::V5 => 5,
+    }
+}
+
+#[inline]
+fn u8_to_mqtt_version(raw: u8) -> MqttVersion {
+    if raw == 4 {
+        MqttVersion::V311
+    } else {
+        MqttVersion::V5
+    }
+}
+
+#[inline]
+fn alloc_mqtt_packet_id(seq: &AtomicU16) -> u16 {
+    loop {
+        let cur = seq.load(Ordering::Relaxed);
+        let next = cur.wrapping_add(1).max(1);
+        if seq
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return cur.max(1);
+        }
+    }
+}
+
+fn server_push_to_mqtt(
+    push: ServerPush,
+    subs: &std::sync::RwLock<Vec<(String, String, u8)>>,
+    ver_atom: &AtomicU8,
+    pkt_id_seq: &AtomicU16,
+) -> Option<(MqttPacket, MqttVersion)> {
+    match push {
+        ServerPush::PubSub {
+            queue,
+            topic,
+            message_id: _,
+            payload,
+            retain,
+        } => {
+            let matched_qos = {
+                let guard = subs.read().unwrap_or_else(|e| e.into_inner());
+                let mut best: Option<u8> = None;
+                for (sub_q, pattern, qos) in guard.iter() {
+                    if sub_q == queue.as_ref() && matches_topic(pattern, &topic) {
+                        best = Some(best.map_or(*qos, |prev| prev.max(*qos)));
+                    }
+                }
+                best
+            };
+
+            let qos_val = matched_qos?;
+            let qos = MqttQoS::from_u8(qos_val).unwrap_or(MqttQoS::AtMostOnce);
+            let pid = if qos != MqttQoS::AtMostOnce {
+                Some(alloc_mqtt_packet_id(pkt_id_seq))
+            } else {
+                None
+            };
+            let ver = u8_to_mqtt_version(ver_atom.load(Ordering::Acquire));
+            let out_pkt = MqttPacket::Publish(MqttPublish {
+                dup: false,
+                qos,
+                retain,
+                topic: topic.to_string(),
+                packet_id: pid,
+                properties: MqttProperties::default(),
+                payload: payload.to_vec(),
+            });
+            Some((out_pkt, ver))
+        }
+        _ => None,
+    }
+}
+
+async fn ensure_mqtt_queue_exists(
+    ctx: &ConnectionContext,
+    scoped_q: &str,
+    default_queue: &str,
+    default_queue_ready: &AtomicBool,
+    known_queues: &mut HashSet<String>,
+) {
+    if (scoped_q == default_queue && default_queue_ready.load(Ordering::Acquire))
+        || known_queues.contains(scoped_q)
+    {
+        return;
+    }
+
+    let router_exists = ctx
+        .state_machine
+        .router()
+        .read()
+        .await
+        .get_queue(scoped_q)
+        .is_some();
+
+    if !router_exists {
+        let upsert = MeshCommand::UpsertQueue {
+            name: scoped_q.to_string(),
+            queue_type: "pubsub".to_string(),
+            max_messages: 10_000,
+            max_bytes: 64 * 1024 * 1024,
+            overflow_policy: "drop-oldest".to_string(),
+            dlq: None,
+            partitions: None,
+        };
+        let _ = write_or_forward(&ctx.raft, &ctx.network_hub, upsert).await;
+    }
+
+    known_queues.insert(scoped_q.to_string());
+    if scoped_q == default_queue {
+        default_queue_ready.store(true, Ordering::Release);
+    }
+}
+
 /// Runs an MQTT v3.1.1 / v5.0 client session over any async stream (`TcpStream` or `AsyncTlsStream`).
 pub async fn run_mqtt_stream<S>(
     stream: S,
@@ -109,431 +231,580 @@ pub async fn run_mqtt_stream<S>(
 where
     S: AsyncStream,
 {
+    let initial_ready = ctx
+        .state_machine
+        .router()
+        .read()
+        .await
+        .get_queue(&default_queue)
+        .is_some();
+    let ready_flag = Arc::new(AtomicBool::new(initial_ready));
+    run_mqtt_stream_cached(stream, ctx, default_queue, ready_flag, max_frame_size).await
+}
+
+/// Runs an MQTT v3.1.1 / v5.0 client session with listener-shared `default_queue_ready` caching,
+/// sharded `SessionDispatcher` push delivery, and 64-frame socket write coalescing.
+pub async fn run_mqtt_stream_cached<S>(
+    stream: S,
+    ctx: ConnectionContext,
+    default_queue: String,
+    default_queue_ready: Arc<AtomicBool>,
+    max_frame_size: usize,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    S: AsyncStream,
+{
     let framed = Framed::new(stream, MqttCodec::new(max_frame_size));
     let (mut sink, mut stream_rx) = framed.try_split()?;
-    let mut event_rx = ctx.event_tx.subscribe();
+
+    let conn_id = ctx.state_machine.dispatcher().alloc_conn_id();
+    let (out_tx, mut out_rx) = mpsc::channel::<(MqttPacket, MqttVersion)>(1024);
+    let (push_tx, mut push_rx) = mpsc::channel::<ServerPush>(4096);
+    let shared_subs: Arc<std::sync::RwLock<Vec<(String, String, u8)>>> =
+        Arc::new(std::sync::RwLock::new(Vec::new()));
+    let negotiated_version = Arc::new(AtomicU8::new(mqtt_version_to_u8(MqttVersion::V5)));
+    let next_out_packet_id = Arc::new(AtomicU16::new(1));
+
+    let writer_subs = shared_subs.clone();
+    let writer_ver = negotiated_version.clone();
+    let writer_pkt_id = next_out_packet_id.clone();
+
+    // Dedicated MQTT coalescing writer task (up to 64 packets per flush)
+    let writer_handle = spawn(async move {
+        enum MqttOutbound {
+            Direct(Option<(MqttPacket, MqttVersion)>),
+            Push(Option<ServerPush>),
+        }
+        loop {
+            let item = select! {
+                d = out_rx.recv() => MqttOutbound::Direct(d),
+                p = push_rx.recv() => MqttOutbound::Push(p),
+            };
+            match item {
+                MqttOutbound::Direct(Some(pkt)) => {
+                    if sink.feed(pkt).await.is_err() {
+                        break;
+                    }
+                    for _ in 0..63 {
+                        if let Some(next_direct) = out_rx.try_recv() {
+                            if sink.feed(next_direct).await.is_err() {
+                                break;
+                            }
+                        } else if let Some(next_push) = push_rx.try_recv() {
+                            if let Some(mp) = server_push_to_mqtt(
+                                next_push,
+                                &writer_subs,
+                                &writer_ver,
+                                &writer_pkt_id,
+                            ) && sink.feed(mp).await.is_err()
+                            {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if sink.flush::<(MqttPacket, MqttVersion)>().await.is_err() {
+                        break;
+                    }
+                }
+                MqttOutbound::Push(Some(push)) => {
+                    let mut fed = false;
+                    if let Some(mp) =
+                        server_push_to_mqtt(push, &writer_subs, &writer_ver, &writer_pkt_id)
+                    {
+                        if sink.feed(mp).await.is_err() {
+                            break;
+                        }
+                        fed = true;
+                    }
+                    for _ in 0..63 {
+                        if let Some(next_direct) = out_rx.try_recv() {
+                            if sink.feed(next_direct).await.is_err() {
+                                break;
+                            }
+                            fed = true;
+                        } else if let Some(next_push) = push_rx.try_recv() {
+                            if let Some(mp) = server_push_to_mqtt(
+                                next_push,
+                                &writer_subs,
+                                &writer_ver,
+                                &writer_pkt_id,
+                            ) {
+                                if sink.feed(mp).await.is_err() {
+                                    break;
+                                }
+                                fed = true;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if fed && sink.flush::<(MqttPacket, MqttVersion)>().await.is_err() {
+                        break;
+                    }
+                }
+                MqttOutbound::Direct(None) | MqttOutbound::Push(None) => {
+                    let mut pending = false;
+                    while let Some(d) = out_rx.try_recv() {
+                        if sink.feed(d).await.is_err() {
+                            break;
+                        }
+                        pending = true;
+                    }
+                    while let Some(p) = push_rx.try_recv() {
+                        if let Some(mp) =
+                            server_push_to_mqtt(p, &writer_subs, &writer_ver, &writer_pkt_id)
+                        {
+                            if sink.feed(mp).await.is_err() {
+                                break;
+                            }
+                            pending = true;
+                        }
+                    }
+                    if pending {
+                        let _ = sink.flush::<(MqttPacket, MqttVersion)>().await;
+                    }
+                    break;
+                }
+            }
+        }
+    });
 
     let mut version = MqttVersion::V5;
     let mut client_id: Option<String> = None;
+    let mut session_registered = false;
     let mut authenticated_tenant = "default".to_string();
     let mut authenticated_roles = vec!["admin".to_string()];
     let mut grace_ms = 0u64;
     let mut topic_aliases = TopicAliasTable::new(64);
-    // (scoped_queue, topic_filter, qos)
-    let mut subscriptions: HashSet<(String, String, u8)> = HashSet::new();
-    let mut next_out_packet_id: u16 = 1;
+    let mut known_queues: HashSet<String> = HashSet::new();
 
-    loop {
-        select! {
-            inbound = stream_rx.next() => {
-                let Some(frame_res) = inbound else {
+    // Pure inbound MQTT reader loop (never cancelled by outbound broker events)
+    while let Some(frame_res) = stream_rx.next().await {
+        let (pkt, pkt_ver) = match frame_res {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        if pkt_ver != version {
+            version = pkt_ver;
+            negotiated_version.store(mqtt_version_to_u8(version), Ordering::Release);
+        }
+
+        match pkt {
+            MqttPacket::Connect(conn) => {
+                if ctx.is_draining.load(Ordering::Relaxed) {
+                    let ack = MqttPacket::ConnAck(MqttConnAck {
+                        session_present: false,
+                        reason_code: 0x89, // Server Busy
+                        properties: MqttProperties::default(),
+                    });
+                    let _ = out_tx.send((ack, version)).await;
                     break;
-                };
-                let (pkt, pkt_ver) = match frame_res {
-                    Ok(v) => v,
-                    Err(_) => break,
-                };
-                version = pkt_ver;
+                }
 
-                match pkt {
-                    MqttPacket::Connect(conn) => {
-                        if ctx.is_draining.load(std::sync::atomic::Ordering::Relaxed) {
+                // Authenticate if credentials are provided
+                let token_candidate = conn
+                    .password
+                    .as_ref()
+                    .and_then(|p| std::str::from_utf8(p).ok())
+                    .or(conn.username.as_deref());
+
+                if let Some(token) = token_candidate {
+                    let resolved = match ctx
+                        .auth_provider
+                        .authenticate_token(token)
+                        .or_else(|_| ctx.auth_provider.authenticate_jwt(token))
+                    {
+                        Ok(id) => Some(id),
+                        Err(_) => ctx
+                            .state_machine
+                            .acls()
+                            .read()
+                            .await
+                            .authenticate_dynamic(token, conn.username.as_deref()),
+                    };
+                    match resolved {
+                        Some(identity) => {
+                            authenticated_tenant = identity.tenant_id.clone();
+                            authenticated_roles = identity.get_roles();
+                        }
+                        None => {
                             let ack = MqttPacket::ConnAck(MqttConnAck {
                                 session_present: false,
-                                reason_code: 0x89, // Server Busy
+                                reason_code: if version == MqttVersion::V5 {
+                                    0x87
+                                } else {
+                                    0x05
+                                },
                                 properties: MqttProperties::default(),
                             });
-                            let _ = sink.send((ack, version)).await;
-                            break;
-                        }
-
-                        // Authenticate if credentials are provided
-                        let token_candidate = conn
-                            .password
-                            .as_ref()
-                            .and_then(|p| std::str::from_utf8(p).ok())
-                            .or(conn.username.as_deref());
-
-                        if let Some(token) = token_candidate {
-                            let resolved = match ctx
-                                .auth_provider
-                                .authenticate_token(token)
-                                .or_else(|_| ctx.auth_provider.authenticate_jwt(token))
-                            {
-                                Ok(id) => Some(id),
-                                Err(_) => ctx
-                                    .state_machine
-                                    .acls()
-                                    .read()
-                                    .await
-                                    .authenticate_dynamic(token, conn.username.as_deref()),
-                            };
-                            match resolved {
-                                Some(identity) => {
-                                    authenticated_tenant = identity.tenant_id.clone();
-                                    authenticated_roles = identity.get_roles();
-                                }
-                                None => {
-                                    let ack = MqttPacket::ConnAck(MqttConnAck {
-                                        session_present: false,
-                                        reason_code: if version == MqttVersion::V5 { 0x87 } else { 0x05 },
-                                        properties: MqttProperties::default(),
-                                    });
-                                    let _ = sink.send((ack, version)).await;
-                                    break;
-                                }
-                            }
-                        }
-
-                        let cid = if conn.client_id.is_empty() {
-                            format!("mqtt-auto-{}", current_time_ms())
-                        } else {
-                            conn.client_id.clone()
-                        };
-
-                        grace_ms = conn
-                            .properties
-                            .session_expiry_interval
-                            .map(|secs| (secs as u64) * 1000)
-                            .unwrap_or(if conn.clean_start { 0 } else { ctx.default_grace_period_ms });
-
-                        let reg_cmd = MeshCommand::RegisterSession {
-                            session_id: cid.clone(),
-                            requested_grace_ms: grace_ms,
-                            max_grace_ms: ctx.max_grace_period_ms,
-                        };
-                        let _ = write_or_forward(&ctx.raft, &ctx.network_hub, reg_cmd).await;
-
-                        let mut ack_props = MqttProperties::default();
-                        if version == MqttVersion::V5 {
-                            ack_props.topic_alias_maximum = Some(64);
-                            if conn.client_id.is_empty() {
-                                ack_props.assigned_client_identifier = Some(cid.clone());
-                            }
-                        }
-
-                        client_id = Some(cid);
-
-                        let ack = MqttPacket::ConnAck(MqttConnAck {
-                            session_present: false,
-                            reason_code: 0x00,
-                            properties: ack_props,
-                        });
-                        if sink.send((ack, version)).await.is_err() {
+                            let _ = out_tx.send((ack, version)).await;
                             break;
                         }
                     }
+                }
 
-                    MqttPacket::Publish(pub_pkt) => {
-                        if client_id.is_none() {
-                            break;
-                        }
+                if session_registered && let Some(ref old_cid) = client_id {
+                    ctx.state_machine
+                        .dispatcher()
+                        .unregister_session(old_cid, conn_id);
+                    session_registered = false;
+                }
 
-                        // Resolve MQTT v5 topic alias
-                        let resolved_topic = if let Some(alias) = pub_pkt.properties.topic_alias {
-                            if !pub_pkt.topic.is_empty() {
-                                let _ = topic_aliases.register_remote(alias, pub_pkt.topic.clone());
-                                pub_pkt.topic.clone()
-                            } else if let Some(existing) = topic_aliases.resolve(alias) {
-                                existing.to_string()
-                            } else {
-                                break;
-                            }
-                        } else {
-                            pub_pkt.topic.clone()
-                        };
+                let cid = if conn.client_id.is_empty() {
+                    format!("mqtt-auto-{}-{}", current_time_ms(), conn_id)
+                } else {
+                    conn.client_id.clone()
+                };
 
-                        let explicit_q = pub_pkt.properties.get_user_property("queue");
-                        let (raw_q, topic_str) =
-                            resolve_queue_and_topic(&resolved_topic, explicit_q, &default_queue);
+                grace_ms = conn
+                    .properties
+                    .session_expiry_interval
+                    .map(|secs| (secs as u64) * 1000)
+                    .unwrap_or(if conn.clean_start {
+                        0
+                    } else {
+                        ctx.default_grace_period_ms
+                    });
 
-                        let scoped_q = if authenticated_tenant == "default"
-                            || authenticated_tenant == "*"
-                            || raw_q.contains('/')
-                        {
-                            raw_q.to_string()
-                        } else {
-                            format!("{}/{}", authenticated_tenant, raw_q)
-                        };
+                let reg_cmd = MeshCommand::RegisterSession {
+                    session_id: cid.clone(),
+                    requested_grace_ms: grace_ms,
+                    max_grace_ms: ctx.max_grace_period_ms,
+                };
+                let _ = write_or_forward(&ctx.raft, &ctx.network_hub, reg_cmd).await;
 
-                        // Verify ACL
-                        let allowed = {
-                            let acl = ctx.state_machine.acls().read().await;
-                            acl.is_authorized_tenant(
-                                &authenticated_tenant,
-                                &authenticated_roles,
-                                Permission::Publish,
-                                &scoped_q,
-                            )
-                        };
-                        if !allowed {
-                            if let Some(pid) = pub_pkt.packet_id {
-                                let nack = MqttPacket::PubAck(MqttPubAck {
-                                    packet_id: pid,
-                                    reason_code: 0x87, // Not Authorized
-                                });
-                                let _ = sink.send((nack, version)).await;
-                            }
-                            continue;
-                        }
-
-                        // Ensure target PubSub queue exists if using default_queue
-                        {
-                            let router_exists = ctx
-                                .state_machine
-                                .router()
-                                .read()
-                                .await
-                                .get_queue(&scoped_q)
-                                .is_some();
-                            if !router_exists {
-                                let upsert = MeshCommand::UpsertQueue {
-                                    name: scoped_q.clone(),
-                                    queue_type: "pubsub".to_string(),
-                                    max_messages: 10_000,
-                                    max_bytes: 64 * 1024 * 1024,
-                                    overflow_policy: "drop-oldest".to_string(),
-                                    dlq: None,
-                                    partitions: None,
-                                };
-                                let _ = write_or_forward(&ctx.raft, &ctx.network_hub, upsert).await;
-                            }
-                        }
-
-                        let cmd = MeshCommand::Publish {
-                            queue: scoped_q.clone(),
-                            topic: topic_str.to_string(),
-                            payload: pub_pkt.payload.clone(),
-                            retain: pub_pkt.retain,
-                            deliver_at_ms: None,
-                            job_id: None,
-                            priority: None,
-                            partition: None,
-                            repeat_every_ms: None,
-                            now_ms: current_time_ms(),
-                        };
-
-                        if let Ok(MeshResponse::Published { .. }) =
-                            write_or_forward(&ctx.raft, &ctx.network_hub, cmd).await
-                        {
-                            let _ = ctx.event_tx.send(BrokerEvent::PubSubMessage {
-                                queue: scoped_q,
-                                topic: topic_str.to_string(),
-                                payload: Bytes::from(pub_pkt.payload),
-                                retain: pub_pkt.retain,
-                            });
-
-                            if pub_pkt.qos != MqttQoS::AtMostOnce
-                                && let Some(pid) = pub_pkt.packet_id
-                            {
-                                let puback = MqttPacket::PubAck(MqttPubAck {
-                                    packet_id: pid,
-                                    reason_code: 0x00,
-                                });
-                                if sink.send((puback, version)).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
+                let mut ack_props = MqttProperties::default();
+                if version == MqttVersion::V5 {
+                    ack_props.topic_alias_maximum = Some(64);
+                    if conn.client_id.is_empty() {
+                        ack_props.assigned_client_identifier = Some(cid.clone());
                     }
+                }
 
-                    MqttPacket::Subscribe(sub_pkt) => {
-                        let Some(ref cid) = client_id else {
-                            break;
-                        };
+                client_id = Some(cid);
 
-                        let explicit_q = sub_pkt.properties.get_user_property("queue");
-                        let mut return_codes = Vec::with_capacity(sub_pkt.subscriptions.len());
-                        let mut retained_to_deliver = Vec::new();
+                let ack = MqttPacket::ConnAck(MqttConnAck {
+                    session_present: false,
+                    reason_code: 0x00,
+                    properties: ack_props,
+                });
+                if out_tx.send((ack, version)).await.is_err() {
+                    break;
+                }
+            }
 
-                        for sub in &sub_pkt.subscriptions {
-                            let (raw_q, pattern) = resolve_queue_and_topic(
-                                &sub.topic_filter,
-                                explicit_q,
-                                &default_queue,
-                            );
-                            let scoped_q = if authenticated_tenant == "default"
-                                || authenticated_tenant == "*"
-                                || raw_q.contains('/')
-                            {
-                                raw_q.to_string()
-                            } else {
-                                format!("{}/{}", authenticated_tenant, raw_q)
-                            };
+            MqttPacket::Publish(pub_pkt) => {
+                if client_id.is_none() {
+                    break;
+                }
 
-                            // Ensure queue exists
-                            {
-                                let router_exists = ctx
-                                    .state_machine
-                                    .router()
-                                    .read()
-                                    .await
-                                    .get_queue(&scoped_q)
-                                    .is_some();
-                                if !router_exists {
-                                    let upsert = MeshCommand::UpsertQueue {
-                                        name: scoped_q.clone(),
-                                        queue_type: "pubsub".to_string(),
-                                        max_messages: 10_000,
-                                        max_bytes: 64 * 1024 * 1024,
-                                        overflow_policy: "drop-oldest".to_string(),
-                                        dlq: None,
-                                        partitions: None,
-                                    };
-                                    let _ = write_or_forward(&ctx.raft, &ctx.network_hub, upsert).await;
-                                }
-                            }
-
-                            let cmd = MeshCommand::Subscribe {
-                                queue: scoped_q.clone(),
-                                session_id: cid.clone(),
-                                pattern: pattern.to_string(),
-                            };
-                            let _ = write_or_forward(&ctx.raft, &ctx.network_hub, cmd).await;
-                            subscriptions.insert((
-                                scoped_q.clone(),
-                                pattern.to_string(),
-                                sub.qos as u8,
-                            ));
-                            return_codes.push(sub.qos as u8);
-
-                            // Collect matching retained messages
-                            let router = ctx.state_machine.router().read().await;
-                            if let Some(axon_engine::QueueInstance::PubSub { processor, .. }) =
-                                router.get_queue(&scoped_q)
-                            {
-                                for (ret_topic, ret_bytes) in processor.export_retained() {
-                                    if matches_topic(pattern, &ret_topic) {
-                                        retained_to_deliver.push((
-                                            ret_topic,
-                                            ret_bytes.to_vec(),
-                                            sub.qos,
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-
-                        let suback = MqttPacket::SubAck(MqttSubAck {
-                            packet_id: sub_pkt.packet_id,
-                            return_codes,
-                        });
-                        if sink.send((suback, version)).await.is_err() {
-                            break;
-                        }
-
-                        for (ret_topic, ret_payload, qos) in retained_to_deliver {
-                            let pid = if qos != MqttQoS::AtMostOnce {
-                                let id = next_out_packet_id;
-                                next_out_packet_id = next_out_packet_id.wrapping_add(1).max(1);
-                                Some(id)
-                            } else {
-                                None
-                            };
-                            let pkt = MqttPacket::Publish(MqttPublish {
-                                dup: false,
-                                qos,
-                                retain: true,
-                                topic: ret_topic,
-                                packet_id: pid,
-                                properties: MqttProperties::default(),
-                                payload: ret_payload,
-                            });
-                            if sink.send((pkt, version)).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-
-                    MqttPacket::Unsubscribe(unsub_pkt) => {
-                        let Some(ref cid) = client_id else {
-                            break;
-                        };
-                        let mut reason_codes = Vec::with_capacity(unsub_pkt.topic_filters.len());
-                        for tf in &unsub_pkt.topic_filters {
-                            let (raw_q, pattern) =
-                                resolve_queue_and_topic(tf, None, &default_queue);
-                            let scoped_q = if authenticated_tenant == "default"
-                                || authenticated_tenant == "*"
-                                || raw_q.contains('/')
-                            {
-                                raw_q.to_string()
-                            } else {
-                                format!("{}/{}", authenticated_tenant, raw_q)
-                            };
-                            let cmd = MeshCommand::Unsubscribe {
-                                queue: scoped_q.clone(),
-                                session_id: cid.clone(),
-                                pattern: pattern.to_string(),
-                            };
-                            let _ = write_or_forward(&ctx.raft, &ctx.network_hub, cmd).await;
-                            subscriptions.retain(|(q, p, _)| !(q == &scoped_q && p == pattern));
-                            reason_codes.push(0x00);
-                        }
-                        let unsuback = MqttPacket::UnsubAck(MqttUnsubAck {
-                            packet_id: unsub_pkt.packet_id,
-                            reason_codes,
-                        });
-                        if sink.send((unsuback, version)).await.is_err() {
-                            break;
-                        }
-                    }
-
-                    MqttPacket::PingReq => {
-                        if sink.send((MqttPacket::PingResp, version)).await.is_err() {
-                            break;
-                        }
-                    }
-
-                    MqttPacket::Disconnect(_) => {
-                        grace_ms = 0; // Clean disconnect
+                // Resolve MQTT v5 topic alias
+                let resolved_topic = if let Some(alias) = pub_pkt.properties.topic_alias {
+                    if !pub_pkt.topic.is_empty() {
+                        let _ = topic_aliases.register_remote(alias, pub_pkt.topic.clone());
+                        pub_pkt.topic.clone()
+                    } else if let Some(existing) = topic_aliases.resolve(alias) {
+                        existing.to_string()
+                    } else {
                         break;
                     }
+                } else {
+                    pub_pkt.topic.clone()
+                };
 
-                    _ => {}
-                }
-            },
+                let explicit_q = pub_pkt.properties.get_user_property("queue");
+                let (raw_q, topic_str) =
+                    resolve_queue_and_topic(&resolved_topic, explicit_q, &default_queue);
 
-            ev_res = event_rx.recv() => {
-                if let Ok(BrokerEvent::PubSubMessage {
-                    queue,
-                    topic,
-                    payload,
-                    retain,
-                }) = ev_res
+                let scoped_q = if authenticated_tenant == "default"
+                    || authenticated_tenant == "*"
+                    || raw_q.contains('/')
                 {
-                    let mut matched_qos: Option<u8> = None;
-                    for (sub_q, pattern, qos) in &subscriptions {
-                        if sub_q == &queue && matches_topic(pattern, &topic) {
-                            matched_qos = Some(matched_qos.map_or(*qos, |prev| prev.max(*qos)));
+                    raw_q.to_string()
+                } else {
+                    format!("{}/{}", authenticated_tenant, raw_q)
+                };
+
+                // Verify ACL
+                let allowed = {
+                    let acl = ctx.state_machine.acls().read().await;
+                    acl.is_authorized_tenant(
+                        &authenticated_tenant,
+                        &authenticated_roles,
+                        Permission::Publish,
+                        &scoped_q,
+                    )
+                };
+                if !allowed {
+                    if let Some(pid) = pub_pkt.packet_id {
+                        let nack = MqttPacket::PubAck(MqttPubAck {
+                            packet_id: pid,
+                            reason_code: 0x87, // Not Authorized
+                        });
+                        let _ = out_tx.send((nack, version)).await;
+                    }
+                    continue;
+                }
+
+                // Ensure target PubSub queue exists (O(1) atomic/local hit after first check)
+                ensure_mqtt_queue_exists(
+                    &ctx,
+                    &scoped_q,
+                    &default_queue,
+                    &default_queue_ready,
+                    &mut known_queues,
+                )
+                .await;
+
+                // Fast path: QoS 0 !retain ephemeral PubSub (zero Raft log, zero WAL sync_data)
+                if pub_pkt.qos == MqttQoS::AtMostOnce
+                    && !pub_pkt.retain
+                    && !ctx.state_machine.has_disconnected_grace_sessions()
+                {
+                    let payload_bytes = Bytes::from(pub_pkt.payload);
+                    match ctx
+                        .state_machine
+                        .publish_pubsub_ephemeral(
+                            ctx.node_id,
+                            &scoped_q,
+                            topic_str,
+                            payload_bytes.clone(),
+                            &ctx.network_hub,
+                            &ctx.peers,
+                        )
+                        .await
+                    {
+                        Ok(_) => continue,
+                        Err(axon_engine::QueueRouterError::QueueNotFound(_)) => {
+                            if scoped_q == default_queue {
+                                default_queue_ready.store(false, Ordering::Release);
+                            }
+                            known_queues.remove(&scoped_q);
+                            ensure_mqtt_queue_exists(
+                                &ctx,
+                                &scoped_q,
+                                &default_queue,
+                                &default_queue_ready,
+                                &mut known_queues,
+                            )
+                            .await;
+                            let _ = ctx
+                                .state_machine
+                                .publish_pubsub_ephemeral(
+                                    ctx.node_id,
+                                    &scoped_q,
+                                    topic_str,
+                                    payload_bytes,
+                                    &ctx.network_hub,
+                                    &ctx.peers,
+                                )
+                                .await;
+                            continue;
+                        }
+                        Err(_) => {
+                            let cmd = MeshCommand::Publish {
+                                queue: scoped_q,
+                                topic: topic_str.to_string(),
+                                payload: payload_bytes.to_vec(),
+                                retain: false,
+                                deliver_at_ms: None,
+                                job_id: None,
+                                priority: None,
+                                partition: None,
+                                repeat_every_ms: None,
+                                now_ms: current_time_ms(),
+                            };
+                            let _ = write_or_forward(&ctx.raft, &ctx.network_hub, cmd).await;
+                            continue;
                         }
                     }
+                }
 
-                    if let Some(qos_val) = matched_qos {
-                        let qos = MqttQoS::from_u8(qos_val).unwrap_or(MqttQoS::AtMostOnce);
-                        let pid = if qos != MqttQoS::AtMostOnce {
-                            let id = next_out_packet_id;
-                            next_out_packet_id = next_out_packet_id.wrapping_add(1).max(1);
-                            Some(id)
-                        } else {
-                            None
-                        };
-                        let out_pkt = MqttPacket::Publish(MqttPublish {
-                            dup: false,
-                            qos,
-                            retain,
-                            topic,
-                            packet_id: pid,
-                            properties: MqttProperties::default(),
-                            payload: payload.to_vec(),
-                        });
-                        if sink.send((out_pkt, version)).await.is_err() {
-                            break;
-                        }
+                // Durable Raft path (QoS 1+, retain=true, or disconnected grace sessions active)
+                let cmd = MeshCommand::Publish {
+                    queue: scoped_q,
+                    topic: topic_str.to_string(),
+                    payload: pub_pkt.payload,
+                    retain: pub_pkt.retain,
+                    deliver_at_ms: None,
+                    job_id: None,
+                    priority: None,
+                    partition: None,
+                    repeat_every_ms: None,
+                    now_ms: current_time_ms(),
+                };
+
+                if let Ok(MeshResponse::Published { .. }) =
+                    write_or_forward(&ctx.raft, &ctx.network_hub, cmd).await
+                    && pub_pkt.qos != MqttQoS::AtMostOnce
+                    && let Some(pid) = pub_pkt.packet_id
+                {
+                    let puback = MqttPacket::PubAck(MqttPubAck {
+                        packet_id: pid,
+                        reason_code: 0x00,
+                    });
+                    if out_tx.send((puback, version)).await.is_err() {
+                        break;
                     }
                 }
             }
+
+            MqttPacket::Subscribe(sub_pkt) => {
+                let Some(ref cid) = client_id else {
+                    break;
+                };
+
+                if !session_registered {
+                    ctx.state_machine
+                        .dispatcher()
+                        .register_session(cid, conn_id, push_tx.clone());
+                    session_registered = true;
+                }
+
+                let explicit_q = sub_pkt.properties.get_user_property("queue");
+                let mut return_codes = Vec::with_capacity(sub_pkt.subscriptions.len());
+                let mut retained_to_deliver = Vec::new();
+
+                for sub in &sub_pkt.subscriptions {
+                    let (raw_q, pattern) =
+                        resolve_queue_and_topic(&sub.topic_filter, explicit_q, &default_queue);
+                    let scoped_q = if authenticated_tenant == "default"
+                        || authenticated_tenant == "*"
+                        || raw_q.contains('/')
+                    {
+                        raw_q.to_string()
+                    } else {
+                        format!("{}/{}", authenticated_tenant, raw_q)
+                    };
+
+                    ensure_mqtt_queue_exists(
+                        &ctx,
+                        &scoped_q,
+                        &default_queue,
+                        &default_queue_ready,
+                        &mut known_queues,
+                    )
+                    .await;
+
+                    {
+                        let mut guard = shared_subs.write().unwrap_or_else(|e| e.into_inner());
+                        if let Some(existing) = guard
+                            .iter_mut()
+                            .find(|(q, p, _)| q == &scoped_q && p == pattern)
+                        {
+                            existing.2 = sub.qos as u8;
+                        } else {
+                            guard.push((scoped_q.clone(), pattern.to_string(), sub.qos as u8));
+                        }
+                    }
+
+                    let cmd = MeshCommand::Subscribe {
+                        queue: scoped_q.clone(),
+                        session_id: cid.clone(),
+                        pattern: pattern.to_string(),
+                    };
+                    let _ = write_or_forward(&ctx.raft, &ctx.network_hub, cmd).await;
+                    return_codes.push(sub.qos as u8);
+
+                    // Collect matching retained messages (read lock only)
+                    let router = ctx.state_machine.router().read().await;
+                    if let Some(axon_engine::QueueInstance::PubSub { processor, .. }) =
+                        router.get_queue(&scoped_q)
+                    {
+                        for (ret_topic, ret_bytes) in processor.export_retained() {
+                            if matches_topic(pattern, &ret_topic) {
+                                retained_to_deliver.push((ret_topic, ret_bytes.to_vec(), sub.qos));
+                            }
+                        }
+                    }
+                }
+
+                let suback = MqttPacket::SubAck(MqttSubAck {
+                    packet_id: sub_pkt.packet_id,
+                    return_codes,
+                });
+                if out_tx.send((suback, version)).await.is_err() {
+                    break;
+                }
+
+                for (ret_topic, ret_payload, qos) in retained_to_deliver {
+                    let pid = if qos != MqttQoS::AtMostOnce {
+                        Some(alloc_mqtt_packet_id(&next_out_packet_id))
+                    } else {
+                        None
+                    };
+                    let pkt = MqttPacket::Publish(MqttPublish {
+                        dup: false,
+                        qos,
+                        retain: true,
+                        topic: ret_topic,
+                        packet_id: pid,
+                        properties: MqttProperties::default(),
+                        payload: ret_payload,
+                    });
+                    if out_tx.send((pkt, version)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+
+            MqttPacket::Unsubscribe(unsub_pkt) => {
+                let Some(ref cid) = client_id else {
+                    break;
+                };
+                let mut reason_codes = Vec::with_capacity(unsub_pkt.topic_filters.len());
+                for tf in &unsub_pkt.topic_filters {
+                    let (raw_q, pattern) = resolve_queue_and_topic(tf, None, &default_queue);
+                    let scoped_q = if authenticated_tenant == "default"
+                        || authenticated_tenant == "*"
+                        || raw_q.contains('/')
+                    {
+                        raw_q.to_string()
+                    } else {
+                        format!("{}/{}", authenticated_tenant, raw_q)
+                    };
+                    let cmd = MeshCommand::Unsubscribe {
+                        queue: scoped_q.clone(),
+                        session_id: cid.clone(),
+                        pattern: pattern.to_string(),
+                    };
+                    let _ = write_or_forward(&ctx.raft, &ctx.network_hub, cmd).await;
+                    shared_subs
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|(q, p, _)| !(q == &scoped_q && p == pattern));
+                    reason_codes.push(0x00);
+                }
+                let unsuback = MqttPacket::UnsubAck(MqttUnsubAck {
+                    packet_id: unsub_pkt.packet_id,
+                    reason_codes,
+                });
+                if out_tx.send((unsuback, version)).await.is_err() {
+                    break;
+                }
+            }
+
+            MqttPacket::PingReq => {
+                if out_tx.send((MqttPacket::PingResp, version)).await.is_err() {
+                    break;
+                }
+            }
+
+            MqttPacket::Disconnect(_) => {
+                grace_ms = 0; // Clean disconnect
+                break;
+            }
+
+            _ => {}
         }
+    }
+
+    if session_registered && let Some(ref cid) = client_id {
+        ctx.state_machine
+            .dispatcher()
+            .unregister_session(cid, conn_id);
     }
 
     if let Some(cid) = client_id
@@ -545,6 +816,10 @@ where
         };
         let _ = write_or_forward(&ctx.raft, &ctx.network_hub, cmd).await;
     }
+
+    drop(out_tx);
+    drop(push_tx);
+    let _ = writer_handle.await;
 
     Ok(())
 }

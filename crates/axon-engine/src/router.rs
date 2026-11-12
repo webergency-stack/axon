@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use webergency_stack_core::codec::{Bytes, ConfigValue as Value, FromJson, ToJson};
 use webergency_stack_core::error::CodecError;
 use webergency_stack_core::json;
 
-use crate::processor::pubsub::{OverflowPolicy, PubSubProcessor};
+use crate::processor::pubsub::{MatchedSubscribers, OverflowPolicy, PubSubProcessor};
 use crate::processor::stream::{MultiConsumerProcessor, StreamRecord, StreamSnapshot};
 use crate::processor::work_queue::{
     NackOutcome, SingleConsumerProcessor, SingleConsumerSnapshot, WorkItem,
@@ -245,7 +245,7 @@ impl QueueRouter {
         topic: &str,
         payload: Bytes,
         retain: bool,
-    ) -> Result<HashSet<String>, QueueRouterError> {
+    ) -> Result<MatchedSubscribers, QueueRouterError> {
         let queue = self
             .queues
             .get_mut(queue_name)
@@ -265,7 +265,7 @@ impl QueueRouter {
                             });
                         }
                         OverflowPolicy::DropNewest => {
-                            return Ok(HashSet::new());
+                            return Ok(MatchedSubscribers::Empty);
                         }
                         OverflowPolicy::DropOldest => {
                             // Evict oldest (decrement count)
@@ -275,6 +275,31 @@ impl QueueRouter {
                 }
                 *message_count += 1;
                 Ok(processor.publish(topic, payload, retain))
+            }
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "PubSub",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    /// Read-only zero-allocation (for exact / single-branch wildcard topics) ephemeral PubSub matcher.
+    #[inline]
+    pub fn match_pubsub_ephemeral(
+        &self,
+        queue_name: &str,
+        topic: &str,
+    ) -> Result<(u64, MatchedSubscribers), QueueRouterError> {
+        let queue = self
+            .queues
+            .get(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::PubSub { processor, .. } => {
+                let msg_id = processor.next_ephemeral_id();
+                let matched = processor.match_subscribers(topic);
+                Ok((msg_id, matched))
             }
             _ => Err(QueueRouterError::TypeMismatch {
                 expected: "PubSub",
@@ -296,6 +321,29 @@ impl QueueRouter {
 
         match queue {
             QueueInstance::PubSub { processor, .. } => Ok(processor.subscribe(session_id, pattern)),
+            _ => Err(QueueRouterError::TypeMismatch {
+                expected: "PubSub",
+                found: queue.type_name(),
+            }),
+        }
+    }
+
+    pub fn unsubscribe_pubsub(
+        &mut self,
+        queue_name: &str,
+        session_id: &str,
+        pattern: &str,
+    ) -> Result<(), QueueRouterError> {
+        let queue = self
+            .queues
+            .get_mut(queue_name)
+            .ok_or_else(|| QueueRouterError::QueueNotFound(queue_name.to_string()))?;
+
+        match queue {
+            QueueInstance::PubSub { processor, .. } => {
+                processor.unsubscribe(session_id, pattern);
+                Ok(())
+            }
             _ => Err(QueueRouterError::TypeMismatch {
                 expected: "PubSub",
                 found: queue.type_name(),

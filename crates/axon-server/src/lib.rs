@@ -22,13 +22,11 @@ use axon_protocol::sync::CancellationToken;
 use webergency_stack_core::consensus::storage::FileRaftLogStore;
 use webergency_stack_core::consensus::{BasicNode, Config, Raft};
 use webergency_stack_core::net::TcpListener;
-use webergency_stack_core::rt::{
-    AsyncRwLock as RwLock, JoinHandle, broadcast, select, spawn, timeout,
-};
+use webergency_stack_core::rt::{AsyncRwLock as RwLock, JoinHandle, select, spawn, timeout};
 use webergency_stack_core::sys::PidFileLock;
 
 use crate::config::ServerConfig;
-use crate::connector::connection::{BrokerEvent, ConnectionContext, ConnectionHandler};
+use crate::connector::connection::{ConnectionContext, ConnectionHandler};
 use crate::http_routes::{AxonHttpState, spawn_http_server};
 
 pub struct AxonServer {
@@ -261,6 +259,9 @@ impl AxonServer {
         .await?;
 
         mesh_hub.register(node_id, raft.clone()).await;
+        mesh_hub
+            .register_state_machine(node_id, state_machine.clone())
+            .await;
 
         // Auto-initialize cluster if no peers defined (standalone bootstrap), or trigger
         // immediate leader election if recovering an already-initialized standalone node
@@ -283,16 +284,26 @@ impl AxonServer {
         let leader_timers = LeaderTimerLoop::new();
         leader_timers.start(raft.clone(), 300);
 
-        // 8. Event Broadcast Channel
-        let (event_tx, _) = broadcast::channel::<BrokerEvent>(4096);
+        // 8. Shared Connection Context (sharded SessionDispatcher replaces global broadcast)
         let is_draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let peer_addrs: Arc<Vec<String>> = Arc::new(
+            config
+                .cluster
+                .peers
+                .iter()
+                .map(|p| p.addr.clone())
+                .collect(),
+        );
+        let cluster_secret: Arc<str> = Arc::from(config.cluster.secret.as_str());
 
         let context = ConnectionContext {
+            node_id,
             raft: raft.clone(),
             network_hub: network_hub.clone(),
             state_machine: state_machine.clone(),
             auth_provider: auth_provider.clone(),
-            event_tx,
+            peers: peer_addrs,
+            cluster_secret,
             default_grace_period_ms: config
                 .connectors
                 .low_bandwidth
@@ -489,6 +500,13 @@ impl AxonServer {
             let token = cancel_token.clone();
             let max_frame = mqtt_cfg.max_frame_size;
             let default_q = mqtt_cfg.default_queue.clone();
+            let initial_ready = state_machine
+                .router()
+                .read()
+                .await
+                .get_queue(&default_q)
+                .is_some();
+            let default_q_ready = Arc::new(std::sync::atomic::AtomicBool::new(initial_ready));
 
             let handle = spawn(async move {
                 loop {
@@ -500,23 +518,26 @@ impl AxonServer {
                                     let conn_ctx = ctx.clone();
                                     let tls = mqtt_acceptor.clone();
                                     let def_q = default_q.clone();
+                                    let def_q_ready = default_q_ready.clone();
                                     spawn(async move {
                                         let _ = stream.set_nodelay(true);
                                         if let Some(acceptor) = tls {
                                             if let Ok(tls_stream) = acceptor.accept(stream).await {
-                                                let _ = crate::connector::run_mqtt_stream(
+                                                let _ = crate::connector::run_mqtt_stream_cached(
                                                     tls_stream,
                                                     conn_ctx,
                                                     def_q,
+                                                    def_q_ready,
                                                     max_frame,
                                                 )
                                                 .await;
                                             }
                                         } else {
-                                            let _ = crate::connector::run_mqtt_stream(
+                                            let _ = crate::connector::run_mqtt_stream_cached(
                                                 stream,
                                                 conn_ctx,
                                                 def_q,
+                                                def_q_ready,
                                                 max_frame,
                                             )
                                             .await;
@@ -565,6 +586,7 @@ impl AxonServer {
                     let bound_addr = listener.local_addr().ok();
                     cluster_addr = bound_addr;
                     let raft_for_listener = raft.clone();
+                    let sm_for_listener = state_machine.clone();
                     let secret_for_listener = config.cluster.secret.clone();
                     let mtls_for_listener = cluster_mtls.clone();
                     let token = cancel_token.clone();
@@ -577,13 +599,15 @@ impl AxonServer {
                                     match accept_res {
                                         Ok((stream, _)) => {
                                             let raft_clone = raft_for_listener.clone();
+                                            let sm_clone = sm_for_listener.clone();
                                             let secret_clone = secret_for_listener.clone();
                                             let mtls_clone = mtls_for_listener.clone();
                                             spawn(async move {
-                                                let _ = axon_mesh::network::handle_raft_tcp_connection_with_mtls(
+                                                let _ = axon_mesh::network::handle_cluster_tcp_connection_with_mtls(
                                                     stream,
                                                     secret_clone,
                                                     raft_clone,
+                                                    Some(sm_clone),
                                                     mtls_clone,
                                                 ).await;
                                             });

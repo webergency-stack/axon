@@ -1,3 +1,4 @@
+pub mod dispatch;
 pub mod leader_timers;
 pub mod multi_raft;
 pub mod network;
@@ -5,9 +6,13 @@ pub mod sharding;
 pub mod state_machine;
 pub mod types;
 
+pub use dispatch::{DISPATCH_SHARDS, ServerPush, SessionDispatcher};
 pub use leader_timers::LeaderTimerLoop;
 pub use multi_raft::{DEFAULT_RAFT_GROUPS, MultiRaftNetworkHub, MultiRaftNode};
-pub use network::{MeshNetwork, MeshNetworkFactory, MeshNetworkHub};
+pub use network::{
+    MeshNetwork, MeshNetworkFactory, MeshNetworkHub, RPC_EPHEMERAL_PUBSUB,
+    broadcast_ephemeral_pubsub, handle_cluster_tcp_connection_with_mtls,
+};
 pub use sharding::{
     DEFAULT_CLUSTER_SHARDS, DEFAULT_STREAM_PARTITIONS, ShardPlacement, ShardTopology,
     shard_id_for_key, shard_id_for_partition,

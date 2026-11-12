@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use webergency_stack_core::codec::Bytes;
 use webergency_stack_core::net::TcpStream;
 use webergency_stack_core::rt::{AsyncRwLock as RwLock, mpsc, spawn};
 
@@ -16,12 +18,16 @@ use webergency_stack_core::net::lanes::{
 };
 use webergency_stack_core::net::tls::TlsAcceptor;
 
+use crate::state_machine::AxonStateMachine;
 use crate::types::MeshTypeConfig;
 
 pub const RAFT_TCP_MAGIC: u32 = LANE_RPC_MAGIC_V1;
 pub const RAFT_TCP_MAGIC_V2: u32 = LANE_RPC_MAGIC_V2;
 pub const RAFT_TCP_MAGIC_V3: u32 = LANE_RPC_MAGIC_V3;
 pub const CURRENT_CLUSTER_RPC_VERSION: u8 = CURRENT_LANE_RPC_VERSION;
+
+/// Cluster lane RPC type for Raft-bypassing ephemeral `!retain` PubSub / MQTT QoS 0 peer fanout.
+pub const RPC_EPHEMERAL_PUBSUB: u8 = 5;
 
 fn global_lane_pool() -> &'static MultiLanePool {
     static POOL: OnceLock<MultiLanePool> = OnceLock::new();
@@ -31,12 +37,16 @@ fn global_lane_pool() -> &'static MultiLanePool {
 #[derive(Clone)]
 pub struct MeshNetworkHub {
     nodes: Arc<RwLock<HashMap<u64, webergency_stack_core::consensus::Raft<MeshTypeConfig>>>>,
+    state_machines: Arc<RwLock<HashMap<u64, AxonStateMachine>>>,
+    sm_count: Arc<AtomicUsize>,
 }
 
 impl Default for MeshNetworkHub {
     fn default() -> Self {
         Self {
             nodes: Arc::new(RwLock::new(HashMap::new())),
+            state_machines: Arc::new(RwLock::new(HashMap::new())),
+            sm_count: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -61,9 +71,22 @@ impl MeshNetworkHub {
         nodes.insert(node_id, raft);
     }
 
+    pub async fn register_state_machine(&self, node_id: u64, sm: AxonStateMachine) {
+        let mut sms = self.state_machines.write().await;
+        sms.insert(node_id, sm);
+        self.sm_count.store(sms.len(), Ordering::Release);
+    }
+
     pub async fn unregister(&self, node_id: u64) {
-        let mut nodes = self.nodes.write().await;
-        nodes.remove(&node_id);
+        {
+            let mut nodes = self.nodes.write().await;
+            nodes.remove(&node_id);
+        }
+        {
+            let mut sms = self.state_machines.write().await;
+            sms.remove(&node_id);
+            self.sm_count.store(sms.len(), Ordering::Release);
+        }
     }
 
     pub async fn get(
@@ -73,6 +96,138 @@ impl MeshNetworkHub {
         let nodes = self.nodes.read().await;
         nodes.get(&node_id).cloned()
     }
+
+    pub async fn get_state_machine(&self, node_id: u64) -> Option<AxonStateMachine> {
+        let sms = self.state_machines.read().await;
+        sms.get(&node_id).cloned()
+    }
+
+    #[inline]
+    pub fn state_machine_count(&self) -> usize {
+        self.sm_count.load(Ordering::Acquire)
+    }
+
+    pub async fn peer_state_machines(&self, exclude_node_id: u64) -> Vec<AxonStateMachine> {
+        let sms = self.state_machines.read().await;
+        sms.iter()
+            .filter(|(id, _)| **id != exclude_node_id)
+            .map(|(_, sm)| sm.clone())
+            .collect()
+    }
+}
+
+#[inline]
+pub fn encode_ephemeral_pubsub_frame(
+    queue: &str,
+    topic: &str,
+    message_id: u64,
+    payload: &[u8],
+) -> Vec<u8> {
+    let qb = queue.as_bytes();
+    let tb = topic.as_bytes();
+    let mut out = Vec::with_capacity(2 + qb.len() + 2 + tb.len() + 8 + payload.len());
+    out.extend_from_slice(&(qb.len() as u16).to_be_bytes());
+    out.extend_from_slice(qb);
+    out.extend_from_slice(&(tb.len() as u16).to_be_bytes());
+    out.extend_from_slice(tb);
+    out.extend_from_slice(&message_id.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+#[inline]
+pub fn decode_ephemeral_pubsub_frame(buf: &[u8]) -> Result<(&str, &str, u64, Bytes), String> {
+    if buf.len() < 12 {
+        return Err("Ephemeral PubSub frame truncated (< 12B)".into());
+    }
+    let q_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+    let q_end = 2usize
+        .checked_add(q_len)
+        .ok_or_else(|| "queue_len overflow".to_string())?;
+    if buf.len() < q_end + 10 {
+        return Err("Ephemeral PubSub frame truncated at topic header".into());
+    }
+    let queue = std::str::from_utf8(&buf[2..q_end]).map_err(|e| e.to_string())?;
+    let t_len = u16::from_be_bytes([buf[q_end], buf[q_end + 1]]) as usize;
+    let t_start = q_end + 2;
+    let t_end = t_start
+        .checked_add(t_len)
+        .ok_or_else(|| "topic_len overflow".to_string())?;
+    if buf.len() < t_end + 8 {
+        return Err("Ephemeral PubSub frame truncated at message_id".into());
+    }
+    let topic = std::str::from_utf8(&buf[t_start..t_end]).map_err(|e| e.to_string())?;
+    let msg_id = u64::from_be_bytes(buf[t_end..t_end + 8].try_into().unwrap());
+    let payload = Bytes::copy_from_slice(&buf[t_end + 8..]);
+    Ok((queue, topic, msg_id, payload))
+}
+
+/// Fire-and-forget async peer fanout for ephemeral `!retain` PubSub & MQTT QoS 0 messages.
+///
+/// Fast-paths to an inline no-op (~2 ns, zero allocations, zero task spawn) on standalone nodes.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn broadcast_ephemeral_pubsub(
+    origin_node_id: u64,
+    hub: &MeshNetworkHub,
+    peers: &[String],
+    cluster_secret: &str,
+    queue: &Arc<str>,
+    topic: &Arc<str>,
+    message_id: u64,
+    payload: &Bytes,
+) {
+    if peers.is_empty() && hub.state_machine_count() <= 1 {
+        return;
+    }
+
+    let hub_clone = hub.clone();
+    let peers_vec: Vec<String> = peers.to_vec();
+    let secret_owned = cluster_secret.to_string();
+    let q_arc = Arc::clone(queue);
+    let t_arc = Arc::clone(topic);
+    let payload_clone = payload.clone();
+
+    spawn(async move {
+        let in_proc_peers = hub_clone.peer_state_machines(origin_node_id).await;
+        if !in_proc_peers.is_empty() {
+            for peer_sm in in_proc_peers {
+                let _ = peer_sm
+                    .deliver_ephemeral_from_peer(&q_arc, &t_arc, message_id, payload_clone.clone())
+                    .await;
+            }
+            return;
+        }
+
+        if peers_vec.is_empty() {
+            return;
+        }
+
+        let wire = Arc::new(encode_ephemeral_pubsub_frame(
+            &q_arc,
+            &t_arc,
+            message_id,
+            &payload_clone,
+        ));
+        for addr in peers_vec {
+            if addr.is_empty() {
+                continue;
+            }
+            let wire_c = Arc::clone(&wire);
+            let sec_c = secret_owned.clone();
+            spawn(async move {
+                let _ = send_raft_tcp_rpc(
+                    global_lane_pool(),
+                    &addr,
+                    &sec_c,
+                    0,
+                    RPC_EPHEMERAL_PUBSUB,
+                    &wire_c,
+                )
+                .await;
+            });
+        }
+    });
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +291,7 @@ async fn send_raft_tcp_rpc(
 
 async fn execute_raft_rpc(
     raft: &webergency_stack_core::consensus::Raft<MeshTypeConfig>,
+    state_machine: Option<&AxonStateMachine>,
     rpc_type: u8,
     payload: &[u8],
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
@@ -164,6 +320,15 @@ async fn execute_raft_rpc(
                 .map_err(|e| e.to_string());
             Ok(axon_protocol::json::to_vec(&res)?)
         }
+        RPC_EPHEMERAL_PUBSUB => {
+            if let Some(sm) = state_machine {
+                let (queue, topic, msg_id, body) = decode_ephemeral_pubsub_frame(payload)?;
+                let _ = sm
+                    .deliver_ephemeral_from_peer(queue, topic, msg_id, body)
+                    .await;
+            }
+            Ok(Vec::new())
+        }
         _ => Err(format!("Unknown Raft RPC type: {}", rpc_type).into()),
     }
 }
@@ -174,13 +339,23 @@ pub async fn handle_raft_tcp_connection(
     raft: webergency_stack_core::consensus::Raft<MeshTypeConfig>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mtls = ClusterMtlsConfig::from_cluster_secret(&expected_secret);
-    handle_raft_tcp_connection_with_mtls(stream, expected_secret, raft, mtls).await
+    handle_cluster_tcp_connection_with_mtls(stream, expected_secret, raft, None, mtls).await
 }
 
 pub async fn handle_raft_tcp_connection_with_mtls(
     stream: TcpStream,
     expected_secret: String,
     raft: webergency_stack_core::consensus::Raft<MeshTypeConfig>,
+    mtls: ClusterMtlsConfig,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    handle_cluster_tcp_connection_with_mtls(stream, expected_secret, raft, None, mtls).await
+}
+
+pub async fn handle_cluster_tcp_connection_with_mtls(
+    stream: TcpStream,
+    expected_secret: String,
+    raft: webergency_stack_core::consensus::Raft<MeshTypeConfig>,
+    state_machine: Option<AxonStateMachine>,
     mtls: ClusterMtlsConfig,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let _ = stream.set_nodelay(true);
@@ -265,9 +440,17 @@ pub async fn handle_raft_tcp_connection_with_mtls(
             }
 
             let raft_clone = raft.clone();
+            let sm_clone = state_machine.clone();
             let resp_tx_clone = resp_tx.clone();
             spawn(async move {
-                let (status, body) = match execute_raft_rpc(&raft_clone, rpc_type, &payload).await {
+                let (status, body) = match execute_raft_rpc(
+                    &raft_clone,
+                    sm_clone.as_ref(),
+                    rpc_type,
+                    &payload,
+                )
+                .await
+                {
                     Ok(resp_bytes) => (0u8, resp_bytes),
                     Err(e) => (1u8, e.to_string().into_bytes()),
                 };
