@@ -15,6 +15,7 @@ use webergency_stack_core::net::{
 use webergency_stack_core::rt::{mpsc, select, spawn};
 
 use crate::config::EdgeConfig;
+use crate::connector::{ClientAuthState, authenticate_token_candidate};
 use crate::state::{EdgeRouter, decode_deliver_header, encode_publish_payload};
 
 #[derive(Debug, Clone)]
@@ -128,6 +129,7 @@ pub async fn handle_mqtt_client<S: AsyncStream>(
     });
 
     let mut connected = false;
+    let mut auth_state = ClientAuthState::initial(&config);
     let mut topic_aliases = TopicAliasTable::new(64);
 
     loop {
@@ -147,10 +149,17 @@ pub async fn handle_mqtt_client<S: AsyncStream>(
                             .and_then(|p| std::str::from_utf8(p).ok())
                             .or(conn.username.as_deref());
 
-                        let auth_ok = if config.allow_anonymous {
+                        let auth_ok = if let Some(tok) = token_candidate {
+                            match authenticate_token_candidate(tok, &config) {
+                                Ok(state) => {
+                                    auth_state = state;
+                                    true
+                                }
+                                Err(_) => false,
+                            }
+                        } else if config.allow_anonymous {
+                            auth_state = ClientAuthState::Anonymous;
                             true
-                        } else if let Some(tok) = token_candidate {
-                            config.static_tokens.contains_key(tok)
                         } else {
                             false
                         };
@@ -216,6 +225,21 @@ pub async fn handle_mqtt_client<S: AsyncStream>(
                             &config.mqtt_default_queue,
                         );
 
+                        if !auth_state.is_authorized("publish", queue, Some(topic)) {
+                            if pub_pkt.qos != MqttQoS::AtMostOnce
+                                && let Some(pid) = pub_pkt.packet_id
+                            {
+                                let nack = MqttPacket::PubAck(MqttPubAck {
+                                    packet_id: pid,
+                                    reason_code: 0x87,
+                                });
+                                if direct_tx.send((nack, version)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+
                         let bin_payload = encode_publish_payload(queue, topic, &pub_pkt.payload);
                         let flags = FrameFlags {
                             retain: pub_pkt.retain,
@@ -250,6 +274,14 @@ pub async fn handle_mqtt_client<S: AsyncStream>(
                                 explicit_q,
                                 &config.mqtt_default_queue,
                             );
+                            if !auth_state.is_authorized("subscribe", queue, Some(pattern)) {
+                                return_codes.push(if version == MqttVersion::V5 {
+                                    0x87
+                                } else {
+                                    0x80
+                                });
+                                continue;
+                            }
                             let qos_u8 = sub.qos as u8;
                             {
                                 let mut guard =

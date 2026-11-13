@@ -633,3 +633,692 @@ fn test_single_port_tls_multiplexing_binary_ws_mqtt_and_healthz() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+#[test]
+fn test_aegis_attenuated_phone_e2e_across_axon_and_mqtt() {
+    use std::collections::BTreeMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use webergency_stack_core::net::{MqttPacket, MqttSubAck};
+    use webergency_stack_core::security::Ed25519Keypair;
+    use webergency_stack_core::security::auth::{
+        ActionSet, AegisBlock, AegisToken, ApiKeyEnvironment,
+    };
+
+    let rt = webergency_stack_core::rt::Builder::new_multi_thread()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let dir = make_temp_dir("aegis_phone_e2e");
+        let root_kp = Ed25519Keypair::generate().unwrap();
+        let node_kp = Ed25519Keypair::generate().unwrap();
+
+        let ht_port = free_port();
+        let ht_addr = format!("127.0.0.1:{}", ht_port);
+        let mut server_cfg = make_server_config(&dir.to_string_lossy(), ht_addr.clone());
+        server_cfg.auth.providers.push(AuthProviderConfig {
+            provider_type: "aegis".into(),
+            tokens: None,
+            algorithm: None,
+            secret: Some(root_kp.public_key_hex()),
+            issuer: Some("root".into()),
+        });
+
+        let server = AxonServer::start(server_cfg, None).await.unwrap();
+        let mut members = BTreeMap::new();
+        members.insert(
+            1u64,
+            webergency_stack_core::consensus::BasicNode {
+                addr: server
+                    .cluster_addr
+                    .map(|a| a.to_string())
+                    .unwrap_or_default(),
+            },
+        );
+        let _ = server.raft.initialize(members).await;
+        sleep(Duration::from_millis(150)).await;
+
+        let edge_cfg = EdgeConfig {
+            edge_id: "edge-aegis".into(),
+            listen_addr: "127.0.0.1:0".into(),
+            upstream_addr: ht_addr.clone(),
+            upstream_auth: UpstreamAuth::Token("edge-admin-token".into()),
+            reconnect_interval_ms: 50,
+            mqtt_default_queue: "events".into(),
+            allow_anonymous: false,
+            ..Default::default()
+        };
+        edge_cfg
+            .register_aegis_root_key_hex("root", &root_kp.public_key_hex())
+            .unwrap();
+
+        let edge = AxonEdge::start(edge_cfg).await.unwrap();
+        for _ in 0..40 {
+            if edge.router.is_uplink_connected() {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert!(edge.router.is_uplink_connected());
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        // 1. Root mints a broad delegatable token delegated to Node's public key
+        let root_tok = AegisToken::mint_root(
+            ApiKeyEnvironment::Live,
+            "root",
+            &root_kp,
+            AegisBlock::builder()
+                .id("blk-root")
+                .audience("axon")
+                .allow(
+                    "axon",
+                    "topic:**",
+                    ActionSet::from_names(["publish", "subscribe"]),
+                )
+                .next_public_key(node_kp.public_key_bytes())
+                .build(),
+        )
+        .unwrap();
+        let raw_unsealed = root_tok.encode().unwrap();
+
+        // 2. Node offline-attenuates & seals for phone user u_42
+        let attenuated = root_tok
+            .attenuate_with_keypair(
+                &node_kp,
+                AegisBlock::builder()
+                    .id("blk-phone-u42")
+                    .subject("u_42")
+                    .expires_at_ms(now_ms + 60_000)
+                    .allow(
+                        "axon",
+                        "topic:challenge/#",
+                        ActionSet::from_names(["publish", "subscribe"]),
+                    )
+                    .allow(
+                        "axon",
+                        "topic:user/${sub}",
+                        ActionSet::from_names(["publish", "subscribe"]),
+                    )
+                    .build(),
+            )
+            .unwrap();
+        let phone_token = attenuated.encode().unwrap();
+
+        // 3. Anti-stripping: raw unsealed token must be rejected at Auth (0xA801) and MQTT CONNECT
+        {
+            let stream = TcpStream::connect(edge.listen_addr).await.unwrap();
+            let mut framed = Framed::new(stream, AxonFrameCodec::new(DEFAULT_MAX_FRAME_SIZE));
+            framed
+                .send(AxonFrame::Standard(StandardFrame::new(
+                    StandardOpcode::Handshake,
+                    1,
+                    Bytes::from_static(br#"{"version":1}"#),
+                )))
+                .await
+                .unwrap();
+            let _ = framed.next().await.unwrap().unwrap();
+            let auth_payload = json::to_vec(&json::json!({ "token": raw_unsealed })).unwrap();
+            framed
+                .send(AxonFrame::Standard(StandardFrame::new(
+                    StandardOpcode::Auth,
+                    2,
+                    Bytes::from(auth_payload),
+                )))
+                .await
+                .unwrap();
+            match framed.next().await {
+                Some(Ok(AxonFrame::Standard(f))) => assert_eq!(f.opcode, StandardOpcode::Error),
+                other => panic!(
+                    "expected Error rejecting unsealed Aegis token, got {:?}",
+                    other
+                ),
+            }
+        }
+        {
+            let stream = TcpStream::connect(edge.listen_addr).await.unwrap();
+            let mut mqtt = Framed::new(stream, MqttCodec::new(DEFAULT_MAX_FRAME_SIZE));
+            mqtt.send((
+                MqttPacket::Connect(MqttConnect {
+                    version: MqttVersion::V5,
+                    clean_start: true,
+                    keep_alive_secs: 30,
+                    properties: MqttProperties::default(),
+                    client_id: "phone-unsealed".into(),
+                    username: Some("u_42".into()),
+                    password: Some(raw_unsealed.as_bytes().to_vec()),
+                }),
+                MqttVersion::V5,
+            ))
+            .await
+            .unwrap();
+            match mqtt.next().await {
+                Some(Ok((MqttPacket::ConnAck(ack), _))) => assert_ne!(ack.reason_code, 0x00),
+                other => panic!(
+                    "expected non-zero MQTT ConnAck for unsealed token, got {:?}",
+                    other
+                ),
+            }
+        }
+
+        // 4. Phone A connects over 0xA801 with attenuated phone_token & subscribes to allowed topics
+        let mut phone_a = connect_and_auth(edge.listen_addr, &phone_token).await;
+        subscribe(&mut phone_a, "events", "challenge/#").await;
+        subscribe(&mut phone_a, "events", "user/u_42").await;
+
+        // 5. Phone B connects over MQTT with phone_token; challenge/# allowed, user/u_99 denied (0x87)
+        let mut phone_b = {
+            let stream = TcpStream::connect(edge.listen_addr).await.unwrap();
+            let mut mqtt = Framed::new(stream, MqttCodec::new(DEFAULT_MAX_FRAME_SIZE));
+            mqtt.send((
+                MqttPacket::Connect(MqttConnect {
+                    version: MqttVersion::V5,
+                    clean_start: true,
+                    keep_alive_secs: 30,
+                    properties: MqttProperties::default(),
+                    client_id: "phone-b-mqtt".into(),
+                    username: Some("u_42".into()),
+                    password: Some(phone_token.as_bytes().to_vec()),
+                }),
+                MqttVersion::V5,
+            ))
+            .await
+            .unwrap();
+            match mqtt.next().await {
+                Some(Ok((MqttPacket::ConnAck(ack), _))) => assert_eq!(ack.reason_code, 0x00),
+                other => panic!("expected MQTT ConnAck 0x00, got {:?}", other),
+            }
+
+            mqtt.send((
+                MqttPacket::Subscribe(MqttSubscribe {
+                    packet_id: 11,
+                    properties: MqttProperties::default(),
+                    subscriptions: vec![
+                        MqttSubscription {
+                            topic_filter: "challenge/room_7".into(),
+                            qos: MqttQoS::AtLeastOnce,
+                        },
+                        MqttSubscription {
+                            topic_filter: "user/u_99".into(),
+                            qos: MqttQoS::AtLeastOnce,
+                        },
+                    ],
+                }),
+                MqttVersion::V5,
+            ))
+            .await
+            .unwrap();
+            match mqtt.next().await {
+                Some(Ok((MqttPacket::SubAck(MqttSubAck { return_codes, .. }), _))) => {
+                    assert_eq!(return_codes, vec![1, 0x87]);
+                }
+                other => panic!("expected MQTT SubAck, got {:?}", other),
+            }
+            mqtt
+        };
+
+        sleep(Duration::from_millis(80)).await;
+
+        // 6. Publish allowed topics across edge & verify delivery to Phone A (0xA801) and Phone B (MQTT)
+        let mut phone_pub = connect_and_auth(edge.listen_addr, &phone_token).await;
+        publish(&mut phone_pub, "events", "challenge/room_7", "move:e4").await;
+        publish(&mut phone_pub, "events", "user/u_42", "inbox:ping").await;
+
+        let d1 = recv_deliver(&mut phone_a).await;
+        let d2 = recv_deliver(&mut phone_a).await;
+        let got = vec![d1, d2];
+        assert!(
+            got.iter()
+                .any(|(q, t, b)| q == "events" && t == "challenge/room_7" && b == "move:e4")
+        );
+        assert!(
+            got.iter()
+                .any(|(q, t, b)| q == "events" && t == "user/u_42" && b == "inbox:ping")
+        );
+
+        match timeout(Duration::from_secs(5), phone_b.next()).await {
+            Ok(Some(Ok((MqttPacket::Publish(p), _)))) => {
+                assert_eq!(p.topic, "challenge/room_7");
+                assert_eq!(p.payload, b"move:e4");
+            }
+            other => panic!("expected MQTT Deliver on challenge/room_7, got {:?}", other),
+        }
+
+        // 7. Unauthorized publish / wildcard escalation over 0xA801 on axon-edge must return Error
+        for bad_topic in ["user/u_99", "user/#"] {
+            let sub =
+                json::to_vec(&json::json!({ "queue": "events", "pattern": bad_topic })).unwrap();
+            phone_a
+                .send(AxonFrame::Standard(StandardFrame::new(
+                    StandardOpcode::Subscribe,
+                    50,
+                    Bytes::from(sub),
+                )))
+                .await
+                .unwrap();
+            match phone_a.next().await {
+                Some(Ok(AxonFrame::Standard(f))) => assert_eq!(f.opcode, StandardOpcode::Error),
+                other => panic!(
+                    "expected Error for subscribe '{}', got {:?}",
+                    bad_topic, other
+                ),
+            }
+        }
+        {
+            let pub_bad = json::to_vec(&json::json!({
+                "queue": "events",
+                "topic": "user/u_99",
+                "payload": "forged",
+            }))
+            .unwrap();
+            phone_a
+                .send(AxonFrame::Standard(StandardFrame::new(
+                    StandardOpcode::Publish,
+                    51,
+                    Bytes::from(pub_bad),
+                )))
+                .await
+                .unwrap();
+            match phone_a.next().await {
+                Some(Ok(AxonFrame::Standard(f))) => assert_eq!(f.opcode, StandardOpcode::Error),
+                other => panic!("expected Error for publish 'user/u_99', got {:?}", other),
+            }
+        }
+
+        // 8. Direct axon-server Aegis auth & ACL enforcement check
+        {
+            let mut direct = connect_and_auth(ht_addr.parse().unwrap(), &phone_token).await;
+            subscribe(&mut direct, "events", "user/u_42").await;
+            let bad_sub =
+                json::to_vec(&json::json!({ "queue": "events", "pattern": "user/u_99" })).unwrap();
+            direct
+                .send(AxonFrame::Standard(StandardFrame::new(
+                    StandardOpcode::Subscribe,
+                    60,
+                    Bytes::from(bad_sub),
+                )))
+                .await
+                .unwrap();
+            match direct.next().await {
+                Some(Ok(AxonFrame::Standard(f))) => assert_eq!(f.opcode, StandardOpcode::Error),
+                other => panic!("expected axon-server Error for user/u_99, got {:?}", other),
+            }
+        }
+
+        // 9. Bearer-attenuable sealing workflow
+        {
+            let bearer_root = AegisToken::mint_root_bearer_attenuable(
+                ApiKeyEnvironment::Live,
+                "root",
+                &root_kp,
+                AegisBlock::builder()
+                    .id("blk-bearer-root")
+                    .audience("axon")
+                    .allow(
+                        "axon",
+                        "topic:**",
+                        ActionSet::from_names(["publish", "subscribe"]),
+                    )
+                    .build(),
+            )
+            .unwrap();
+            let raw_bearer_unsealed = bearer_root.encode().unwrap();
+
+            // Raw unsealed bearer-attenuable token rejected
+            let stream = TcpStream::connect(edge.listen_addr).await.unwrap();
+            let mut framed = Framed::new(stream, AxonFrameCodec::new(DEFAULT_MAX_FRAME_SIZE));
+            framed
+                .send(AxonFrame::Standard(StandardFrame::new(
+                    StandardOpcode::Handshake,
+                    1,
+                    Bytes::from_static(br#"{"version":1}"#),
+                )))
+                .await
+                .unwrap();
+            let _ = framed.next().await.unwrap().unwrap();
+            let bad_auth = json::to_vec(&json::json!({ "token": raw_bearer_unsealed })).unwrap();
+            framed
+                .send(AxonFrame::Standard(StandardFrame::new(
+                    StandardOpcode::Auth,
+                    2,
+                    Bytes::from(bad_auth),
+                )))
+                .await
+                .unwrap();
+            match framed.next().await {
+                Some(Ok(AxonFrame::Standard(f))) => assert_eq!(f.opcode, StandardOpcode::Error),
+                other => panic!("expected Error for unsealed bearer root, got {:?}", other),
+            }
+
+            // Sealed bearer-attenuated token accepted
+            let sealed_bearer = bearer_root
+                .attenuate_bearer_and_seal(
+                    AegisBlock::builder()
+                        .id("blk-bearer-sealed")
+                        .subject("u_77")
+                        .expires_at_ms(now_ms + 60_000)
+                        .allow(
+                            "axon",
+                            "topic:user/${sub}",
+                            ActionSet::from_names(["publish", "subscribe"]),
+                        )
+                        .build(),
+                )
+                .unwrap()
+                .encode()
+                .unwrap();
+            let mut authed = connect_and_auth(edge.listen_addr, &sealed_bearer).await;
+            subscribe(&mut authed, "events", "user/u_77").await;
+        }
+
+        edge.shutdown().await;
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn test_edge_unified_workqueue_stream_proxy_and_failover() {
+    use axon_edge::state::encode_publish_payload;
+    use std::collections::BTreeMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use webergency_stack_core::security::Ed25519Keypair;
+    use webergency_stack_core::security::auth::{
+        ActionSet, AegisBlock, AegisToken, ApiKeyEnvironment,
+    };
+
+    let rt = webergency_stack_core::rt::Builder::new_multi_thread()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let dir = make_temp_dir("edge_work_stream_failover");
+        let root_kp = Ed25519Keypair::generate().unwrap();
+        let dead_port = free_port();
+        let ht_port = free_port();
+        let ht_addr = format!("127.0.0.1:{}", ht_port);
+
+        let mut server_cfg = make_server_config(&dir.to_string_lossy(), ht_addr.clone());
+        server_cfg.queues.push(QueueConfigEntry {
+            name: "jobs.resize".into(),
+            queue_type: "single_consumer".into(),
+            storage_tier: "memory".into(),
+            max_messages: 10_000,
+            max_bytes: 67_108_864,
+            overflow_policy: "reject-publish".into(),
+            lease_timeout_ms: Some(10_000),
+            max_retries: Some(3),
+            dlq: None,
+            retention_hours: None,
+            ack_mode: Some("quorum".into()),
+        });
+        server_cfg.queues.push(QueueConfigEntry {
+            name: "audit.events".into(),
+            queue_type: "multi_consumer".into(),
+            storage_tier: "memory".into(),
+            max_messages: 10_000,
+            max_bytes: 67_108_864,
+            overflow_policy: "reject-publish".into(),
+            lease_timeout_ms: None,
+            max_retries: None,
+            dlq: None,
+            retention_hours: None,
+            ack_mode: Some("quorum".into()),
+        });
+
+        let server = AxonServer::start(server_cfg, None).await.unwrap();
+        let mut members = BTreeMap::new();
+        members.insert(
+            1u64,
+            webergency_stack_core::consensus::BasicNode {
+                addr: server
+                    .cluster_addr
+                    .map(|a| a.to_string())
+                    .unwrap_or_default(),
+            },
+        );
+        let _ = server.raft.initialize(members).await;
+        sleep(Duration::from_millis(250)).await;
+
+        let toml_cfg = format!(
+            r#"
+edge_id = "edge-toml-failover"
+listen_addr = "127.0.0.1:0"
+upstream_addrs = ["127.0.0.1:{dead_port}", "{ht_addr}"]
+upstream_token = "edge-admin-token"
+reconnect_interval_ms = 50
+allow_anonymous = false
+
+[auth.aegis_root_keys]
+root = "{root_pk}"
+"#,
+            dead_port = dead_port,
+            ht_addr = ht_addr,
+            root_pk = root_kp.public_key_hex(),
+        );
+        let edge_cfg = EdgeConfig::from_toml_str(&toml_cfg).unwrap();
+        let edge = AxonEdge::start(edge_cfg).await.unwrap();
+
+        for _ in 0..60 {
+            if edge.router.is_uplink_connected() {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            edge.router.is_uplink_connected(),
+            "edge should fail over from dead port to live server"
+        );
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        let tok = AegisToken::mint_root(
+            ApiKeyEnvironment::Live,
+            "root",
+            &root_kp,
+            AegisBlock::builder()
+                .id("blk-unified-client")
+                .subject("svc_worker")
+                .audience("axon")
+                .expires_at_ms(now_ms + 60_000)
+                .allow(
+                    "axon",
+                    "queue:jobs.resize",
+                    ActionSet::from_names(["publish", "subscribe", "ack", "read"]),
+                )
+                .allow(
+                    "axon",
+                    "queue:audit.events",
+                    ActionSet::from_names(["publish", "subscribe", "ack", "read"]),
+                )
+                .allow(
+                    "axon",
+                    "topic:events/#",
+                    ActionSet::from_names(["publish", "subscribe"]),
+                )
+                .build(),
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+
+        // Connect ONE client to axon-edge and run both WorkQueue & Stream operations
+        let mut client = connect_and_auth(edge.listen_addr, &tok).await;
+
+        // A) WorkQueue: Publish -> Subscribe -> Deliver -> JobProgress -> Ack
+        let wq_pub = json::to_vec(&json::json!({
+            "queue": "jobs.resize",
+            "payload": "img_001",
+        }))
+        .unwrap();
+        client
+            .send(AxonFrame::Standard(
+                StandardFrame::new(StandardOpcode::Publish, 101, Bytes::from(wq_pub)).with_flags(
+                    axon_protocol::frame::FrameFlags {
+                        ack_quorum: true,
+                        ..Default::default()
+                    },
+                ),
+            ))
+            .await
+            .unwrap();
+        match timeout(Duration::from_secs(5), client.next()).await {
+            Ok(Some(Ok(AxonFrame::Standard(f)))) => assert_eq!(f.opcode, StandardOpcode::PubAck),
+            other => panic!("expected WorkQueue PubAck, got {:?}", other),
+        }
+
+        let wq_sub = axon_edge::state::encode_subscribe_payload("jobs.resize", "");
+        client
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::Subscribe,
+                102,
+                wq_sub,
+            )))
+            .await
+            .unwrap();
+
+        let mut got_suback = false;
+        let mut delivered_msg_id: Option<u64> = None;
+        for _ in 0..4 {
+            match timeout(Duration::from_secs(5), client.next()).await {
+                Ok(Some(Ok(AxonFrame::Standard(f)))) if f.opcode == StandardOpcode::SubAck => {
+                    got_suback = true;
+                }
+                Ok(Some(Ok(AxonFrame::Standard(f)))) if f.opcode == StandardOpcode::Deliver => {
+                    let q_len = u16::from_be_bytes([f.payload[0], f.payload[1]]) as usize;
+                    let q_name = std::str::from_utf8(&f.payload[2..2 + q_len]).unwrap();
+                    assert_eq!(q_name, "jobs.resize");
+                    let m_off = 2 + q_len;
+                    let msg_id =
+                        u64::from_be_bytes(f.payload[m_off..m_off + 8].try_into().unwrap());
+                    let body = std::str::from_utf8(&f.payload[m_off + 8..]).unwrap();
+                    assert!(
+                        body.contains("img_001"),
+                        "unexpected work payload: {}",
+                        body
+                    );
+                    delivered_msg_id = Some(msg_id);
+                }
+                other => panic!("unexpected frame during WorkQueue consume: {:?}", other),
+            }
+            if got_suback && delivered_msg_id.is_some() {
+                break;
+            }
+        }
+        assert!(got_suback, "missing WorkQueue SubAck");
+        let msg_id = delivered_msg_id.expect("missing WorkQueue Deliver");
+
+        let prog_payload = json::to_vec(&json::json!({
+            "queue": "jobs.resize",
+            "message_id": msg_id,
+            "progress": 50,
+        }))
+        .unwrap();
+        client
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::JobProgress,
+                103,
+                Bytes::from(prog_payload),
+            )))
+            .await
+            .unwrap();
+        match timeout(Duration::from_secs(5), client.next()).await {
+            Ok(Some(Ok(AxonFrame::Standard(f)))) => assert_eq!(f.opcode, StandardOpcode::CmdAck),
+            other => panic!("expected CmdAck for JobProgress, got {:?}", other),
+        }
+
+        let mut ack_buf = BytesMut::with_capacity(2 + "jobs.resize".len() + 8);
+        ack_buf.put_u16("jobs.resize".len() as u16);
+        ack_buf.put_slice(b"jobs.resize");
+        ack_buf.put_u64(msg_id);
+        client
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::Ack,
+                104,
+                ack_buf.freeze(),
+            )))
+            .await
+            .unwrap();
+        match timeout(Duration::from_secs(5), client.next()).await {
+            Ok(Some(Ok(AxonFrame::Standard(f)))) => assert_eq!(f.opcode, StandardOpcode::CmdAck),
+            other => panic!("expected CmdAck for Ack, got {:?}", other),
+        }
+
+        // B) Stream: Publish -> FetchOffset -> CommitOffset
+        let stream_pub = encode_publish_payload("audit.events", "", b"evt_login");
+        client
+            .send(AxonFrame::Standard(
+                StandardFrame::new(StandardOpcode::Publish, 201, stream_pub).with_flags(
+                    axon_protocol::frame::FrameFlags {
+                        ack_quorum: true,
+                        ..Default::default()
+                    },
+                ),
+            ))
+            .await
+            .unwrap();
+        match timeout(Duration::from_secs(5), client.next()).await {
+            Ok(Some(Ok(AxonFrame::Standard(f)))) => assert_eq!(f.opcode, StandardOpcode::PubAck),
+            other => panic!("expected Stream PubAck, got {:?}", other),
+        }
+
+        let mut fetch_buf = BytesMut::new();
+        fetch_buf.put_u16("audit.events".len() as u16);
+        fetch_buf.put_slice(b"audit.events");
+        fetch_buf.put_u16("grp1".len() as u16);
+        fetch_buf.put_slice(b"grp1");
+        fetch_buf.put_u64(0);
+        fetch_buf.put_u32(10);
+        fetch_buf.put_u32(0);
+        client
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::FetchOffset,
+                202,
+                fetch_buf.freeze(),
+            )))
+            .await
+            .unwrap();
+        match timeout(Duration::from_secs(5), client.next()).await {
+            Ok(Some(Ok(AxonFrame::Standard(f)))) => {
+                assert_eq!(f.opcode, StandardOpcode::FetchResp);
+                assert!(
+                    f.payload
+                        .windows(b"evt_login".len())
+                        .any(|w| w == b"evt_login"),
+                    "FetchResp did not contain evt_login"
+                );
+            }
+            other => panic!("expected FetchResp, got {:?}", other),
+        }
+
+        let mut commit_buf = BytesMut::new();
+        commit_buf.put_u16("audit.events".len() as u16);
+        commit_buf.put_slice(b"audit.events");
+        commit_buf.put_u16("grp1".len() as u16);
+        commit_buf.put_slice(b"grp1");
+        commit_buf.put_u64(1);
+        commit_buf.put_u32(0);
+        client
+            .send(AxonFrame::Standard(StandardFrame::new(
+                StandardOpcode::CommitOffset,
+                203,
+                commit_buf.freeze(),
+            )))
+            .await
+            .unwrap();
+        match timeout(Duration::from_secs(5), client.next()).await {
+            Ok(Some(Ok(AxonFrame::Standard(f)))) => assert_eq!(f.opcode, StandardOpcode::CmdAck),
+            other => panic!("expected CmdAck for CommitOffset, got {:?}", other),
+        }
+
+        edge.shutdown().await;
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}

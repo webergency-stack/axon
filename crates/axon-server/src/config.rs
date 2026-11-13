@@ -791,11 +791,11 @@ impl FromJson for AuthProviderConfig {
                 Some(v) => Option::<String>::from_json(v)?,
                 None => None,
             },
-            secret: match obj.get("secret") {
+            secret: match obj.get("secret").or_else(|| obj.get("public_key")) {
                 Some(v) => Option::<String>::from_json(v)?,
                 None => None,
             },
-            issuer: match obj.get("issuer") {
+            issuer: match obj.get("issuer").or_else(|| obj.get("key_id")) {
                 Some(v) => Option::<String>::from_json(v)?,
                 None => None,
             },

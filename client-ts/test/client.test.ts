@@ -1,5 +1,8 @@
 import { spawn, ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import 
@@ -8,10 +11,15 @@ import
     AxonConnection, 
     DEFAULT_STREAM_PARTITIONS, 
     StandardOpcode, 
+    attenuateAegisToken,
     createApiKeyChallenge, 
+    generateEd25519Seed,
+    inspectAegisToken,
+    mintRootAegisToken,
     parseAxonApiKey, 
     shardIdForKey, 
-    shardIdForPartition 
+    shardIdForPartition,
+    verifyAegisTokenOffline
 } 
 from '../src/index.js';
 
@@ -81,6 +89,82 @@ async function ensureBroker(): Promise<ChildProcess | null>
 
     proc.kill();
     throw new Error( 'Timed out waiting for Axon broker to start' );
+}
+
+async function getFreePort(): Promise<number>
+{
+    return new Promise(( resolve, reject ) =>
+    {
+        const srv = net.createServer();
+
+        srv.once( 'error', reject );
+        srv.listen( 0, '127.0.0.1', () =>
+        {
+            const addr = srv.address();
+
+            if( !addr || typeof addr === 'string' )
+            {
+                srv.close();
+                reject( new Error( 'Failed to allocate free port' ) );
+
+                return;
+            }
+
+            const port = addr.port;
+            srv.close(() => resolve( port ));
+        });
+    });
+}
+
+async function isEdgeReady( port: number, host = '127.0.0.1' ): Promise<boolean>
+{
+    return new Promise(( resolve ) =>
+    {
+        const req = http.get( { host, port, path: '/readyz', timeout: 400 }, ( res ) =>
+        {
+            res.resume();
+            resolve( res.statusCode === 200 );
+        });
+
+        req.on( 'error', () => resolve( false ) );
+        req.on( 'timeout', () =>
+        {
+            req.destroy();
+            resolve( false );
+        });
+    });
+}
+
+async function startEdgeBinary( configPath: string, port: number ): Promise<ChildProcess>
+{
+    const binPath = path.resolve( AXON_ROOT, 'target/debug/axon-edge' );
+    const usePrebuilt = fs.existsSync( binPath );
+    const cmd = usePrebuilt ? binPath : 'cargo';
+    const args = usePrebuilt
+        ? [ '--config', configPath ]
+        : [ 'run', '-p', 'axon-edge', '--', '--config', configPath ];
+
+    console.log( `[Test Setup] Starting axon-edge on 127.0.0.1:${ port }...` );
+    const proc = spawn( cmd, args,
+    {
+        cwd   : AXON_ROOT,
+        stdio : 'inherit'
+    });
+
+    for( let i = 0; i < 60; i++ )
+    {
+        await new Promise(( r ) => setTimeout( r, 250 ));
+
+        if( await isEdgeReady( port ) )
+        {
+            console.log( `[Test Setup] axon-edge is ready on port ${ port }.` );
+
+            return proc;
+        }
+    }
+
+    proc.kill();
+    throw new Error( 'Timed out waiting for axon-edge /readyz to become ready' );
 }
 
 async function runTestSuite(): Promise<void>
@@ -911,6 +995,333 @@ async function runTestSuite(): Promise<void>
         console.log( `  -> Ed25519 API key (${ createdKey.keyId }), zero-secret wire auth & nonce replay protection PASSED` );
 
         await client.disconnect();
+
+        // 13. Aegis offline mint/attenuation/verification & live TS <-> Rust axon-edge E2E
+        console.log( '\n[13] Testing Aegis tokens (offline chain & live axon-edge proxy)...' );
+        const rootKp = generateEd25519Seed();
+        const nodeKp = generateEd25519Seed();
+        const nowMs = Date.now();
+
+        const rootToken = mintRootAegisToken(
+        {
+            environment        : 'live',
+            keyId              : 'root',
+            rootPrivateSeedHex : rootKp.seedHex,
+            block              :
+            {
+                id               : 'ts-blk-root',
+                audience         : 'axon',
+                nextPublicKeyHex : nodeKp.publicKeyHex,
+                rules            :
+                [
+                    {
+                        effect   : 'allow',
+                        service  : 'axon',
+                        resource : 'topic:**',
+                        actions  : [ 'publish', 'subscribe' ]
+                    },
+                    {
+                        effect   : 'allow',
+                        service  : 'axon',
+                        resource : 'queue:*',
+                        actions  : '*'
+                    }
+                ]
+            }
+        });
+
+        const phoneToken = attenuateAegisToken(
+            rootToken,
+            {
+                id          : 'ts-blk-phone',
+                subject     : 'u_ts_42',
+                expiresAtMs : nowMs + 60_000,
+                rules       :
+                [
+                    {
+                        effect   : 'allow',
+                        service  : 'axon',
+                        resource : 'topic:telemetry.sensors/challenge/#',
+                        actions  : [ 'publish', 'subscribe' ]
+                    },
+                    {
+                        effect   : 'allow',
+                        service  : 'axon',
+                        resource : 'topic:telemetry.sensors/user/${sub}',
+                        actions  : [ 'publish', 'subscribe' ]
+                    },
+                    {
+                        effect   : 'allow',
+                        service  : 'axon',
+                        resource : 'queue:jobs.billing',
+                        actions  : [ 'publish', 'subscribe', 'ack', 'read' ]
+                    },
+                    {
+                        effect   : 'allow',
+                        service  : 'axon',
+                        resource : 'queue:events.orders',
+                        actions  : [ 'publish', 'subscribe', 'ack', 'read' ]
+                    }
+                ]
+            },
+            nodeKp.seedHex
+        );
+
+        const inspectedPhone = inspectAegisToken( phoneToken );
+
+        if( !inspectedPhone.sealed || inspectedPhone.subject !== 'u_ts_42' )
+        {
+            throw new Error( 'Inspected Aegis phone token did not match expected sealed state/subject' );
+        }
+
+        verifyAegisTokenOffline( phoneToken, { root: rootKp.publicKeyHex }, { expectedService: 'axon' } );
+
+        let strippedRejected = false;
+
+        try
+        {
+            verifyAegisTokenOffline( rootToken, { root: rootKp.publicKeyHex } );
+        }
+        catch( _err )
+        {
+            strippedRejected = true;
+        }
+
+        if( !strippedRejected )
+        {
+            throw new Error( 'Expected unsealed Aegis root token to be rejected (anti-stripping)' );
+        }
+
+        let revokedRejected = false;
+
+        try
+        {
+            verifyAegisTokenOffline(
+                phoneToken,
+                { root: rootKp.publicKeyHex },
+                { revokedIds: [ 'ts-blk-phone' ] }
+            );
+        }
+        catch( _err )
+        {
+            revokedRejected = true;
+        }
+
+        if( !revokedRejected )
+        {
+            throw new Error( 'Expected revoked Aegis block ID to be rejected' );
+        }
+
+        const bearerRoot = mintRootAegisToken(
+        {
+            environment        : 'live',
+            keyId              : 'root',
+            rootPrivateSeedHex : rootKp.seedHex,
+            bearerAttenuable   : true,
+            block              :
+            {
+                id       : 'ts-blk-bearer',
+                audience : 'axon',
+                rules    :
+                [
+                    {
+                        effect   : 'allow',
+                        service  : 'axon',
+                        resource : 'topic:**',
+                        actions  : [ 'publish', 'subscribe' ]
+                    }
+                ]
+            }
+        });
+
+        const bearerSealed = attenuateAegisToken( bearerRoot,
+        {
+            id          : 'ts-blk-bearer-sealed',
+            subject     : 'u_bearer',
+            expiresAtMs : nowMs + 60_000,
+            rules       :
+            [
+                {
+                    effect   : 'allow',
+                    service  : 'axon',
+                    resource : 'topic:telemetry.sensors/user/${sub}',
+                    actions  : [ 'publish', 'subscribe' ]
+                }
+            ]
+        });
+
+        const verifiedBearer = verifyAegisTokenOffline( bearerSealed, { root: rootKp.publicKeyHex } );
+
+        if( !verifiedBearer.sealed || verifiedBearer.subject !== 'u_bearer' )
+        {
+            throw new Error( 'Bearer-attenuable sealing verification failed' );
+        }
+
+        const edgePort = await getFreePort();
+        const edgeTomlPath = path.join( os.tmpdir(), `axon-edge-ts-e2e-${ process.pid }-${ Date.now() }.toml` );
+        fs.writeFileSync(
+            edgeTomlPath,
+            [
+                'edge_id = "edge-ts-e2e"',
+                `listen_addr = "127.0.0.1:${ edgePort }"`,
+                'upstream_addrs = ["127.0.0.1:1", "127.0.0.1:8883"]',
+                'upstream_token = "dev-admin-token-12345"',
+                'reconnect_interval_ms = 50',
+                '',
+                '[auth]',
+                'allow_anonymous = false',
+                '',
+                '[auth.aegis_root_keys]',
+                `root = "${ rootKp.publicKeyHex }"`,
+                ''
+            ].join( '\n' ),
+            'utf8'
+        );
+
+        let edgeProc: ChildProcess | null = null;
+        let edgeClient: AxonClient | null = null;
+
+        try
+        {
+            edgeProc = await startEdgeBinary( edgeTomlPath, edgePort );
+
+            // Unsealed token must be rejected by Rust axon-edge
+            const badClient = new AxonClient(
+            {
+                host       : '127.0.0.1',
+                port       : edgePort,
+                aegisToken : rootToken
+            });
+
+            let wireUnsealedRejected = false;
+
+            try
+            {
+                await badClient.connect();
+            }
+            catch( _err )
+            {
+                wireUnsealedRejected = true;
+            }
+            finally
+            {
+                await badClient.disconnect();
+            }
+
+            if( !wireUnsealedRejected )
+            {
+                throw new Error( 'Expected unsealed TS Aegis token to be rejected by axon-edge' );
+            }
+
+            // Connect ONE client to axon-edge and exercise PubSub + WorkQueue + Stream
+            edgeClient = new AxonClient(
+            {
+                host       : '127.0.0.1',
+                port       : edgePort,
+                aegisToken : phoneToken
+            });
+            await edgeClient.connect();
+
+            // 13a. PubSub allowed topic vs denied topic
+            let receivedTopicPayload: any = null;
+            await edgeClient.topic.subscribe( 'telemetry.sensors', 'user/u_ts_42', ( msg ) =>
+            {
+                receivedTopicPayload = msg.json();
+            });
+            await edgeClient.topic.publish( 'telemetry.sensors', 'user/u_ts_42', { hello: 'aegis' } );
+
+            for( let i = 0; i < 40 && !receivedTopicPayload; i++ )
+            {
+                await new Promise(( r ) => setTimeout( r, 25 ));
+            }
+
+            if( !receivedTopicPayload || receivedTopicPayload.hello !== 'aegis' )
+            {
+                throw new Error( 'Did not receive PubSub message over axon-edge with TS Aegis token' );
+            }
+
+            let unauthorizedPubRejected = false;
+
+            try
+            {
+                await edgeClient.topic.publish( 'telemetry.sensors', 'user/u_other', { forged: true } );
+            }
+            catch( _err )
+            {
+                unauthorizedPubRejected = true;
+            }
+
+            if( !unauthorizedPubRejected )
+            {
+                throw new Error( 'Expected unauthorized topic user/u_other publish to be rejected by axon-edge' );
+            }
+
+            // 13b. WorkQueue over axon-edge proxy
+            let processedInvoice: string | null = null;
+            await edgeClient.queue.process( 'jobs.billing', async ( job ) =>
+            {
+                const data = job.json<{ invoice?: string }>();
+
+                if( data.invoice === 'inv_edge_1' )
+                {
+                    await job.progress( 50, { stage: 'edge-proxy' } );
+                    await job.ack();
+                    processedInvoice = data.invoice;
+                }
+                else
+                {
+                    await job.ack();
+                }
+            });
+
+            await edgeClient.queue.publish( 'jobs.billing', { invoice: 'inv_edge_1' } );
+
+            for( let i = 0; i < 60 && !processedInvoice; i++ )
+            {
+                await new Promise(( r ) => setTimeout( r, 25 ));
+            }
+
+            if( processedInvoice !== 'inv_edge_1' )
+            {
+                throw new Error( 'WorkQueue publish/process/progress/ack via axon-edge did not complete' );
+            }
+
+            // 13c. MultiConsumer Stream over axon-edge proxy
+            const streamPub = await edgeClient.stream.publish(
+                'events.orders',
+                { orderId: 'ord_edge_1' },
+                { partition: 0 }
+            );
+            const fetched = await edgeClient.stream.fetch( 'events.orders', 'edge-grp', streamPub.offset, 10, 0 );
+
+            if( !fetched.some(( r ) => r.json<{ orderId?: string }>().orderId === 'ord_edge_1' ) )
+            {
+                throw new Error( 'Stream fetch via axon-edge did not return ord_edge_1' );
+            }
+
+            await edgeClient.stream.commitOffset( 'events.orders', 'edge-grp', streamPub.offset + 1, 0 );
+
+            console.log( '  -> Aegis TS<->Rust interoperability & unified axon-edge proxy PASSED' );
+        }
+        finally
+        {
+            if( edgeClient )
+            {
+                await edgeClient.disconnect();
+            }
+
+            if( edgeProc )
+            {
+                edgeProc.kill( 'SIGINT' );
+            }
+
+            try
+            {
+                fs.unlinkSync( edgeTomlPath );
+            }
+            catch( _err ) {}
+        }
+
         console.log( '\nALL TESTS PASSED SUCCESSFULLY!' );
     }
     finally

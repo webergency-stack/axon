@@ -29,6 +29,7 @@ export type ConnectionOptions =
     host                ?: string
     port                ?: number
     token               ?: string
+    aegisToken          ?: string
     apiKey              ?: string
     tenantId            ?: string
     subject             ?: string
@@ -272,7 +273,7 @@ export class AxonConnection
 
             await this.#handshake();
 
-            if( this.#options.apiKey || this.#options.token )
+            if( this.#options.apiKey || this.#options.aegisToken || this.#options.token )
             {
                 await this.#authenticate();
             }
@@ -475,6 +476,8 @@ export class AxonConnection
     {
         const rawApiKey = this.#options.apiKey
             ?? ( this.#options.token?.startsWith( 'sk_' ) ? this.#options.token : undefined );
+        const aegisToken = this.#options.aegisToken
+            ?? ( this.#options.token?.startsWith( 'aegis_' ) ? this.#options.token : undefined );
 
         const authPayload: Record<string, any> =
         {
@@ -488,6 +491,10 @@ export class AxonConnection
             authPayload[ 'timestamp' ] = challenge.timestamp;
             authPayload[ 'nonce' ] = challenge.nonce;
             authPayload[ 'signature' ] = challenge.signature;
+        }
+        else if( aegisToken )
+        {
+            authPayload[ 'token' ] = aegisToken;
         }
         else
         {

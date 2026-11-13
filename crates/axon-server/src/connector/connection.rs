@@ -257,6 +257,7 @@ pub struct ConnectionHandler {
     authenticated_role: Option<String>,
     authenticated_tenant: String,
     authenticated_roles: Vec<String>,
+    authenticated_aegis: Option<webergency_stack_core::security::auth::VerifiedAegisToken>,
     epoch: u64,
     grace_ms: u64,
     last_ping_time: Instant,
@@ -288,6 +289,7 @@ impl ConnectionHandler {
             authenticated_role: None,
             authenticated_tenant: "default".to_string(),
             authenticated_roles: Vec::new(),
+            authenticated_aegis: None,
             epoch: 0,
             grace_ms: 0,
             last_ping_time: Instant::now(),
@@ -297,6 +299,40 @@ impl ConnectionHandler {
     #[inline]
     fn is_standalone_cluster(&self) -> bool {
         self.ctx.peers.is_empty() && self.ctx.network_hub.state_machine_count() <= 1
+    }
+
+    fn check_acl(
+        &self,
+        acls: &axon_engine::AclEngine,
+        perm: Permission,
+        raw_queue: &str,
+        scoped_queue: &str,
+        topic_or_pattern: Option<&str>,
+    ) -> bool {
+        let now_ms = current_time_ms();
+        if acls.authorize_with_aegis(
+            &self.authenticated_tenant,
+            &self.authenticated_roles,
+            self.authenticated_aegis.as_ref(),
+            perm,
+            scoped_queue,
+            topic_or_pattern,
+            now_ms,
+        ) {
+            return true;
+        }
+        if self.authenticated_aegis.is_none() && raw_queue != scoped_queue {
+            return acls.authorize_with_aegis(
+                &self.authenticated_tenant,
+                &self.authenticated_roles,
+                None,
+                perm,
+                raw_queue,
+                topic_or_pattern,
+                now_ms,
+            );
+        }
+        false
     }
 
     fn ensure_session_dispatched(&mut self) {
@@ -1626,6 +1662,7 @@ impl ConnectionHandler {
         self.authenticated_tenant = effective_tenant;
         self.authenticated_roles = identity.get_roles();
         self.authenticated_role = Some(identity.role.clone());
+        self.authenticated_aegis = identity.aegis.clone();
         let session_id = client_subject.unwrap_or(identity.subject);
         self.session_id = Some(session_id.clone());
         self.grace_ms = grace_ms;
@@ -1936,28 +1973,7 @@ impl ConnectionHandler {
             if self.authenticated_role.is_some() {
                 let authorized = {
                     let acls = self.ctx.state_machine.acls().read().await;
-                    let check_target = if topic.is_empty() {
-                        queue.clone()
-                    } else {
-                        format!("{}/{}", queue, topic)
-                    };
-                    acls.is_authorized_tenant(
-                        &self.authenticated_tenant,
-                        &self.authenticated_roles,
-                        Permission::Publish,
-                        &check_target,
-                    ) || acls.is_authorized_tenant(
-                        &self.authenticated_tenant,
-                        &self.authenticated_roles,
-                        Permission::Publish,
-                        &queue,
-                    ) || (!topic.is_empty()
-                        && acls.is_authorized_tenant(
-                            &self.authenticated_tenant,
-                            &self.authenticated_roles,
-                            Permission::Publish,
-                            &topic,
-                        ))
+                    self.check_acl(&acls, Permission::Publish, &raw_queue, &queue, Some(&topic))
                 };
                 if !authorized {
                     let err = StandardFrame::new(
@@ -2219,28 +2235,7 @@ impl ConnectionHandler {
         if self.authenticated_role.is_some() {
             let authorized = {
                 let acls = self.ctx.state_machine.acls().read().await;
-                let check_target = if topic.is_empty() {
-                    queue.clone()
-                } else {
-                    format!("{}/{}", queue, topic)
-                };
-                acls.is_authorized_tenant(
-                    &self.authenticated_tenant,
-                    &self.authenticated_roles,
-                    Permission::Publish,
-                    &check_target,
-                ) || acls.is_authorized_tenant(
-                    &self.authenticated_tenant,
-                    &self.authenticated_roles,
-                    Permission::Publish,
-                    &queue,
-                ) || (!topic.is_empty()
-                    && acls.is_authorized_tenant(
-                        &self.authenticated_tenant,
-                        &self.authenticated_roles,
-                        Permission::Publish,
-                        &topic,
-                    ))
+                self.check_acl(&acls, Permission::Publish, &raw_queue, &queue, Some(&topic))
             };
             if !authorized {
                 let err = StandardFrame::new(
@@ -2520,29 +2515,16 @@ impl ConnectionHandler {
 
         // ACL check
         if self.authenticated_role.is_some() {
-            let acls = self.ctx.state_machine.acls().read().await;
-            let check_target = if pattern.is_empty() {
-                queue.clone()
-            } else {
-                format!("{}/{}", queue, pattern)
-            };
-            let authorized = acls.is_authorized_tenant(
-                &self.authenticated_tenant,
-                &self.authenticated_roles,
-                Permission::Consume,
-                &check_target,
-            ) || acls.is_authorized_tenant(
-                &self.authenticated_tenant,
-                &self.authenticated_roles,
-                Permission::Consume,
-                &queue,
-            ) || (!pattern.is_empty()
-                && acls.is_authorized_tenant(
-                    &self.authenticated_tenant,
-                    &self.authenticated_roles,
+            let authorized = {
+                let acls = self.ctx.state_machine.acls().read().await;
+                self.check_acl(
+                    &acls,
                     Permission::Consume,
-                    &pattern,
-                ));
+                    &raw_queue,
+                    &queue,
+                    Some(&pattern),
+                )
+            };
             if !authorized {
                 let err = StandardFrame::new(
                     StandardOpcode::Error,
@@ -2752,22 +2734,8 @@ impl ConnectionHandler {
         if self.authenticated_role.is_some() {
             let authorized = {
                 let acls = self.ctx.state_machine.acls().read().await;
-                acls.is_authorized_tenant(
-                    &self.authenticated_tenant,
-                    &self.authenticated_roles,
-                    Permission::Acknowledge,
-                    &queue,
-                ) || acls.is_authorized_tenant(
-                    &self.authenticated_tenant,
-                    &self.authenticated_roles,
-                    Permission::Acknowledge,
-                    &raw_queue,
-                ) || acls.is_authorized_tenant(
-                    &self.authenticated_tenant,
-                    &self.authenticated_roles,
-                    Permission::Consume,
-                    &queue,
-                )
+                self.check_acl(&acls, Permission::Acknowledge, &raw_queue, &queue, None)
+                    || self.check_acl(&acls, Permission::Consume, &raw_queue, &queue, None)
             };
             if !authorized {
                 let err = StandardFrame::new(
@@ -2887,22 +2855,9 @@ impl ConnectionHandler {
 
         if self.authenticated_role.is_some() {
             let acls = self.ctx.state_machine.acls().read().await;
-            if !acls.is_authorized_tenant(
-                &self.authenticated_tenant,
-                &self.authenticated_roles,
-                Permission::Acknowledge,
-                &queue,
-            ) && !acls.is_authorized_tenant(
-                &self.authenticated_tenant,
-                &self.authenticated_roles,
-                Permission::Acknowledge,
-                &raw_queue,
-            ) && !acls.is_authorized_tenant(
-                &self.authenticated_tenant,
-                &self.authenticated_roles,
-                Permission::Consume,
-                &queue,
-            ) {
+            if !self.check_acl(&acls, Permission::Acknowledge, &raw_queue, &queue, None)
+                && !self.check_acl(&acls, Permission::Consume, &raw_queue, &queue, None)
+            {
                 let err = StandardFrame::new(
                     StandardOpcode::Error,
                     correlation_id,
@@ -3096,17 +3051,7 @@ impl ConnectionHandler {
 
         if self.authenticated_role.is_some() {
             let acls = self.ctx.state_machine.acls().read().await;
-            if !acls.is_authorized_tenant(
-                &self.authenticated_tenant,
-                &self.authenticated_roles,
-                Permission::Consume,
-                &queue,
-            ) && !acls.is_authorized_tenant(
-                &self.authenticated_tenant,
-                &self.authenticated_roles,
-                Permission::Consume,
-                &raw_queue,
-            ) {
+            if !self.check_acl(&acls, Permission::Consume, &raw_queue, &queue, None) {
                 let err = StandardFrame::new(
                     StandardOpcode::Error,
                     correlation_id,
@@ -3177,17 +3122,9 @@ impl ConnectionHandler {
 
         if self.authenticated_role.is_some() {
             let acls = self.ctx.state_machine.acls().read().await;
-            if !acls.is_authorized_tenant(
-                &self.authenticated_tenant,
-                &self.authenticated_roles,
-                Permission::Acknowledge,
-                &queue,
-            ) && !acls.is_authorized_tenant(
-                &self.authenticated_tenant,
-                &self.authenticated_roles,
-                Permission::Consume,
-                &queue,
-            ) {
+            if !self.check_acl(&acls, Permission::Acknowledge, &raw_queue, &queue, None)
+                && !self.check_acl(&acls, Permission::Consume, &raw_queue, &queue, None)
+            {
                 let err = StandardFrame::new(
                     StandardOpcode::Error,
                     correlation_id,

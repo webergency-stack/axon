@@ -2,11 +2,11 @@ use webergency_stack_core::codec::{ConfigValue as Value, FromJson, ToJson};
 use webergency_stack_core::error::{CodecError, SecurityError};
 use webergency_stack_core::json;
 use webergency_stack_core::security::auth::{
-    ApiKeyEnvironment, ApiKeyService, ApiKeyStore, PublicApiKey,
+    AegisVerifier, ApiKeyEnvironment, ApiKeyService, ApiKeyStore, PublicApiKey, VerifiedAegisToken,
 };
 use webergency_stack_core::security::crypto::{Sha256, constant_time_eq, to_hex};
 
-use crate::auth::AuthIdentity;
+use crate::auth::{AuthIdentity, default_tenant_id};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Permission {
@@ -290,6 +290,7 @@ pub struct AclEngine {
     users: Vec<AxonUserEntry>,
     acl_epoch: u64,
     key_store: ApiKeyStore,
+    aegis_verifier: AegisVerifier,
 }
 
 impl Default for AclEngine {
@@ -300,6 +301,7 @@ impl Default for AclEngine {
             users: Vec::new(),
             acl_epoch: 0,
             key_store: ApiKeyStore::for_service(ApiKeyService::Axon),
+            aegis_verifier: AegisVerifier::for_service("axon"),
         }
     }
 }
@@ -307,6 +309,19 @@ impl Default for AclEngine {
 impl AclEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn register_aegis_root_key_hex(
+        &self,
+        key_id: impl Into<String>,
+        pubkey_hex: &str,
+    ) -> Result<(), SecurityError> {
+        self.aegis_verifier
+            .register_root_key_hex(key_id, pubkey_hex)
+    }
+
+    pub fn revoke_aegis_token(&self, token_id: impl Into<String>) {
+        self.aegis_verifier.revoke_id(token_id);
     }
 
     fn sync_entry_to_store(&self, entry: &AxonApiKeyEntry) {
@@ -339,6 +354,7 @@ impl AclEngine {
             tenant_id: key.tenant_id.clone(),
             role: key.role.clone(),
             roles,
+            aegis: None,
         }
     }
 
@@ -468,12 +484,35 @@ impl AclEngine {
         Ok(Self::identity_from_key_entry(entry))
     }
 
-    /// Authenticate a dynamic API key (`sk_<env>_axon_<id>_<seed>` or legacy hashed token) or dynamic user (`username:password` or `password` with `subject_hint`).
+    /// Authenticate a dynamic API key (`sk_<env>_axon_<id>_<seed>`, `aegis_...`, or legacy hashed token) or dynamic user (`username:password` or `password` with `subject_hint`).
     pub fn authenticate_dynamic(
         &self,
         token: &str,
         subject_hint: Option<&str>,
     ) -> Option<AuthIdentity> {
+        if token.starts_with("aegis_") {
+            if let Ok(verified) = self.aegis_verifier.verify(token) {
+                let subject = verified
+                    .subject
+                    .clone()
+                    .unwrap_or_else(|| "aegis".to_string());
+                let tenant_id = verified.tenant_id.clone().unwrap_or_else(default_tenant_id);
+                let roles = verified.roles.clone();
+                let role = roles
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "aegis".to_string());
+                return Some(AuthIdentity {
+                    subject,
+                    tenant_id,
+                    role,
+                    roles,
+                    aegis: Some(verified),
+                });
+            }
+            return None;
+        }
+
         if token.starts_with("sk_") {
             if let Ok(pub_key) = self.key_store.validate_raw_key(token)
                 && let Some(key) = self.api_keys.iter().find(|k| k.id == pub_key.key_id)
@@ -508,6 +547,7 @@ impl AclEngine {
                         tenant_id: user.tenant_id.clone(),
                         role: user.role.clone(),
                         roles,
+                        aegis: None,
                     });
                 }
             }
@@ -527,6 +567,7 @@ impl AclEngine {
                         tenant_id: user.tenant_id.clone(),
                         role: user.role.clone(),
                         roles,
+                        aegis: None,
                     });
                 }
             }
@@ -655,6 +696,65 @@ impl AclEngine {
         for key in &self.api_keys {
             self.sync_entry_to_store(key);
         }
+    }
+
+    /// Multi-tenant authorization check with optional verified Aegis token attenuation enforcement.
+    pub fn authorize_with_aegis(
+        &self,
+        tenant_id: &str,
+        roles: &[String],
+        aegis: Option<&VerifiedAegisToken>,
+        perm: Permission,
+        queue: &str,
+        topic: Option<&str>,
+        now_ms: u64,
+    ) -> bool {
+        if let Some(tok) = aegis {
+            if tok.is_expired_at(now_ms) {
+                return false;
+            }
+            let action = match perm {
+                Permission::Publish => "publish",
+                Permission::Consume => "subscribe",
+                Permission::Acknowledge => "ack",
+                Permission::QueueCreate => "create",
+                Permission::QueueDelete | Permission::QueuePurge => "delete",
+                Permission::MetricsRead
+                | Permission::StateRead
+                | Permission::DlqInspect
+                | Permission::SuperRead => "read",
+                Permission::DlqReplay | Permission::UserManage | Permission::TenantAdmin => "write",
+                Permission::Admin => "admin",
+            };
+
+            let candidates: Vec<String> = if let Some(t) = topic.filter(|s| !s.is_empty()) {
+                vec![
+                    format!("topic:{}/{}", queue, t),
+                    format!("topic:{}", t),
+                    format!("queue:{}", queue),
+                ]
+            } else {
+                vec![format!("queue:{}", queue), format!("topic:{}", queue)]
+            };
+            let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+
+            if tok.has_block0_inline_rules() {
+                return tok.authorize_any_resource("axon", &candidate_refs, action, None);
+            }
+
+            if !tok.authorize_attenuation_blocks_only("axon", &candidate_refs, action) {
+                return false;
+            }
+        }
+
+        let target_check = if let Some(t) = topic.filter(|s| !s.is_empty()) {
+            self.is_authorized_tenant(tenant_id, roles, perm, &format!("{}/{}", queue, t))
+                || self.is_authorized_tenant(tenant_id, roles, perm, queue)
+                || self.is_authorized_tenant(tenant_id, roles, perm, t)
+        } else {
+            self.is_authorized_tenant(tenant_id, roles, perm, queue)
+        };
+        target_check
     }
 
     /// Legacy single-role check (assumes global/wildcard tenant)

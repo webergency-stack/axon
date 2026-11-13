@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::fmt;
 use webergency_stack_core::codec::crc32::crc32;
 use webergency_stack_core::codec::{ConfigValue as Value, FromJson, ToJson};
-use webergency_stack_core::error::CodecError;
+use webergency_stack_core::error::{CodecError, SecurityError};
 use webergency_stack_core::json;
 use webergency_stack_core::security::auth::jwt::decode_hs256;
+use webergency_stack_core::security::auth::{AegisVerifier, VerifiedAegisToken};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthError {
@@ -31,6 +32,7 @@ pub struct AuthIdentity {
     pub role: String,
     pub tenant_id: String,
     pub roles: Vec<String>,
+    pub aegis: Option<VerifiedAegisToken>,
 }
 
 impl ToJson for AuthIdentity {
@@ -51,6 +53,7 @@ impl FromJson for AuthIdentity {
             role: val.get_as("role")?,
             tenant_id: val.get_as_or("tenant_id", default_tenant_id()),
             roles: val.get_or_default("roles"),
+            aegis: None,
         })
     }
 }
@@ -67,6 +70,7 @@ impl AuthIdentity {
             role: r.clone(),
             tenant_id: default_tenant_id(),
             roles: vec![r],
+            aegis: None,
         }
     }
 
@@ -81,6 +85,7 @@ impl AuthIdentity {
             role: primary_role,
             tenant_id: tenant_id.into(),
             roles,
+            aegis: None,
         }
     }
 
@@ -134,16 +139,40 @@ pub enum JwtAlgorithm {
     Hs256(Vec<u8>),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AuthProvider {
     /// Maps SHA-256 hex digest of static token -> AuthIdentity
     static_tokens: HashMap<String, AuthIdentity>,
     jwt_secret: Option<Vec<u8>>,
+    aegis_verifier: AegisVerifier,
+}
+
+impl Default for AuthProvider {
+    fn default() -> Self {
+        Self {
+            static_tokens: HashMap::new(),
+            jwt_secret: None,
+            aegis_verifier: AegisVerifier::for_service("axon"),
+        }
+    }
 }
 
 impl AuthProvider {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn register_aegis_root_key_hex(
+        &self,
+        key_id: impl Into<String>,
+        pubkey_hex: &str,
+    ) -> Result<(), SecurityError> {
+        self.aegis_verifier
+            .register_root_key_hex(key_id, pubkey_hex)
+    }
+
+    pub fn revoke_aegis_token(&self, token_id: impl Into<String>) {
+        self.aegis_verifier.revoke_id(token_id);
     }
 
     pub fn add_static_token(&mut self, token: &str, identity: AuthIdentity) {
@@ -156,6 +185,31 @@ impl AuthProvider {
     }
 
     pub fn authenticate_token(&self, token: &str) -> Result<AuthIdentity, AuthError> {
+        if token.starts_with("aegis_") {
+            match self.aegis_verifier.verify(token) {
+                Ok(verified) => {
+                    let subject = verified
+                        .subject
+                        .clone()
+                        .unwrap_or_else(|| "aegis".to_string());
+                    let tenant_id = verified.tenant_id.clone().unwrap_or_else(default_tenant_id);
+                    let roles = verified.roles.clone();
+                    let role = roles
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "aegis".to_string());
+                    return Ok(AuthIdentity {
+                        subject,
+                        role,
+                        tenant_id,
+                        roles,
+                        aegis: Some(verified),
+                    });
+                }
+                Err(SecurityError::TokenExpired) => return Err(AuthError::TokenExpired),
+                Err(_) => return Err(AuthError::InvalidToken),
+            }
+        }
         let digest = hex::encode(crc32(token.as_bytes()).to_be_bytes());
         if let Some(id) = self.static_tokens.get(&digest) {
             return Ok(id.clone());
@@ -196,6 +250,7 @@ impl AuthProvider {
             role: primary_role,
             tenant_id,
             roles,
+            aegis: None,
         })
     }
 }

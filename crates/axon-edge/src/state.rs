@@ -8,10 +8,22 @@ use axon_protocol::frame::{AxonFrame, FrameFlags, StandardFrame};
 use axon_protocol::opcodes::StandardOpcode;
 use webergency_stack_core::rt::mpsc;
 
-#[derive(Debug, Clone)]
 pub enum UpstreamCommand {
-    Publish { flags: FrameFlags, payload: Bytes },
-    Subscribe { queue: String, pattern: String },
+    Publish {
+        flags: FrameFlags,
+        payload: Bytes,
+    },
+    Subscribe {
+        queue: String,
+        pattern: String,
+    },
+    ProxyRequest {
+        opcode: StandardOpcode,
+        flags: FrameFlags,
+        payload: Bytes,
+        reply_tx: mpsc::Sender<AxonFrame>,
+        client_corr: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -28,8 +40,17 @@ struct LocalSubscriber {
     tx: mpsc::Sender<AxonFrame>,
 }
 
+#[derive(Clone)]
+struct WorkConsumer {
+    client_id: u64,
+    queue: String,
+    tx: mpsc::Sender<AxonFrame>,
+}
+
 struct RouterInner {
     subscribers: Vec<LocalSubscriber>,
+    work_consumers: Vec<WorkConsumer>,
+    work_rr: usize,
     upstream_sub_refs: HashMap<(String, String), usize>,
     offline_queue: VecDeque<PendingPublish>,
     uplink_tx: Option<mpsc::Sender<UpstreamCommand>>,
@@ -43,6 +64,7 @@ pub struct EdgeRouter {
     pub published_upstream: AtomicU64,
     pub buffered_offline: AtomicU64,
     pub delivered_multicast: AtomicU64,
+    pub delivered_work: AtomicU64,
 }
 
 impl EdgeRouter {
@@ -50,6 +72,8 @@ impl EdgeRouter {
         Arc::new(Self {
             inner: Mutex::new(RouterInner {
                 subscribers: Vec::new(),
+                work_consumers: Vec::new(),
+                work_rr: 0,
                 upstream_sub_refs: HashMap::new(),
                 offline_queue: VecDeque::new(),
                 uplink_tx: None,
@@ -60,6 +84,7 @@ impl EdgeRouter {
             published_upstream: AtomicU64::new(0),
             buffered_offline: AtomicU64::new(0),
             delivered_multicast: AtomicU64::new(0),
+            delivered_work: AtomicU64::new(0),
         })
     }
 
@@ -98,29 +123,55 @@ impl EdgeRouter {
     ) {
         let maybe_tx = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let already_subscribed = guard
-                .subscribers
-                .iter()
-                .any(|s| s.client_id == client_id && s.queue == queue && s.pattern == pattern);
-            if !already_subscribed {
-                guard.subscribers.push(LocalSubscriber {
-                    client_id,
-                    queue: queue.clone(),
-                    pattern: pattern.clone(),
-                    tx,
-                });
-                let count = guard
-                    .upstream_sub_refs
-                    .entry((queue.clone(), pattern.clone()))
-                    .or_insert(0);
-                *count += 1;
-                if *count == 1 {
-                    guard.uplink_tx.clone()
+            if pattern.is_empty() {
+                let already_registered = guard
+                    .work_consumers
+                    .iter()
+                    .any(|w| w.client_id == client_id && w.queue == queue);
+                if !already_registered {
+                    guard.work_consumers.push(WorkConsumer {
+                        client_id,
+                        queue: queue.clone(),
+                        tx,
+                    });
+                    let count = guard
+                        .upstream_sub_refs
+                        .entry((queue.clone(), String::new()))
+                        .or_insert(0);
+                    *count += 1;
+                    if *count == 1 {
+                        guard.uplink_tx.clone()
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
             } else {
-                None
+                let already_subscribed = guard
+                    .subscribers
+                    .iter()
+                    .any(|s| s.client_id == client_id && s.queue == queue && s.pattern == pattern);
+                if !already_subscribed {
+                    guard.subscribers.push(LocalSubscriber {
+                        client_id,
+                        queue: queue.clone(),
+                        pattern: pattern.clone(),
+                        tx,
+                    });
+                    let count = guard
+                        .upstream_sub_refs
+                        .entry((queue.clone(), pattern.clone()))
+                        .or_insert(0);
+                    *count += 1;
+                    if *count == 1 {
+                        guard.uplink_tx.clone()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             }
         };
 
@@ -129,17 +180,53 @@ impl EdgeRouter {
         }
     }
 
+    pub fn register_work_consumer(
+        &self,
+        client_id: u64,
+        queue: String,
+        tx: mpsc::Sender<AxonFrame>,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let already_registered = guard
+            .work_consumers
+            .iter()
+            .any(|w| w.client_id == client_id && w.queue == queue);
+        if !already_registered {
+            guard.work_consumers.push(WorkConsumer {
+                client_id,
+                queue: queue.clone(),
+                tx,
+            });
+            let count = guard
+                .upstream_sub_refs
+                .entry((queue, String::new()))
+                .or_insert(0);
+            *count += 1;
+        }
+    }
+
     pub fn unregister_subscription(&self, client_id: u64, queue: &str, pattern: &str) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut removed = false;
-        guard.subscribers.retain(|s| {
-            if s.client_id == client_id && s.queue == queue && s.pattern == pattern {
-                removed = true;
-                false
-            } else {
-                true
-            }
-        });
+        if pattern.is_empty() {
+            guard.work_consumers.retain(|w| {
+                if w.client_id == client_id && w.queue == queue {
+                    removed = true;
+                    false
+                } else {
+                    true
+                }
+            });
+        } else {
+            guard.subscribers.retain(|s| {
+                if s.client_id == client_id && s.queue == queue && s.pattern == pattern {
+                    removed = true;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
 
         if removed {
             let key = (queue.to_string(), pattern.to_string());
@@ -163,6 +250,14 @@ impl EdgeRouter {
                 true
             }
         });
+        guard.work_consumers.retain(|w| {
+            if w.client_id == client_id {
+                removed.push((w.queue.clone(), String::new()));
+                false
+            } else {
+                true
+            }
+        });
 
         for key in removed {
             if let Some(count) = guard.upstream_sub_refs.get_mut(&key) {
@@ -172,6 +267,33 @@ impl EdgeRouter {
                 }
             }
         }
+    }
+
+    pub fn proxy_request(
+        &self,
+        opcode: StandardOpcode,
+        flags: FrameFlags,
+        payload: Bytes,
+        reply_tx: mpsc::Sender<AxonFrame>,
+        client_corr: u32,
+    ) -> bool {
+        let maybe_tx = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.uplink_tx.clone()
+        };
+
+        let Some(tx) = maybe_tx else {
+            return false;
+        };
+
+        tx.try_send(UpstreamCommand::ProxyRequest {
+            opcode,
+            flags,
+            payload,
+            reply_tx,
+            client_corr,
+        })
+        .is_ok()
     }
 
     pub fn forward_publish(&self, flags: FrameFlags, payload: Bytes) {
@@ -213,7 +335,42 @@ impl EdgeRouter {
         }
     }
 
-    pub fn multicast_deliver(&self, raw_payload: Bytes, flags: FrameFlags) {
+    pub fn route_deliver(&self, raw_payload: Bytes, flags: FrameFlags) {
+        let Some(queue_name) = decode_queue_prefix(&raw_payload) else {
+            return;
+        };
+
+        // Check if this queue is consumed by local WorkQueue workers (competing round-robin).
+        let work_targets: Vec<mpsc::Sender<AxonFrame>> = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut matching: Vec<mpsc::Sender<AxonFrame>> = guard
+                .work_consumers
+                .iter()
+                .filter(|w| w.queue == queue_name)
+                .map(|w| w.tx.clone())
+                .collect();
+            if !matching.is_empty() {
+                let start = guard.work_rr % matching.len();
+                guard.work_rr = guard.work_rr.wrapping_add(1);
+                matching.rotate_left(start);
+            }
+            matching
+        };
+
+        if !work_targets.is_empty() {
+            let frame = AxonFrame::Standard(
+                StandardFrame::new(StandardOpcode::Deliver, 0, raw_payload).with_flags(flags),
+            );
+            for tx in work_targets {
+                if tx.try_send(frame.clone()).is_ok() {
+                    self.delivered_work.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+            }
+            return;
+        }
+
+        // Otherwise route as PubSub multicast.
         let Some((queue, topic)) = decode_deliver_header(&raw_payload) else {
             return;
         };
@@ -242,6 +399,10 @@ impl EdgeRouter {
         }
     }
 
+    pub fn multicast_deliver(&self, raw_payload: Bytes, flags: FrameFlags) {
+        self.route_deliver(raw_payload, flags);
+    }
+
     pub fn offline_queue_len(&self) -> usize {
         self.inner
             .lock()
@@ -251,12 +412,20 @@ impl EdgeRouter {
     }
 
     pub fn subscriber_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .subscribers
-            .len()
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.subscribers.len() + guard.work_consumers.len()
     }
+}
+
+pub fn decode_queue_prefix(payload: &[u8]) -> Option<&str> {
+    if payload.len() < 2 {
+        return None;
+    }
+    let q_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+    if payload.len() < 2 + q_len {
+        return None;
+    }
+    std::str::from_utf8(&payload[2..2 + q_len]).ok()
 }
 
 pub fn decode_deliver_header(payload: &[u8]) -> Option<(&str, &str)> {

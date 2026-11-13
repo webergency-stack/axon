@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,24 +23,40 @@ pub async fn run_uplink_loop(
 ) {
     let mut next_corr_id: u32 = 1;
     let backoff = Duration::from_millis(config.reconnect_interval_ms.max(50));
+    let upstreams = config.effective_upstream_addrs();
+    let mut rr_idx: usize = 0;
 
     loop {
         if cancel.is_cancelled() {
             break;
         }
 
-        match connect_and_run(&config, &router, &cancel, &mut next_corr_id).await {
-            Ok(()) => {
-                if cancel.is_cancelled() {
-                    break;
+        let mut connected_once = false;
+        let peer_count = upstreams.len().max(1);
+
+        for attempt in 0..peer_count {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let addr = &upstreams[(rr_idx + attempt) % peer_count];
+            match connect_and_run(&config, addr, &router, &cancel, &mut next_corr_id).await {
+                Ok(()) => {
+                    connected_once = true;
+                    rr_idx = (rr_idx + attempt) % peer_count;
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    log::warn!("axon-edge uplink {} disconnected: {}", addr, err);
                 }
             }
-            Err(err) => {
-                log::warn!("axon-edge uplink disconnected: {}", err);
-            }
+            router.set_uplink_connected(None);
         }
 
-        router.set_uplink_connected(None);
+        if !connected_once {
+            rr_idx = rr_idx.wrapping_add(1) % peer_count;
+        }
 
         if cancel.is_cancelled() {
             break;
@@ -54,13 +71,14 @@ pub async fn run_uplink_loop(
 
 async fn connect_and_run(
     config: &EdgeConfig,
+    upstream_addr: &str,
     router: &Arc<EdgeRouter>,
     cancel: &CancellationToken,
     next_corr_id: &mut u32,
 ) -> Result<(), String> {
-    let stream = TcpStream::connect(&config.upstream_addr)
+    let stream = TcpStream::connect(upstream_addr)
         .await
-        .map_err(|e| format!("connect {} failed: {}", config.upstream_addr, e))?;
+        .map_err(|e| format!("connect {} failed: {}", upstream_addr, e))?;
 
     let mut framed = Framed::new(stream, AxonFrameCodec::new(DEFAULT_MAX_FRAME_SIZE));
 
@@ -118,7 +136,7 @@ async fn connect_and_run(
     log::info!(
         "axon-edge '{}' connected to upstream {}",
         config.edge_id,
-        config.upstream_addr
+        upstream_addr
     );
 
     let (mut writer, mut reader) = framed
@@ -156,59 +174,85 @@ async fn connect_and_run(
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    let mut pending_replies: HashMap<u32, (mpsc::Sender<AxonFrame>, u32)> = HashMap::new();
+
     // 5. Bidirectional bridge loop
-    loop {
+    let loop_res: Result<(), String> = loop {
         select! {
             _ = cancel.cancelled() => {
-                return Ok(());
+                break Ok(());
             },
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else {
-                    return Ok(());
+                    break Ok(());
                 };
                 match cmd {
                     UpstreamCommand::Publish { flags, payload } => {
                         let corr = alloc_corr(next_corr_id);
                         let frame = StandardFrame::new(StandardOpcode::Publish, corr, payload)
                             .with_flags(flags);
-                        writer
-                            .send(AxonFrame::Standard(frame))
-                            .await
-                            .map_err(|e| format!("upstream publish send failed: {}", e))?;
+                        if let Err(e) = writer.send(AxonFrame::Standard(frame)).await {
+                            break Err(format!("upstream publish send failed: {}", e));
+                        }
                     }
                     UpstreamCommand::Subscribe { queue, pattern } => {
                         let corr = alloc_corr(next_corr_id);
                         let payload = encode_subscribe_payload(&queue, &pattern);
-                        writer
+                        if let Err(e) = writer
                             .send(AxonFrame::Standard(StandardFrame::new(
                                 StandardOpcode::Subscribe,
                                 corr,
                                 payload,
                             )))
                             .await
-                            .map_err(|e| format!("upstream subscribe send failed: {}", e))?;
+                        {
+                            break Err(format!("upstream subscribe send failed: {}", e));
+                        }
+                    }
+                    UpstreamCommand::ProxyRequest {
+                        opcode,
+                        flags,
+                        payload,
+                        reply_tx,
+                        client_corr,
+                    } => {
+                        let up_corr = alloc_corr(next_corr_id);
+                        pending_replies.insert(up_corr, (reply_tx, client_corr));
+                        let frame = StandardFrame::new(opcode, up_corr, payload).with_flags(flags);
+                        if let Err(e) = writer.send(AxonFrame::Standard(frame)).await {
+                            if let Some((tx, c_corr)) = pending_replies.remove(&up_corr) {
+                                let _ = tx.try_send(AxonFrame::Standard(StandardFrame::new(
+                                    StandardOpcode::Error,
+                                    c_corr,
+                                    Bytes::from("Upstream send failed"),
+                                )));
+                            }
+                            break Err(format!("upstream proxy send failed: {}", e));
+                        }
                     }
                 }
             },
             incoming = reader.next() => {
                 match incoming {
-                    Some(Ok(AxonFrame::Standard(frame))) => match frame.opcode {
-                        StandardOpcode::Deliver => {
-                            router.multicast_deliver(frame.payload, frame.flags);
-                        }
-                        StandardOpcode::PubAck | StandardOpcode::SubAck => {}
-                        StandardOpcode::Error => {
+                    Some(Ok(AxonFrame::Standard(mut frame))) => {
+                        if frame.opcode == StandardOpcode::Deliver {
+                            router.route_deliver(frame.payload, frame.flags);
+                        } else if frame.opcode == StandardOpcode::Disconnect {
+                            break Err("upstream sent disconnect".to_string());
+                        } else if frame.correlation_id != 0
+                            && let Some((reply_tx, client_corr)) =
+                                pending_replies.remove(&frame.correlation_id)
+                        {
+                            frame.correlation_id = client_corr;
+                            let _ = reply_tx.try_send(AxonFrame::Standard(frame));
+                        } else if frame.opcode == StandardOpcode::Error {
                             log::warn!(
                                 "upstream error (corr={}): {}",
                                 frame.correlation_id,
                                 String::from_utf8_lossy(&frame.payload)
                             );
                         }
-                        StandardOpcode::Disconnect => {
-                            return Err("upstream sent disconnect".to_string());
-                        }
-                        _ => {}
-                    },
+                    }
                     Some(Ok(AxonFrame::Compact(cf))) => {
                         if cf.opcode == CompactOpcode::Ping {
                             let _ = writer
@@ -217,15 +261,25 @@ async fn connect_and_run(
                         }
                     }
                     Some(Err(e)) => {
-                        return Err(format!("upstream read error: {}", e));
+                        break Err(format!("upstream read error: {}", e));
                     }
                     None => {
-                        return Err("upstream closed connection".to_string());
+                        break Err("upstream closed connection".to_string());
                     }
                 }
             }
         }
+    };
+
+    for (_, (reply_tx, client_corr)) in pending_replies.drain() {
+        let _ = reply_tx.try_send(AxonFrame::Standard(StandardFrame::new(
+            StandardOpcode::Error,
+            client_corr,
+            Bytes::from("Upstream disconnected"),
+        )));
     }
+
+    loop_res
 }
 
 fn alloc_corr(counter: &mut u32) -> u32 {

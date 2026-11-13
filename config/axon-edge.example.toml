@@ -1,0 +1,40 @@
+# Axon Edge Configuration (Bare-Metal / systemd — Single-Port :443 Multiplexer)
+
+edge_id = "edge-eu-west-1"
+listen_addr = "0.0.0.0:443"
+
+# Round-robin failover list of upstream axon-server data ports (:8883).
+upstream_addrs = [
+    "10.0.1.10:8883",
+    "10.0.1.11:8883",
+    "10.0.1.12:8883",
+]
+
+# Authenticate axon-edge -> axon-server using an Ed25519 API key (recommended)
+# or set upstream_token = "..." instead.
+upstream_api_key = "sk_live_axon_abcd1234_example_replace_me"
+
+reconnect_interval_ms = 500
+max_offline_queue = 50000
+max_frame_size = 16777216 # 16 MiB
+sniff_timeout_ms = 5000
+mqtt_default_queue = "events"
+
+[tls]
+enabled = true
+cert_path = "/etc/axon/tls/edge.crt"
+key_path = "/etc/axon/tls/edge.key"
+# ca_cert_path = "/etc/axon/tls/ca.crt"
+require_client_cert = false
+
+[auth]
+allow_anonymous = false
+
+# Trusted Aegis root Ed25519 public keys (`key_id = "<64-hex-chars>"`)
+# When set, edge verifies `aegis_<env>_...` tokens locally in memory and enforces
+# topic/queue permissions (e.g. `challenge/#`, `user/${sub}`) before proxying upstream.
+[auth.aegis_root_keys]
+# root = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+[auth.static_tokens]
+# "dev-client-token" = "dev-client"

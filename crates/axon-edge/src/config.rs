@@ -1,9 +1,13 @@
 use std::collections::HashMap;
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use axon_protocol::codec::DEFAULT_MAX_FRAME_SIZE;
+use webergency_stack_core::codec::toml::parse_toml;
+use webergency_stack_core::error::SecurityError;
 use webergency_stack_core::net::tls::{TlsAcceptor, TlsServerConfig};
+use webergency_stack_core::security::auth::AegisVerifier;
 use webergency_stack_core::security::crypto::x509::{
     RootCertStore, X509Certificate, parse_pkcs8_ed25519_pem,
 };
@@ -61,6 +65,7 @@ pub struct EdgeConfig {
     pub edge_id: String,
     pub listen_addr: String,
     pub upstream_addr: String,
+    pub upstream_addrs: Vec<String>,
     pub upstream_auth: UpstreamAuth,
     pub reconnect_interval_ms: u64,
     pub max_offline_queue: usize,
@@ -69,6 +74,7 @@ pub struct EdgeConfig {
     pub mqtt_default_queue: String,
     pub allow_anonymous: bool,
     pub static_tokens: HashMap<String, String>,
+    pub aegis_verifier: Arc<AegisVerifier>,
     pub tls: Option<EdgeTlsConfig>,
 }
 
@@ -78,6 +84,7 @@ impl Default for EdgeConfig {
             edge_id: "edge-1".to_string(),
             listen_addr: "0.0.0.0:443".to_string(),
             upstream_addr: "127.0.0.1:8883".to_string(),
+            upstream_addrs: Vec::new(),
             upstream_auth: UpstreamAuth::None,
             reconnect_interval_ms: 500,
             max_offline_queue: 10_000,
@@ -86,66 +93,261 @@ impl Default for EdgeConfig {
             mqtt_default_queue: "mqtt".to_string(),
             allow_anonymous: true,
             static_tokens: HashMap::new(),
+            aegis_verifier: Arc::new(AegisVerifier::for_service("axon")),
             tls: None,
         }
     }
 }
 
 impl EdgeConfig {
+    pub fn effective_upstream_addrs(&self) -> Vec<String> {
+        if !self.upstream_addrs.is_empty() {
+            return self
+                .upstream_addrs
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        let addrs: Vec<String> = self
+            .upstream_addr
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if addrs.is_empty() {
+            vec!["127.0.0.1:8883".to_string()]
+        } else {
+            addrs
+        }
+    }
+
+    pub fn register_aegis_root_key_hex(
+        &self,
+        key_id: impl Into<String>,
+        pubkey_hex: &str,
+    ) -> Result<(), SecurityError> {
+        self.aegis_verifier
+            .register_root_key_hex(key_id, pubkey_hex)
+    }
+
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
+        cfg.apply_env_overrides();
+        cfg
+    }
+
+    pub fn from_file<P: AsRef<Path>>(
+        path: P,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let content = std::fs::read_to_string(path)?;
+        let cfg = Self::from_toml_str(&content)?;
+        Ok(cfg)
+    }
+
+    pub fn from_toml_str(toml_str: &str) -> Result<Self, String> {
+        let val = parse_toml(toml_str).map_err(|e| format!("Invalid edge TOML config: {e}"))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "Edge config root must be a TOML table".to_string())?;
+
+        let mut cfg = Self::default();
+        if let Some(v) = obj.get("edge_id").and_then(|v| v.as_str()) {
+            cfg.edge_id = v.to_string();
+        }
+        if let Some(v) = obj.get("listen_addr").and_then(|v| v.as_str()) {
+            cfg.listen_addr = v.to_string();
+        }
+        if let Some(v) = obj.get("upstream_addr").and_then(|v| v.as_str()) {
+            cfg.upstream_addr = v.to_string();
+        }
+        if let Some(arr) = obj.get("upstream_addrs").and_then(|v| v.as_array()) {
+            let list: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !list.is_empty() {
+                cfg.upstream_addr = list[0].clone();
+                cfg.upstream_addrs = list;
+            }
+        }
+        if let Some(v) = obj.get("upstream_api_key").and_then(|v| v.as_str())
+            && !v.is_empty()
+        {
+            cfg.upstream_auth = UpstreamAuth::ApiKey(v.to_string());
+        } else if let Some(v) = obj.get("upstream_token").and_then(|v| v.as_str())
+            && !v.is_empty()
+        {
+            cfg.upstream_auth = UpstreamAuth::Token(v.to_string());
+        }
+        if let Some(ms) = obj.get("reconnect_interval_ms").and_then(|v| v.as_u64()) {
+            cfg.reconnect_interval_ms = ms.max(50);
+        }
+        if let Some(cap) = obj.get("max_offline_queue").and_then(|v| v.as_u64()) {
+            cfg.max_offline_queue = (cap as usize).max(1);
+        }
+        if let Some(sz) = obj.get("max_frame_size").and_then(|v| v.as_u64()) {
+            cfg.max_frame_size = (sz as usize).max(1024);
+        }
+        if let Some(ms) = obj.get("sniff_timeout_ms").and_then(|v| v.as_u64()) {
+            cfg.sniff_timeout_ms = ms.max(100);
+        }
+        if let Some(q) = obj.get("mqtt_default_queue").and_then(|v| v.as_str())
+            && !q.is_empty()
+        {
+            cfg.mqtt_default_queue = q.to_string();
+        }
+        if let Some(allow) = obj.get("allow_anonymous").and_then(|v| v.as_bool()) {
+            cfg.allow_anonymous = allow;
+        }
+        let explicit_anon = obj.get("allow_anonymous").and_then(|v| v.as_bool());
+
+        if let Some(tls_obj) = obj.get("tls").and_then(|v| v.as_object()) {
+            let enabled = tls_obj
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if enabled
+                && let (Some(cert), Some(key)) = (
+                    tls_obj.get("cert_path").and_then(|v| v.as_str()),
+                    tls_obj.get("key_path").and_then(|v| v.as_str()),
+                )
+            {
+                let ca_cert_path = tls_obj
+                    .get("ca_cert_path")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let require_client_cert = tls_obj
+                    .get("require_client_cert")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                cfg.tls = Some(EdgeTlsConfig {
+                    cert_path: cert.to_string(),
+                    key_path: key.to_string(),
+                    ca_cert_path,
+                    require_client_cert,
+                });
+            }
+        }
+
+        if let Some(auth_obj) = obj.get("auth").and_then(|v| v.as_object()) {
+            if let Some(allow) = auth_obj.get("allow_anonymous").and_then(|v| v.as_bool()) {
+                cfg.allow_anonymous = allow;
+            }
+            if let Some(toks) = auth_obj.get("static_tokens").and_then(|v| v.as_object()) {
+                for (tok, subj_val) in toks {
+                    if let Some(subj) = subj_val.as_str() {
+                        cfg.static_tokens.insert(tok.clone(), subj.to_string());
+                    }
+                }
+                if explicit_anon.is_none() && auth_obj.get("allow_anonymous").is_none() {
+                    cfg.allow_anonymous = false;
+                }
+            }
+            if let Some(keys) = auth_obj.get("aegis_root_keys").and_then(|v| v.as_object()) {
+                for (kid, hex_val) in keys {
+                    if let Some(hex_pk) = hex_val.as_str() {
+                        cfg.register_aegis_root_key_hex(kid, hex_pk)
+                            .map_err(|e| format!("Invalid Aegis root key '{kid}': {e}"))?;
+                    }
+                }
+                if explicit_anon.is_none()
+                    && auth_obj.get("allow_anonymous").is_none()
+                    && !keys.is_empty()
+                {
+                    cfg.allow_anonymous = false;
+                }
+            }
+        }
+
+        Ok(cfg)
+    }
+
+    pub fn apply_env_overrides(&mut self) {
         if let Ok(v) = std::env::var("AXON_EDGE_ID")
             && !v.is_empty()
         {
-            cfg.edge_id = v;
+            self.edge_id = v;
         }
         if let Ok(v) = std::env::var("AXON_EDGE_LISTEN")
             && !v.is_empty()
         {
-            cfg.listen_addr = v;
+            self.listen_addr = v;
         }
         if let Ok(v) = std::env::var("AXON_EDGE_UPSTREAM")
             && !v.is_empty()
         {
-            cfg.upstream_addr = v;
+            let list: Vec<String> = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !list.is_empty() {
+                self.upstream_addr = list[0].clone();
+                if list.len() > 1 {
+                    self.upstream_addrs = list;
+                } else {
+                    self.upstream_addrs.clear();
+                }
+            }
         }
         if let Ok(v) = std::env::var("AXON_EDGE_UPSTREAM_API_KEY")
             && !v.is_empty()
         {
-            cfg.upstream_auth = UpstreamAuth::ApiKey(v);
+            self.upstream_auth = UpstreamAuth::ApiKey(v);
         } else if let Ok(v) = std::env::var("AXON_EDGE_UPSTREAM_TOKEN")
             && !v.is_empty()
         {
-            cfg.upstream_auth = UpstreamAuth::Token(v);
+            self.upstream_auth = UpstreamAuth::Token(v);
         }
         if let Ok(v) = std::env::var("AXON_EDGE_RECONNECT_MS")
             && let Ok(ms) = v.parse::<u64>()
         {
-            cfg.reconnect_interval_ms = ms.max(50);
+            self.reconnect_interval_ms = ms.max(50);
         }
         if let Ok(v) = std::env::var("AXON_EDGE_MAX_OFFLINE_QUEUE")
             && let Ok(cap) = v.parse::<usize>()
         {
-            cfg.max_offline_queue = cap.max(1);
+            self.max_offline_queue = cap.max(1);
         }
         if let Ok(v) = std::env::var("AXON_EDGE_SNIFF_TIMEOUT_MS")
             && let Ok(ms) = v.parse::<u64>()
         {
-            cfg.sniff_timeout_ms = ms.max(100);
+            self.sniff_timeout_ms = ms.max(100);
         }
         if let Ok(v) = std::env::var("AXON_EDGE_MQTT_DEFAULT_QUEUE")
             && !v.is_empty()
         {
-            cfg.mqtt_default_queue = v;
+            self.mqtt_default_queue = v;
         }
-        if let Ok(v) = std::env::var("AXON_EDGE_ALLOW_ANONYMOUS") {
-            cfg.allow_anonymous = v == "1" || v.eq_ignore_ascii_case("true");
+        let env_explicit_anon = std::env::var("AXON_EDGE_ALLOW_ANONYMOUS").ok();
+        if let Some(ref v) = env_explicit_anon {
+            self.allow_anonymous = v == "1" || v.eq_ignore_ascii_case("true");
         }
         if let Ok(v) = std::env::var("AXON_EDGE_CLIENT_TOKEN")
             && !v.is_empty()
         {
-            cfg.static_tokens.insert(v, "edge-client".to_string());
-            cfg.allow_anonymous = false;
+            self.static_tokens.insert(v, "edge-client".to_string());
+            if env_explicit_anon.is_none() {
+                self.allow_anonymous = false;
+            }
+        }
+        if let Ok(v) = std::env::var("AXON_EDGE_AEGIS_ROOT_KEYS")
+            && !v.is_empty()
+        {
+            for entry in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let (kid, hex_pk) = match entry.split_once(':') {
+                    Some((k, pk)) => (k.trim(), pk.trim()),
+                    None => ("root", entry),
+                };
+                let _ = self.register_aegis_root_key_hex(kid, hex_pk);
+            }
+            if env_explicit_anon.is_none() {
+                self.allow_anonymous = false;
+            }
         }
         if let (Ok(cert_path), Ok(key_path)) = (
             std::env::var("AXON_EDGE_TLS_CERT"),
@@ -159,13 +361,12 @@ impl EdgeConfig {
             let require_client_cert = std::env::var("AXON_EDGE_TLS_REQUIRE_CLIENT_CERT")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-            cfg.tls = Some(EdgeTlsConfig {
+            self.tls = Some(EdgeTlsConfig {
                 cert_path,
                 key_path,
                 ca_cert_path,
                 require_client_cert,
             });
         }
-        cfg
     }
 }

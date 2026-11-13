@@ -110,6 +110,19 @@ impl AxonServer {
                 && let Some(ref secret) = p.secret
             {
                 auth_provider.set_jwt_secret(secret.as_bytes());
+            } else if p.provider_type == "aegis"
+                && let Some(ref key_spec) = p.secret
+            {
+                let default_kid = p.issuer.as_deref().unwrap_or("root");
+                for entry in key_spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let (kid, pk_hex) = match entry.split_once(':') {
+                        Some((k, pk)) => (k.trim(), pk.trim()),
+                        None => (default_kid, entry),
+                    };
+                    if let Err(e) = auth_provider.register_aegis_root_key_hex(kid, pk_hex) {
+                        return Err(format!("Invalid Aegis root key '{}': {}", kid, e).into());
+                    }
+                }
             }
         }
         let auth_provider = Arc::new(auth_provider);

@@ -489,6 +489,8 @@ where
     let mut session_registered = false;
     let mut authenticated_tenant = "default".to_string();
     let mut authenticated_roles = vec!["admin".to_string()];
+    let mut authenticated_aegis: Option<webergency_stack_core::security::auth::VerifiedAegisToken> =
+        None;
     let mut grace_ms = 0u64;
     let mut topic_aliases = TopicAliasTable::new(64);
     let mut known_queues: HashSet<String> = HashSet::new();
@@ -570,6 +572,7 @@ where
                         Some(identity) => {
                             authenticated_tenant = identity.tenant_id.clone();
                             authenticated_roles = identity.get_roles();
+                            authenticated_aegis = identity.aegis.clone();
                         }
                         None => {
                             let ack = MqttPacket::ConnAck(MqttConnAck {
@@ -675,11 +678,14 @@ where
                 // Verify ACL
                 let allowed = {
                     let acl = ctx.state_machine.acls().read().await;
-                    acl.is_authorized_tenant(
+                    acl.authorize_with_aegis(
                         &authenticated_tenant,
                         &authenticated_roles,
+                        authenticated_aegis.as_ref(),
                         Permission::Publish,
                         &scoped_q,
+                        Some(topic_str),
+                        current_time_ms(),
                     )
                 };
                 if !allowed {
@@ -852,6 +858,27 @@ where
                     } else {
                         format!("{}/{}", authenticated_tenant, raw_q)
                     };
+
+                    let sub_allowed = {
+                        let acl = ctx.state_machine.acls().read().await;
+                        acl.authorize_with_aegis(
+                            &authenticated_tenant,
+                            &authenticated_roles,
+                            authenticated_aegis.as_ref(),
+                            Permission::Consume,
+                            &scoped_q,
+                            Some(pattern),
+                            current_time_ms(),
+                        )
+                    };
+                    if !sub_allowed {
+                        return_codes.push(if version == MqttVersion::V5 {
+                            0x87
+                        } else {
+                            0x80
+                        });
+                        continue;
+                    }
 
                     ensure_mqtt_queue_exists(
                         &ctx,
