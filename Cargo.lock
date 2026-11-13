@@ -11,6 +11,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-edge"
+version = "0.1.0"
+dependencies = [
+ "axon-engine",
+ "axon-protocol",
+ "axon-server",
+ "webergency-stack-core",
+]
+
+[[package]]
 name = "axon-engine"
 version = "0.1.0"
 dependencies = [

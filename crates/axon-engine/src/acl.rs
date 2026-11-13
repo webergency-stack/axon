@@ -1,6 +1,9 @@
 use webergency_stack_core::codec::{ConfigValue as Value, FromJson, ToJson};
-use webergency_stack_core::error::CodecError;
+use webergency_stack_core::error::{CodecError, SecurityError};
 use webergency_stack_core::json;
+use webergency_stack_core::security::auth::{
+    ApiKeyEnvironment, ApiKeyService, ApiKeyStore, PublicApiKey,
+};
 use webergency_stack_core::security::crypto::{Sha256, constant_time_eq, to_hex};
 
 use crate::auth::AuthIdentity;
@@ -137,6 +140,9 @@ pub struct AxonApiKeyEntry {
     pub role: String,
     pub permissions: Vec<Permission>,
     pub token_hash: String,
+    pub public_key: Option<String>,
+    pub service: Option<String>,
+    pub environment: Option<String>,
     pub created_at_ms: u64,
 }
 
@@ -149,6 +155,9 @@ impl ToJson for AxonApiKeyEntry {
             "role": self.role,
             "permissions": self.permissions,
             "token_hash": self.token_hash,
+            "public_key": self.public_key,
+            "service": self.service,
+            "environment": self.environment,
             "created_at_ms": self.created_at_ms,
         })
     }
@@ -162,7 +171,10 @@ impl FromJson for AxonApiKeyEntry {
             tenant_id: val.get_as("tenant_id")?,
             role: val.get_as("role")?,
             permissions: val.get_or_default("permissions"),
-            token_hash: val.get_as("token_hash")?,
+            token_hash: val.get_as_or("token_hash", String::new()),
+            public_key: val.get_as_opt("public_key")?,
+            service: val.get_as_opt("service")?,
+            environment: val.get_as_opt("environment")?,
             created_at_ms: val.get_or_default("created_at_ms"),
         })
     }
@@ -271,17 +283,63 @@ impl AclRule {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AclEngine {
     rules: Vec<AclRule>,
     api_keys: Vec<AxonApiKeyEntry>,
     users: Vec<AxonUserEntry>,
     acl_epoch: u64,
+    key_store: ApiKeyStore,
+}
+
+impl Default for AclEngine {
+    fn default() -> Self {
+        Self {
+            rules: Vec::new(),
+            api_keys: Vec::new(),
+            users: Vec::new(),
+            acl_epoch: 0,
+            key_store: ApiKeyStore::for_service(ApiKeyService::Axon),
+        }
+    }
 }
 
 impl AclEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn sync_entry_to_store(&self, entry: &AxonApiKeyEntry) {
+        if let Some(ref pk_hex) = entry.public_key {
+            let svc = entry
+                .service
+                .as_deref()
+                .and_then(ApiKeyService::parse)
+                .unwrap_or(ApiKeyService::Axon);
+            let env = entry
+                .environment
+                .as_deref()
+                .and_then(ApiKeyEnvironment::parse)
+                .unwrap_or(ApiKeyEnvironment::Live);
+            if let Ok(pub_entry) =
+                PublicApiKey::from_public_key_hex(&entry.id, svc, env, pk_hex, entry.created_at_ms)
+            {
+                self.key_store.insert(pub_entry);
+            }
+        }
+    }
+
+    fn identity_from_key_entry(key: &AxonApiKeyEntry) -> AuthIdentity {
+        let mut roles = vec![key.role.clone()];
+        for p in &key.permissions {
+            roles.push(p.as_str().to_string());
+        }
+        AuthIdentity {
+            subject: format!("apikey:{}", key.name),
+            tenant_id: key.tenant_id.clone(),
+            role: key.role.clone(),
+            roles,
+        }
     }
 
     pub fn acl_epoch(&self) -> u64 {
@@ -319,8 +377,14 @@ impl AclEngine {
 
     pub fn upsert_api_key(&mut self, entry: AxonApiKeyEntry) {
         self.api_keys.retain(|k| {
-            k.id != entry.id && !(k.name == entry.name && k.tenant_id == entry.tenant_id)
+            let keep =
+                k.id != entry.id && !(k.name == entry.name && k.tenant_id == entry.tenant_id);
+            if !keep {
+                let _ = self.key_store.remove(&k.id);
+            }
+            keep
         });
+        self.sync_entry_to_store(&entry);
         self.api_keys.push(entry);
         self.acl_epoch += 1;
     }
@@ -330,7 +394,11 @@ impl AclEngine {
         self.api_keys.retain(|k| {
             let matches_id = k.id == id_or_name || k.name == id_or_name;
             let matches_tenant = tenant_filter.is_none_or(|tf| tf == "*" || k.tenant_id == tf);
-            !(matches_id && matches_tenant)
+            let remove = matches_id && matches_tenant;
+            if remove {
+                let _ = self.key_store.remove(&k.id);
+            }
+            !remove
         });
         let changed = self.api_keys.len() != prev;
         if changed {
@@ -376,25 +444,51 @@ impl AclEngine {
             .collect()
     }
 
-    /// Authenticate a dynamic API key (`wbg_ak_<id>_<secret>`) or dynamic user (`username:password` or `password` with `subject_hint`).
+    /// Authenticate an Ed25519 signed API key challenge (validating key, timestamp, signature, and nonce replay).
+    pub fn authenticate_signature(
+        &self,
+        key_id: &str,
+        timestamp_ms: u64,
+        nonce: &str,
+        signature_hex: &str,
+        now_ms: u64,
+    ) -> Result<AuthIdentity, SecurityError> {
+        let pub_key = self.key_store.validate_challenge_at(
+            key_id,
+            timestamp_ms,
+            nonce,
+            signature_hex,
+            now_ms,
+        )?;
+        let entry = self
+            .api_keys
+            .iter()
+            .find(|k| k.id == pub_key.key_id)
+            .ok_or(SecurityError::AuthenticationFailed)?;
+        Ok(Self::identity_from_key_entry(entry))
+    }
+
+    /// Authenticate a dynamic API key (`sk_<env>_axon_<id>_<seed>` or legacy hashed token) or dynamic user (`username:password` or `password` with `subject_hint`).
     pub fn authenticate_dynamic(
         &self,
         token: &str,
         subject_hint: Option<&str>,
     ) -> Option<AuthIdentity> {
+        if token.starts_with("sk_") {
+            if let Ok(pub_key) = self.key_store.validate_raw_key(token)
+                && let Some(key) = self.api_keys.iter().find(|k| k.id == pub_key.key_id)
+            {
+                return Some(Self::identity_from_key_entry(key));
+            }
+            return None;
+        }
+
         let token_hash = hash_secret_hex(token);
         for key in &self.api_keys {
-            if constant_time_eq(key.token_hash.as_bytes(), token_hash.as_bytes()) {
-                let mut roles = vec![key.role.clone()];
-                for p in &key.permissions {
-                    roles.push(p.as_str().to_string());
-                }
-                return Some(AuthIdentity {
-                    subject: format!("apikey:{}", key.name),
-                    tenant_id: key.tenant_id.clone(),
-                    role: key.role.clone(),
-                    roles,
-                });
+            if !key.token_hash.is_empty()
+                && constant_time_eq(key.token_hash.as_bytes(), token_hash.as_bytes())
+            {
+                return Some(Self::identity_from_key_entry(key));
             }
         }
 
@@ -557,6 +651,10 @@ impl AclEngine {
         self.api_keys = snap.api_keys;
         self.users = snap.users;
         self.acl_epoch = snap.acl_epoch;
+        self.key_store.clear_keys();
+        for key in &self.api_keys {
+            self.sync_entry_to_store(key);
+        }
     }
 
     /// Legacy single-role check (assumes global/wildcard tenant)

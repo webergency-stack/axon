@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import net from 'node:net';
 import tls from 'node:tls';
 import 
@@ -28,6 +29,7 @@ export type ConnectionOptions =
     host                ?: string
     port                ?: number
     token               ?: string
+    apiKey              ?: string
     tenantId            ?: string
     subject             ?: string
     graceMs             ?: number
@@ -38,6 +40,135 @@ export type ConnectionOptions =
     transport           ?: 'tcp' | 'ws'
     wsUrl               ?: string
     tls                 ?: boolean | TlsClientOptions
+    offlineQueue        ?: boolean
+    maxOfflineQueueSize ?: number
+}
+
+export type ParsedAxonApiKey =
+{
+    environment  : string
+    service      : string
+    keyId        : string
+    publicKeyHex : string
+}
+
+export type ApiKeyAuthChallenge =
+{
+    key_id    : string
+    timestamp : number
+    nonce     : string
+    signature : string
+}
+
+const ED25519_PKCS8_PREFIX = Buffer.from( '302e020100300506032b657004220420', 'hex' );
+const BASE36_MAX_U256 = ( 1n << 256n ) - 1n;
+const VALID_API_KEY_ENVIRONMENTS = new Set([ 'live', 'sandbox', 'test' ]);
+const VALID_API_KEY_SERVICES = new Set([ 'axon', 'aether', 'atropos', 'argus' ]);
+const KEY_ID_REGEX = /^[0-9a-z]{8}$/;
+const BASE36_LOWER_REGEX = /^[0-9a-z]{1,50}$/;
+
+function decodeBase36U256( s: string ): Buffer
+{
+    if( !BASE36_LOWER_REGEX.test( s ))
+    {
+        throw new Error( 'API key secret must be 1..50 lowercase base36 chars' );
+    }
+
+    let val = 0n;
+
+    for( let i = 0; i < s.length; i++ )
+    {
+        const code = s.charCodeAt( i );
+        const digit = code <= 57 ? BigInt( code - 48 ) : BigInt( code - 87 );
+        val = val * 36n + digit;
+    }
+
+    if( val > BASE36_MAX_U256 )
+    {
+        throw new Error( 'API key secret overflows 256 bits' );
+    }
+
+    const hex = val.toString(16).padStart( 64, '0' );
+
+    return Buffer.from( hex, 'hex' );
+}
+
+function parseApiKeyInternal( rawKey: string )
+{
+    const parts = rawKey.trim().split( '_' );
+
+    if( parts.length !== 5 || parts[ 0 ] !== 'sk' )
+    {
+        throw new Error( 'API key must have format sk_<environment>_<service>_<key_id>_<secret>' );
+    }
+
+    const environment = parts[ 1 ];
+    const service = parts[ 2 ];
+    const keyId = parts[ 3 ];
+    const secretB36 = parts[ 4 ];
+
+    if( !VALID_API_KEY_ENVIRONMENTS.has( environment ))
+    {
+        throw new Error( `Unsupported API key environment '${ environment }'` );
+    }
+
+    if( !VALID_API_KEY_SERVICES.has( service ))
+    {
+        throw new Error( `Unsupported API key service '${ service }'` );
+    }
+
+    if( !KEY_ID_REGEX.test( keyId ))
+    {
+        throw new Error( 'API key_id must be 8 lowercase base36 chars' );
+    }
+
+    const seed = decodeBase36U256( secretB36 );
+    const pkcs8 = Buffer.concat([ ED25519_PKCS8_PREFIX, seed ]);
+    const privKey = crypto.createPrivateKey({ key: pkcs8, format: 'der', type: 'pkcs8' });
+    const spki = crypto.createPublicKey( privKey ).export({ format: 'der', type: 'spki' });
+    const publicKeyHex = Buffer.from( spki ).subarray( -32 ).toString('hex');
+
+    return {
+        environment,
+        service,
+        keyId,
+        publicKeyHex,
+        privKey
+    };
+}
+
+export function parseAxonApiKey( rawKey: string ): ParsedAxonApiKey
+{
+    const parsed = parseApiKeyInternal( rawKey );
+
+    return {
+        environment  : parsed.environment,
+        service      : parsed.service,
+        keyId        : parsed.keyId,
+        publicKeyHex : parsed.publicKeyHex
+    };
+}
+
+export function signApiKeyChallenge( rawKey: string, timestamp: number, nonce: string ): ApiKeyAuthChallenge
+{
+    const parsed = parseApiKeyInternal( rawKey );
+    const canonical = `${ parsed.keyId }:${ timestamp }:${ nonce }`;
+    const sig = crypto.sign( null, Buffer.from( canonical, 'utf8' ), parsed.privKey ).toString('hex');
+
+    return {
+        key_id    : parsed.keyId,
+        timestamp,
+        nonce,
+        signature : sig
+    };
+}
+
+export function createApiKeyChallenge( rawKey: string ): ApiKeyAuthChallenge
+{
+    const timestamp = Date.now();
+    const nonce = crypto.randomBytes( 16 ).toString('hex');
+
+    return signApiKeyChallenge( rawKey, timestamp, nonce );
 }
 
 export type AuthResult =
@@ -57,6 +188,16 @@ type PendingRequest =
 
 export type DeliverListener = ( frame: StandardFrame ) => void;
 
+interface QueuedRequest
+{
+    opcode    : StandardOpcode
+    payload   : Buffer
+    flags     : number
+    timeoutMs : number
+    resolve   : ( frame: StandardFrame ) => void
+    reject    : ( error: Error ) => void
+}
+
 export class AxonConnection
 {
     #options          : ConnectionOptions;
@@ -64,11 +205,13 @@ export class AxonConnection
     #ws               : any = null;
     #decoder          : FrameDecoder = new FrameDecoder();
     #pending          : Map<number, PendingRequest> = new Map();
+    #offlineQueue     : QueuedRequest[] = [];
     #deliverListeners : Set<DeliverListener> = new Set();
     #nextCorrId       = 1;
     #heartbeatTimer   : NodeJS.Timeout | null = null;
     #authResult       : AuthResult | null = null;
     #handshakeResult  : HandshakeResponse | null = null;
+    #isConnecting     = false;
 
     constructor( options: ConnectionOptions = {} )
     {
@@ -81,8 +224,15 @@ export class AxonConnection
             requestTimeoutMs    : 10000,
             tcpNoDelay          : true,
             transport           : 'tcp',
+            offlineQueue        : true,
+            maxOfflineQueueSize : 10000,
             ...options
         };
+    }
+
+    get offlineQueueLength(): number
+    {
+        return this.#offlineQueue.length;
     }
 
     get authResult(): AuthResult | null
@@ -106,27 +256,36 @@ export class AxonConnection
     {
         if( this.isConnected ){ return this.#authResult }
 
-        this.#decoder = new FrameDecoder();
-
-        if( this.#options.transport === 'ws' || this.#options.port === 8885 )
+        this.#isConnecting = true;
+        try
         {
-            await this.#connectWebSocket();
+            this.#decoder = new FrameDecoder();
+
+            if( this.#options.transport === 'ws' || this.#options.port === 8885 )
+            {
+                await this.#connectWebSocket();
+            }
+            else
+            {
+                await this.#connectTcp();
+            }
+
+            await this.#handshake();
+
+            if( this.#options.apiKey || this.#options.token )
+            {
+                await this.#authenticate();
+            }
+
+            this.#startHeartbeat();
+            this.#flushOfflineQueue();
+
+            return this.#authResult;
         }
-        else
+        finally
         {
-            await this.#connectTcp();
+            this.#isConnecting = false;
         }
-
-        await this.#handshake();
-
-        if( this.#options.token )
-        {
-            await this.#authenticate();
-        }
-
-        this.#startHeartbeat();
-
-        return this.#authResult;
     }
 
     async #handshake(): Promise<void>
@@ -314,11 +473,26 @@ export class AxonConnection
 
     async #authenticate(): Promise<void>
     {
+        const rawApiKey = this.#options.apiKey
+            ?? ( this.#options.token?.startsWith( 'sk_' ) ? this.#options.token : undefined );
+
         const authPayload: Record<string, any> =
         {
-            token    : this.#options.token,
             grace_ms : this.#options.graceMs
         };
+
+        if( rawApiKey )
+        {
+            const challenge = createApiKeyChallenge( rawApiKey );
+            authPayload[ 'key_id' ] = challenge.key_id;
+            authPayload[ 'timestamp' ] = challenge.timestamp;
+            authPayload[ 'nonce' ] = challenge.nonce;
+            authPayload[ 'signature' ] = challenge.signature;
+        }
+        else
+        {
+            authPayload[ 'token' ] = this.#options.token;
+        }
 
         this.#options.tenantId && ( authPayload[ 'tenant_id' ] = this.#options.tenantId );
         this.#options.subject && ( authPayload[ 'subject' ] = this.#options.subject );
@@ -362,8 +536,31 @@ export class AxonConnection
         timeoutMs = this.#options.requestTimeoutMs ?? 10000
     ): Promise<StandardFrame>
     {
-        if( !this.isConnected )
+        const isOffline = !this.isConnected;
+
+        if( isOffline )
         {
+            if( this.#options.offlineQueue )
+            {
+                const maxQueue = this.#options.maxOfflineQueueSize ?? 10000;
+                if( this.#offlineQueue.length >= maxQueue )
+                {
+                    throw new Error( `Axon offline queue limit exceeded (max: ${ maxQueue })` );
+                }
+
+                return new Promise<StandardFrame>(( resolve, reject ) =>
+                {
+                    this.#offlineQueue.push({
+                        opcode,
+                        payload,
+                        flags,
+                        timeoutMs,
+                        resolve,
+                        reject
+                    });
+                });
+            }
+
             throw new Error( 'Axon connection is not open' );
         }
 
@@ -381,6 +578,20 @@ export class AxonConnection
             this.#pending.set( corrId, { resolve, reject, timer });
             this.#write( frameBuf );
         });
+    }
+
+    #flushOfflineQueue(): void
+    {
+        if( this.#offlineQueue.length === 0 || !this.isConnected ){ return }
+
+        const queue = this.#offlineQueue;
+        this.#offlineQueue = [];
+
+        for( const req of queue )
+        {
+            this.request( req.opcode, req.payload, req.flags, req.timeoutMs )
+                .then( req.resolve, req.reject );
+        }
     }
 
     sendPing( urgentFlush = false ): void
@@ -404,6 +615,12 @@ export class AxonConnection
     async disconnect(): Promise<void>
     {
         this.#stopHeartbeat();
+
+        for( const req of this.#offlineQueue )
+        {
+            req.reject( new Error( 'Axon connection was closed while request was queued offline' ));
+        }
+        this.#offlineQueue = [];
 
         if( this.isConnected )
         {

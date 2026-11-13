@@ -1565,6 +1565,9 @@ impl AxonStateMachine {
                 role,
                 permissions,
                 token_hash,
+                public_key,
+                service,
+                environment,
                 created_at_ms,
             } => {
                 let perms: Vec<Permission> = permissions
@@ -1579,6 +1582,9 @@ impl AxonStateMachine {
                     role,
                     permissions: perms,
                     token_hash,
+                    public_key,
+                    service,
+                    environment,
                     created_at_ms,
                 });
                 MeshResponse::Ok

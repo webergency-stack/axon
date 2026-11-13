@@ -353,24 +353,48 @@ impl AxonServer {
             ctx.pipelining_enabled = ht_cfg.pipelining_enabled;
             let token = cancel_token.clone();
             let max_frame = ht_cfg.max_frame_size;
+            let mqtt_default_q = config
+                .connectors
+                .mqtt
+                .as_ref()
+                .map(|m| m.default_queue.clone())
+                .unwrap_or_else(|| "mqtt".to_string());
+            let initial_mqtt_ready = state_machine
+                .router()
+                .read()
+                .await
+                .get_queue(&mqtt_default_q)
+                .is_some();
+            let mqtt_ready_flag = Arc::new(std::sync::atomic::AtomicBool::new(initial_mqtt_ready));
 
             let handle = spawn(async move {
+                use axon_protocol::mux::sniff_and_upgrade;
+                let sniff_timeout = Duration::from_millis(5000);
+
                 loop {
                     select! {
                         _ = token.cancelled() => break,
                         accept_res = listener.accept() => {
                             match accept_res {
                                 Ok((stream, _)) => {
-                                    let h = ConnectionHandler::new(ctx.clone());
+                                    let c = ctx.clone();
                                     let tls = ht_acceptor.clone();
+                                    let mq_q = mqtt_default_q.clone();
+                                    let mq_ready = Arc::clone(&mqtt_ready_flag);
                                     spawn(async move {
                                         let _ = stream.set_nodelay(true);
                                         if let Some(acceptor) = tls {
-                                            if let Ok(tls_stream) = acceptor.accept(stream).await {
-                                                let _ = h.run_stream(tls_stream, max_frame).await;
+                                            if let Ok(Ok(tls_stream)) =
+                                                timeout(sniff_timeout, acceptor.accept(stream)).await
+                                                && let Ok(sniffed) =
+                                                    sniff_and_upgrade(tls_stream, sniff_timeout).await
+                                            {
+                                                dispatch_sniffed(sniffed, c, mq_q, mq_ready, max_frame).await;
                                             }
-                                        } else {
-                                            let _ = h.run(stream, max_frame, true).await;
+                                        } else if let Ok(sniffed) =
+                                            sniff_and_upgrade(stream, sniff_timeout).await
+                                        {
+                                            dispatch_sniffed(sniffed, c, mq_q, mq_ready, max_frame).await;
                                         }
                                     });
                                 }
@@ -754,5 +778,55 @@ impl Drop for AxonServer {
         std::mem::drop(webergency_stack_core::rt::spawn(async move {
             multi_raft.shutdown().await;
         }));
+    }
+}
+
+async fn dispatch_sniffed<S>(
+    sniffed: axon_protocol::mux::SniffedConnection<S>,
+    ctx: ConnectionContext,
+    mqtt_default_q: String,
+    mqtt_ready: Arc<std::sync::atomic::AtomicBool>,
+    max_frame: usize,
+) where
+    S: axon_protocol::codec::AsyncStream,
+{
+    use axon_protocol::mux::SniffedConnection;
+
+    match sniffed {
+        SniffedConnection::AxonBinary(prefixed) => {
+            let _ = ConnectionHandler::new(ctx)
+                .run_stream(prefixed, max_frame)
+                .await;
+        }
+        SniffedConnection::AxonWebSocket(ws_framed) => {
+            let _ = ConnectionHandler::new(ctx)
+                .run_ws_framed(ws_framed, max_frame)
+                .await;
+        }
+        SniffedConnection::Mqtt(prefixed) => {
+            let _ = crate::connector::mqtt::run_mqtt_stream_cached(
+                prefixed,
+                ctx,
+                mqtt_default_q,
+                mqtt_ready,
+                max_frame,
+            )
+            .await;
+        }
+        SniffedConnection::MqttOverWs(ws_bytes) => {
+            let _ = crate::connector::mqtt::run_mqtt_stream_cached(
+                ws_bytes,
+                ctx,
+                mqtt_default_q,
+                mqtt_ready,
+                max_frame,
+            )
+            .await;
+        }
+        SniffedConnection::HttpProbe { mut stream, .. } => {
+            let resp = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp).await;
+            let _ = stream.flush().await;
+        }
     }
 }

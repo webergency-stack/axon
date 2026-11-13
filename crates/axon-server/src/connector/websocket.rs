@@ -1,68 +1,17 @@
-use axon_protocol::bytes::BytesMut;
-use axon_protocol::codec::{AsyncStream, Decoder, Encoder, Framed};
+use axon_protocol::codec::{AsyncStream, Framed};
 use axon_protocol::log;
+pub use axon_protocol::mux::WebSocketCodec;
 use axon_protocol::sync::CancellationToken;
 use std::io;
 use std::net::SocketAddr;
 use webergency_stack_core::net::ws::{
-    WsMessage, build_upgrade_request, build_upgrade_response, compute_accept_key, decode_frame,
-    encode_frame, parse_upgrade_request,
+    build_upgrade_request, build_upgrade_response, compute_accept_key, parse_upgrade_request,
 };
 use webergency_stack_core::net::{TcpListener, TcpStream};
 use webergency_stack_core::rt::{select, spawn};
 
 use crate::config::WebSocketConfig;
 use crate::connector::connection::{ConnectionContext, ConnectionHandler};
-
-/// Frame codec for WebSocket messages using `webergency_stack_core::net::ws`.
-#[derive(Debug, Clone)]
-pub struct WebSocketCodec {
-    is_server: bool,
-}
-
-impl WebSocketCodec {
-    pub fn server() -> Self {
-        Self { is_server: true }
-    }
-
-    pub fn client() -> Self {
-        Self { is_server: false }
-    }
-}
-
-impl Decoder for WebSocketCodec {
-    type Item = WsMessage;
-    type Error = io::Error;
-
-    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        let mut v = src.to_vec();
-        match decode_frame(&mut v) {
-            Ok(Some(msg)) => {
-                let consumed = src.len() - v.len();
-                let _ = src.split_to(consumed);
-                Ok(Some(msg))
-            }
-            Ok(None) => Ok(None),
-            Err(e) => Err(io::Error::new(io::ErrorKind::InvalidData, e)),
-        }
-    }
-}
-
-impl Encoder<WsMessage> for WebSocketCodec {
-    type Error = io::Error;
-
-    fn encode(&mut self, item: WsMessage, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        let mask = if self.is_server {
-            None
-        } else {
-            Some([0x13, 0x37, 0x42, 0x99])
-        };
-        let mut out = Vec::new();
-        encode_frame(item.opcode(), item.payload(), mask, &mut out);
-        dst.extend_from_slice(&out);
-        Ok(())
-    }
-}
 
 /// Upgrades an established stream to an RFC 6455 WebSocket stream on the server.
 pub async fn accept_async<S>(mut stream: S) -> Result<Framed<S, WebSocketCodec>, io::Error>

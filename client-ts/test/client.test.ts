@@ -2,11 +2,22 @@ import { spawn, ChildProcess } from 'node:child_process';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AxonClient, DEFAULT_STREAM_PARTITIONS, shardIdForKey, shardIdForPartition } from '../src/index.js';
+import 
+{ 
+    AxonClient, 
+    AxonConnection, 
+    DEFAULT_STREAM_PARTITIONS, 
+    StandardOpcode, 
+    createApiKeyChallenge, 
+    parseAxonApiKey, 
+    shardIdForKey, 
+    shardIdForPartition 
+} 
+from '../src/index.js';
 
 const __filename = fileURLToPath( import.meta.url );
 const __dirname = path.dirname( __filename );
-const REPO_ROOT = path.resolve( __dirname, '../..' );
+const AXON_ROOT = path.resolve( __dirname, '../..' );
 
 async function isPortOpen( port: number, host = '127.0.0.1' ): Promise<boolean>
 {
@@ -47,10 +58,11 @@ async function ensureBroker(): Promise<ChildProcess | null>
         return null;
     }
 
+    const configFile = path.resolve( AXON_ROOT, 'config/axon.standalone.toml' );
     console.log( '[Test Setup] Spawning Axon broker binary...' );
-    const proc = spawn( 'cargo', [ 'run', '-p', 'axon-server', '--', './config/axon.standalone.toml' ],
+    const proc = spawn( 'cargo', [ 'run', '-p', 'axon-server', '--', configFile ],
     {
-        cwd   : REPO_ROOT,
+        cwd   : AXON_ROOT,
         stdio : 'inherit'
     });
 
@@ -727,6 +739,176 @@ async function runTestSuite(): Promise<void>
         }
 
         console.log( `  -> High-level stream consumer received ${ consumedRecords.length } records across partitions PASSED` );
+
+        // -------------------------------------------------------------
+        // TEST 16: Offline Queue Buffering & Automatic Flushing on Connect
+        // -------------------------------------------------------------
+        console.log( 'TEST 16: Client Offline Queue Buffering & Automatic Flushing' );
+
+        // Create an un-connected client
+        const offlineClient = new AxonClient(
+        {
+            host  : '127.0.0.1',
+            port  : 8884,
+            token : 'dev-admin-token-12345'
+        });
+
+        // Offline queue is on by default: publishing before connect() must buffer, not throw
+        const offlinePubPromise = offlineClient.queue.publish( 'jobs.billing', { action: 'flush-me' } );
+
+        if( offlineClient.offlineQueueLength !== 1 )
+        {
+            throw new Error( `Expected offlineQueueLength 1, got ${ offlineClient.offlineQueueLength }` );
+        }
+
+        // Now connect: this must handshake, authenticate, and automatically flush the queued publish
+        await offlineClient.connect();
+
+        const offlinePubRes = await offlinePubPromise;
+
+        if( typeof offlinePubRes.messageId !== 'bigint' && typeof offlinePubRes.messageId !== 'number' )
+        {
+            throw new Error( `Expected flushed publish to succeed with messageId, got: ${ JSON.stringify( offlinePubRes ) }` );
+        }
+
+        if( offlineClient.offlineQueueLength !== 0 )
+        {
+            throw new Error( `Expected offlineQueueLength 0 after flush, got ${ offlineClient.offlineQueueLength }` );
+        }
+
+        console.log( `  -> Offline publish queued (queueLen: 1) and automatically flushed upon connect (messageId: ${ offlinePubRes.messageId }) PASSED` );
+
+        // Verify modern accessors client.topic, client.queue, client.stream
+        const topicPubRes = await offlineClient.topic.publish( 'telemetry.sensors', 'audit/log', { ok: true } );
+
+        if( typeof topicPubRes !== 'object' )
+        {
+            throw new Error( 'client.topic accessor failed' );
+        }
+
+        console.log( '  -> Modern client.topic, client.queue, client.stream accessors PASSED' );
+
+        await offlineClient.disconnect();
+
+        // -------------------------------------------------------------
+        // TEST 17: Ed25519 Signed API Key Auth & Nonce Replay Protection
+        // -------------------------------------------------------------
+        console.log( 'TEST 17: Ed25519 Signed API Key Auth & Nonce Replay Protection' );
+
+        const createdKey = await client.admin.createApiKey(
+        {
+            name        : 'sdk-ed25519-live',
+            environment : 'live'
+        });
+
+        const keyFormatRe = /^sk_live_axon_[0-9a-z]{8}_[0-9a-z]{1,50}$/;
+
+        if( !keyFormatRe.test( createdKey.apiKey ))
+        {
+            throw new Error( `Unexpected API key format: ${ createdKey.apiKey }` );
+        }
+
+        const parsedKey = parseAxonApiKey( createdKey.apiKey );
+
+        if( parsedKey.keyId !== createdKey.keyId || parsedKey.service !== 'axon' || parsedKey.environment !== 'live' )
+        {
+            throw new Error( `Parsed API key metadata mismatch: ${ JSON.stringify( parsedKey ) }` );
+        }
+
+        const keysMeta = await fetch( 'http://127.0.0.1:8886/api/apikeys',
+        {
+            headers : { Authorization: 'Bearer dev-admin-token-12345' }
+        }).then(( r ) => r.json() ) as Array<Record<string, any>>;
+
+        const metaEntry = keysMeta.find(( k ) => k.id === createdKey.keyId );
+
+        if( !metaEntry || metaEntry.public_key !== parsedKey.publicKeyHex )
+        {
+            throw new Error( `Expected stored public_key ${ parsedKey.publicKeyHex }, got: ${ JSON.stringify( metaEntry ) }` );
+        }
+
+        const apiKeyClient = new AxonClient(
+        {
+            host   : '127.0.0.1',
+            port   : 8884,
+            apiKey : createdKey.apiKey
+        });
+        await apiKeyClient.connect();
+
+        const apiKeyPub = await apiKeyClient.topic.publish( 'telemetry.sensors', 'auth/ed25519', { signed: true } );
+
+        if( typeof apiKeyPub !== 'object' )
+        {
+            throw new Error( 'Publish with Ed25519 API key failed' );
+        }
+
+        // Verify invalid signature fails without burning the nonce, then genuine challenge succeeds once, then replay fails
+        const rawConn1 = new AxonConnection({ host: '127.0.0.1', port: 8884 });
+        await rawConn1.connect();
+
+        const challenge = createApiKeyChallenge( createdKey.apiKey );
+        const tamperedChar = challenge.signature[ 0 ] === '0' ? '1' : '0';
+        const tamperedSig = tamperedChar + challenge.signature.slice( 1 );
+
+        const badAuthResp = await rawConn1.request(
+            StandardOpcode.Auth,
+            Buffer.from( JSON.stringify(
+            {
+                key_id    : challenge.key_id,
+                timestamp : challenge.timestamp,
+                nonce     : challenge.nonce,
+                signature : tamperedSig
+            }))
+        );
+
+        if( badAuthResp.opcode !== StandardOpcode.Error )
+        {
+            throw new Error( `Expected tampered signature to be rejected, got opcode 0x${ badAuthResp.opcode.toString(16) }` );
+        }
+
+        const validAuthResp = await rawConn1.request(
+            StandardOpcode.Auth,
+            Buffer.from( JSON.stringify(
+            {
+                key_id    : challenge.key_id,
+                timestamp : challenge.timestamp,
+                nonce     : challenge.nonce,
+                signature : challenge.signature
+            }))
+        );
+
+        if( validAuthResp.opcode !== StandardOpcode.AuthOk )
+        {
+            throw new Error( `Expected same nonce after bad sig to succeed, got: ${ validAuthResp.payload.toString('utf8') }` );
+        }
+
+        const rawConn2 = new AxonConnection({ host: '127.0.0.1', port: 8884 });
+        await rawConn2.connect();
+
+        const replayAuthResp = await rawConn2.request(
+            StandardOpcode.Auth,
+            Buffer.from( JSON.stringify(
+            {
+                key_id    : challenge.key_id,
+                timestamp : challenge.timestamp,
+                nonce     : challenge.nonce,
+                signature : challenge.signature
+            }))
+        );
+
+        const replayErrText = replayAuthResp.payload.toString('utf8').toLowerCase();
+
+        if( replayAuthResp.opcode !== StandardOpcode.Error || !replayErrText.includes( 'replay' ))
+        {
+            throw new Error( `Expected nonce replay rejection, got opcode 0x${ replayAuthResp.opcode.toString(16) }: ${ replayErrText }` );
+        }
+
+        await rawConn2.disconnect();
+        await rawConn1.disconnect();
+        await apiKeyClient.disconnect();
+        await client.admin.revokeApiKey( createdKey.keyId );
+
+        console.log( `  -> Ed25519 API key (${ createdKey.keyId }), zero-secret wire auth & nonce replay protection PASSED` );
 
         await client.disconnect();
         console.log( '\nALL TESTS PASSED SUCCESSFULLY!' );

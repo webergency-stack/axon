@@ -7,6 +7,7 @@ pub mod error;
 pub mod frame;
 pub mod json;
 pub mod log;
+pub mod mux;
 pub mod opcodes;
 pub mod sync {
     pub use webergency_stack_core::rt::CancellationToken;

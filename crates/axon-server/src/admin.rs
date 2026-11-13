@@ -54,6 +54,7 @@ pub enum AdminRequest {
     },
     CreateApiKey {
         name: String,
+        environment: Option<String>,
         tenant_id: String,
         role: String,
         permissions: Vec<String>,
@@ -174,12 +175,14 @@ impl ToJson for AdminRequest {
             }
             AdminRequest::CreateApiKey {
                 name,
+                environment,
                 tenant_id,
                 role,
                 permissions,
             } => {
                 map.insert("action".to_string(), "create_api_key".to_json());
                 map.insert("name".to_string(), name.to_json());
+                map.insert("environment".to_string(), environment.to_json());
                 map.insert("tenant_id".to_string(), tenant_id.to_json());
                 map.insert("role".to_string(), role.to_json());
                 map.insert("permissions".to_string(), permissions.to_json());
@@ -350,6 +353,10 @@ impl FromJson for AdminRequest {
                     .get("name")
                     .ok_or_else(|| CodecError::message("Missing name"))
                     .and_then(String::from_json)?,
+                environment: match obj.get("environment") {
+                    Some(v) => Option::<String>::from_json(v)?,
+                    None => None,
+                },
                 tenant_id: match obj.get("tenant_id") {
                     Some(v) if !v.is_null() => String::from_json(v)?,
                     _ => default_all_tenants(),
@@ -919,34 +926,42 @@ pub async fn handle_admin_request_with_secret(
         }
         AdminRequest::CreateApiKey {
             name,
+            environment,
             tenant_id,
             role,
             permissions,
         } => {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let (raw_token, record) =
-                webergency_stack_core::security::auth::rbac::ApiKeyRecord::generate(
-                    &name,
-                    &tenant_id,
-                    &role,
-                    Vec::new(),
-                    "axon-admin",
-                    now_ms,
-                    None,
-                )
-                .map_err(|e| e.to_string())?;
-            let token_hash = axon_engine::hash_secret_hex(&raw_token);
+            let env = match environment.as_deref() {
+                Some(s) if !s.trim().is_empty() => {
+                    webergency_stack_core::security::auth::ApiKeyEnvironment::parse(s).ok_or_else(
+                        || {
+                            format!(
+                                "Invalid API key environment '{}' (expected live, sandbox, or test)",
+                                s
+                            )
+                        },
+                    )?
+                }
+                _ => webergency_stack_core::security::auth::ApiKeyEnvironment::Live,
+            };
+            let (raw_token, pub_entry) = webergency_stack_core::security::auth::generate_api_key(
+                webergency_stack_core::security::auth::ApiKeyService::Axon,
+                env,
+            )
+            .map_err(|e| e.to_string())?;
+            let key_id = pub_entry.key_id.clone();
+            let public_key_hex = pub_entry.public_key_hex();
             let cmd = MeshCommand::UpsertApiKey {
-                id: record.id.clone(),
+                id: key_id.clone(),
                 name: name.clone(),
                 tenant_id,
                 role,
                 permissions,
-                token_hash,
-                created_at_ms: now_ms,
+                token_hash: String::new(),
+                public_key: Some(public_key_hex),
+                service: Some("axon".to_string()),
+                environment: Some(env.as_str().to_string()),
+                created_at_ms: pub_entry.created_at_ms,
             };
             let resp = admin_raft_write(raft, cluster_secret, cmd).await?;
             match resp {
@@ -954,14 +969,14 @@ pub async fn handle_admin_request_with_secret(
                     status: "ok".to_string(),
                     message: Some(format!("API key '{}' created successfully", name)),
                     api_key: Some(raw_token),
-                    key_id: Some(record.id),
+                    key_id: Some(key_id),
                     ..Default::default()
                 }),
                 MeshResponse::Error(err) => Err(err),
                 _ => Ok(AdminResponse {
                     status: "ok".to_string(),
                     api_key: Some(raw_token),
-                    key_id: Some(record.id),
+                    key_id: Some(key_id),
                     ..Default::default()
                 }),
             }

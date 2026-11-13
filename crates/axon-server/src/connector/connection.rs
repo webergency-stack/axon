@@ -911,8 +911,20 @@ impl ConnectionHandler {
     }
 
     pub async fn run_websocket<S>(
-        mut self,
+        self,
         stream: S,
+        max_frame_size: usize,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    where
+        S: AsyncStream,
+    {
+        let ws_stream = crate::connector::websocket::accept_async(stream).await?;
+        self.run_ws_framed(ws_stream, max_frame_size).await
+    }
+
+    pub async fn run_ws_framed<S>(
+        mut self,
+        ws_stream: Framed<S, crate::connector::websocket::WebSocketCodec>,
         max_frame_size: usize,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
     where
@@ -920,7 +932,6 @@ impl ConnectionHandler {
     {
         use webergency_stack_core::net::ws::WsMessage;
 
-        let ws_stream = crate::connector::websocket::accept_async(stream).await?;
         let (mut ws_sink, mut ws_source) = ws_stream.try_split()?;
 
         let (control_tx, mut control_rx) = mpsc::channel::<AxonFrame>(64);
@@ -1481,28 +1492,36 @@ impl ConnectionHandler {
             return false;
         }
 
-        let (token, grace_ms, resume_token, client_subject, client_tenant) =
-            parse_auth_payload(payload, self.ctx.default_grace_period_ms);
+        let parsed_auth = parse_auth_payload(payload, self.ctx.default_grace_period_ms);
+        let grace_ms = parsed_auth.grace_ms;
+        let resume_token = parsed_auth.resume_token;
+        let client_subject = parsed_auth.subject;
+        let client_tenant = parsed_auth.tenant;
 
-        let auth_res = if token.contains('.') {
-            self.ctx.auth_provider.authenticate_jwt(&token)
-        } else {
-            self.ctx.auth_provider.authenticate_token(&token)
-        };
-
-        let identity = match auth_res {
-            Ok(id) => id,
-            Err(e) => {
-                let dyn_id = self
-                    .ctx
-                    .state_machine
-                    .acls()
-                    .read()
-                    .await
-                    .authenticate_dynamic(&token, client_subject.as_deref());
-                match dyn_id {
-                    Some(id) => id,
-                    None => {
+        let identity = match parsed_auth.credentials {
+            ParsedAuthCredentials::Invalid(msg) => {
+                let err_frame = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from(format!("Authentication failed: {}", msg)),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+                return true;
+            }
+            ParsedAuthCredentials::ApiKeySignature {
+                key_id,
+                timestamp,
+                nonce,
+                signature,
+            } => {
+                let now_ms = current_time_ms();
+                let auth_res = {
+                    let acls = self.ctx.state_machine.acls().read().await;
+                    acls.authenticate_signature(&key_id, timestamp, &nonce, &signature, now_ms)
+                };
+                match auth_res {
+                    Ok(id) => id,
+                    Err(e) => {
                         let err_frame = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
@@ -1510,6 +1529,38 @@ impl ConnectionHandler {
                         );
                         let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
                         return true;
+                    }
+                }
+            }
+            ParsedAuthCredentials::Token(token) => {
+                let auth_res = if token.contains('.') {
+                    self.ctx.auth_provider.authenticate_jwt(&token)
+                } else {
+                    self.ctx.auth_provider.authenticate_token(&token)
+                };
+
+                match auth_res {
+                    Ok(id) => id,
+                    Err(e) => {
+                        let dyn_id = self
+                            .ctx
+                            .state_machine
+                            .acls()
+                            .read()
+                            .await
+                            .authenticate_dynamic(&token, client_subject.as_deref());
+                        match dyn_id {
+                            Some(id) => id,
+                            None => {
+                                let err_frame = StandardFrame::new(
+                                    StandardOpcode::Error,
+                                    correlation_id,
+                                    Bytes::from(format!("Authentication failed: {}", e)),
+                                );
+                                let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+                                return true;
+                            }
+                        }
                     }
                 }
             }
@@ -3433,6 +3484,7 @@ impl ConnectionHandler {
             }
             AdminRequest::CreateApiKey {
                 name,
+                environment,
                 tenant_id,
                 role,
                 permissions,
@@ -3465,6 +3517,7 @@ impl ConnectionHandler {
                 }
                 AdminRequest::CreateApiKey {
                     name,
+                    environment,
                     tenant_id: effective_target_tenant,
                     role,
                     permissions,
@@ -3829,13 +3882,28 @@ fn current_time_ms() -> u64 {
 
 // Payload Parsers & Encoders
 
-fn parse_auth_payload(
-    payload: &[u8],
-    default_grace_ms: u64,
-) -> (String, u64, Option<String>, Option<String>, Option<String>) {
+enum ParsedAuthCredentials {
+    Token(String),
+    ApiKeySignature {
+        key_id: String,
+        timestamp: u64,
+        nonce: String,
+        signature: String,
+    },
+    Invalid(String),
+}
+
+struct ParsedAuthFrame {
+    credentials: ParsedAuthCredentials,
+    grace_ms: u64,
+    resume_token: Option<String>,
+    subject: Option<String>,
+    tenant: Option<String>,
+}
+
+fn parse_auth_payload(payload: &[u8], default_grace_ms: u64) -> ParsedAuthFrame {
     if payload.starts_with(b"{")
         && let Ok(val) = json::from_slice::<json::Value>(payload)
-        && let Some(token) = val["token"].as_str()
     {
         let grace_ms = val["grace_ms"].as_u64().unwrap_or(default_grace_ms);
         let resume_token = val["resume_token"].as_str().map(|s| s.to_string());
@@ -3844,12 +3912,54 @@ fn parse_auth_payload(
             .as_str()
             .or_else(|| val["tenant_id"].as_str())
             .map(|s| s.to_string());
-        return (token.to_string(), grace_ms, resume_token, subject, tenant);
+
+        if let Some(key_id) = val["key_id"].as_str() {
+            let credentials = match (
+                val["timestamp"].as_u64(),
+                val["nonce"].as_str(),
+                val["signature"].as_str(),
+            ) {
+                (Some(timestamp), Some(nonce), Some(signature)) => {
+                    ParsedAuthCredentials::ApiKeySignature {
+                        key_id: key_id.to_string(),
+                        timestamp,
+                        nonce: nonce.to_string(),
+                        signature: signature.to_string(),
+                    }
+                }
+                _ => ParsedAuthCredentials::Invalid(
+                    "Missing timestamp, nonce, or signature for API key challenge".to_string(),
+                ),
+            };
+            return ParsedAuthFrame {
+                credentials,
+                grace_ms,
+                resume_token,
+                subject,
+                tenant,
+            };
+        }
+
+        if let Some(token) = val["token"].as_str() {
+            return ParsedAuthFrame {
+                credentials: ParsedAuthCredentials::Token(token.to_string()),
+                grace_ms,
+                resume_token,
+                subject,
+                tenant,
+            };
+        }
     }
 
     // Binary / plain string fallback
     let s = String::from_utf8_lossy(payload).trim().to_string();
-    (s, default_grace_ms, None, None, None)
+    ParsedAuthFrame {
+        credentials: ParsedAuthCredentials::Token(s),
+        grace_ms: default_grace_ms,
+        resume_token: None,
+        subject: None,
+        tenant: None,
+    }
 }
 
 pub fn parse_cron_to_every_ms(cron: &str) -> Option<u64> {

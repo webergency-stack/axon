@@ -38,6 +38,21 @@ export type ClusterStatusResult =
     shards      ?: ShardPlacement[]
 }
 
+export type CreateApiKeyOptions =
+{
+    name         : string
+    environment ?: 'live' | 'sandbox' | 'test'
+    tenantId    ?: string
+    role        ?: string
+    permissions ?: string[]
+}
+
+export type CreateApiKeyResult =
+{
+    apiKey : string
+    keyId  : string
+}
+
 export class AxonAdmin
 {
     #connection: AxonConnection;
@@ -233,5 +248,39 @@ export class AxonAdmin
             totalShards : info?.total_shards,
             shards      : info?.shards
         };
+    }
+
+    async createApiKey( options: CreateApiKeyOptions ): Promise<CreateApiKeyResult>
+    {
+        const req =
+        {
+            action      : 'create_api_key',
+            name        : options.name,
+            environment : options.environment ?? 'live',
+            tenant_id   : options.tenantId ?? '*',
+            role        : options.role ?? 'admin',
+            permissions : options.permissions ?? []
+        };
+
+        const resp = await this.#sendAdmin( req, 'CreateApiKey' );
+        const json = JSON.parse( resp.payload.toString('utf8') );
+
+        return {
+            apiKey : json.api_key,
+            keyId  : json.key_id
+        };
+    }
+
+    async revokeApiKey( idOrName: string, tenantId?: string ): Promise<void>
+    {
+        const req: Record<string, any> =
+        {
+            action     : 'revoke_api_key',
+            id_or_name : idOrName
+        };
+
+        tenantId && ( req[ 'tenant_id' ] = tenantId );
+
+        await this.#sendAdmin( req, 'RevokeApiKey' );
     }
 }

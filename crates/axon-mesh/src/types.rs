@@ -154,6 +154,9 @@ pub enum MeshCommand {
         role: String,
         permissions: Vec<String>,
         token_hash: String,
+        public_key: Option<String>,
+        service: Option<String>,
+        environment: Option<String>,
         created_at_ms: u64,
     },
     RevokeApiKey {
@@ -571,6 +574,9 @@ impl ToJson for MeshCommand {
                 role,
                 permissions,
                 token_hash,
+                public_key,
+                service,
+                environment,
                 created_at_ms,
             } => json!({
                 "type": "UpsertApiKey",
@@ -580,6 +586,9 @@ impl ToJson for MeshCommand {
                 "role": role,
                 "permissions": permissions,
                 "token_hash": token_hash,
+                "public_key": public_key,
+                "service": service,
+                "environment": environment,
                 "created_at_ms": created_at_ms,
             }),
             Self::RevokeApiKey {
@@ -770,7 +779,10 @@ impl FromJson for MeshCommand {
                 tenant_id: val.get_as_or("tenant_id", default_all_tenants()),
                 role: val.get_as("role")?,
                 permissions: val.get_or_default("permissions"),
-                token_hash: val.get_as("token_hash")?,
+                token_hash: val.get_as_or("token_hash", String::new()),
+                public_key: val.get_as_opt("public_key")?,
+                service: val.get_as_opt("service")?,
+                environment: val.get_as_opt("environment")?,
                 created_at_ms: val.get_or_default("created_at_ms"),
             }),
             "RevokeApiKey" => Ok(Self::RevokeApiKey {

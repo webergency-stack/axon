@@ -31,7 +31,17 @@ export class AxonClient
         return this.#pubsub;
     }
 
+    get topic(): AxonPubSub
+    {
+        return this.#pubsub;
+    }
+
     get workQueue(): AxonWorkQueue
+    {
+        return this.#workQueue;
+    }
+
+    get queue(): AxonWorkQueue
     {
         return this.#workQueue;
     }
@@ -44,6 +54,11 @@ export class AxonClient
     get admin(): AxonAdmin
     {
         return this.#admin;
+    }
+
+    get offlineQueueLength(): number
+    {
+        return this.#connection.offlineQueueLength;
     }
 
     get serverInfo(): import('./protocol.js').HandshakeResponse | null

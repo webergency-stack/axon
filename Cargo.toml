@@ -5,6 +5,7 @@ members = [
     "crates/axon-engine",
     "crates/axon-mesh",
     "crates/axon-server",
+    "crates/axon-edge",
     "crates/axon-cli",
 ]
 resolver = "2"
@@ -22,6 +23,7 @@ axon-storage = { path = "crates/axon-storage" }
 axon-engine = { path = "crates/axon-engine" }
 axon-mesh = { path = "crates/axon-mesh" }
 axon-server = { path = "crates/axon-server" }
+axon-edge = { path = "crates/axon-edge" }
 
 [profile.release]
 lto = "thin"

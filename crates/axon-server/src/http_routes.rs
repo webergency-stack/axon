@@ -876,6 +876,9 @@ async fn handle_get_apikeys(State(state): State<AxonHttpState>, req: Request) ->
                 "tenant_id": k.tenant_id,
                 "role": k.role,
                 "permissions": k.permissions.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+                "public_key": k.public_key,
+                "service": k.service,
+                "environment": k.environment,
                 "created_at_ms": k.created_at_ms,
             })
         })
@@ -888,6 +891,7 @@ async fn handle_post_apikeys(State(state): State<AxonHttpState>, req: Request) -
     let caller = caller_from_req(&req);
     let parsed: json::Value = json::from_slice(req.body()).unwrap_or(json::Value::Null);
     let name = parsed["name"].as_str().unwrap_or("").to_string();
+    let environment = parsed["environment"].as_str().map(str::to_string);
     let tenant_id = parsed["tenant_id"]
         .as_str()
         .or_else(|| parsed["tenant"].as_str())
@@ -904,6 +908,7 @@ async fn handle_post_apikeys(State(state): State<AxonHttpState>, req: Request) -
         .unwrap_or_default();
     let admin_req = AdminRequest::CreateApiKey {
         name,
+        environment,
         tenant_id,
         role,
         permissions,
@@ -1257,6 +1262,7 @@ async fn authorize_and_scope_http_admin(
         }
         AdminRequest::CreateApiKey {
             name,
+            environment,
             tenant_id,
             role,
             permissions,
@@ -1272,6 +1278,7 @@ async fn authorize_and_scope_http_admin(
             )?;
             Ok(AdminRequest::CreateApiKey {
                 name,
+                environment,
                 tenant_id: effective_tenant,
                 role,
                 permissions,
