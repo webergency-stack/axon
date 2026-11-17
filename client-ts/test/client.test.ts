@@ -1060,9 +1060,9 @@ async function runTestSuite(): Promise<void>
 
         const parsedPhone = AegisToken.parse( phoneToken.toString() );
 
-        if( !parsedPhone.sealed || parsedPhone.claims.sub !== 'u_ts_42' )
+        if( !parsedPhone.sealed || parsedPhone.claims.sub !== 'u_ts_42' || parsedPhone.chain !== 'root.ts-blk-root.ts-blk-phone' )
         {
-            throw new Error( 'Parsed Aegis phone token did not match expected sealed state/subject' );
+            throw new Error( 'Parsed Aegis phone token did not match expected sealed state/subject/chain' );
         }
 
         const verifier = new AegisVerifier().registerRootKey( 'root', rootKp.publicKeyHex );
@@ -1098,25 +1098,6 @@ async function runTestSuite(): Promise<void>
             throw new Error( 'Expected tampered tail-seed Aegis token to be rejected' );
         }
 
-        let revokedRejected = false;
-
-        try
-        {
-            const revokedVerifier = new AegisVerifier()
-                .registerRootKey( 'root', rootKp.publicKeyHex )
-                .revokeId( 'ts-blk-phone', nowMs + 60_000 );
-            revokedVerifier.verify( phoneToken.toString() );
-        }
-        catch( _err )
-        {
-            revokedRejected = true;
-        }
-
-        if( !revokedRejected )
-        {
-            throw new Error( 'Expected revoked Aegis block ID to be rejected' );
-        }
-
         const bearerRoot = AegisToken.create(
         {
             keyId    : 'root',
@@ -1133,6 +1114,27 @@ async function runTestSuite(): Promise<void>
                 }
             ]
         });
+
+        let revokedRejected = false;
+        const revokedVerifier = new AegisVerifier()
+            .registerRootKey( 'root', rootKp.publicKeyHex )
+            .revoke( 'root.ts-blk-root', nowMs + 60_000 );
+
+        try
+        {
+            revokedVerifier.verify( phoneToken.toString() );
+        }
+        catch( _err )
+        {
+            revokedRejected = true;
+        }
+
+        if( !revokedRejected )
+        {
+            throw new Error( 'Expected parent chain prefix revocation to reject narrowed child token' );
+        }
+
+        revokedVerifier.verify( bearerRoot.toString() );
 
         const bearerSealed = bearerRoot.narrow(
         {

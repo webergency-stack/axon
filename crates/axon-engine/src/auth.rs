@@ -436,10 +436,33 @@ mod tests {
             Err(AuthError::InvalidToken)
         );
 
-        // Revoked token maps to InvalidToken
-        provider.revoke_aegis_token("blk-valid", Some(now + 120_000));
+        // Revoked token maps to InvalidToken (including parent chain prefix on narrowed children)
+        let open_parent = AegisToken::create_with_options(
+            "aegis",
+            "root",
+            &kp,
+            AegisBlock::builder()
+                .id("blk-valid")
+                .claim("sub", ClaimValue::String("svc".into()))
+                .claim("tenant", ClaimValue::String("acme".into()))
+                .exp_ms(now + 120_000)
+                .build()
+                .unwrap(),
+            false,
+        )
+        .unwrap();
+        let child_tok = open_parent
+            .narrow(AegisBlock::builder().id("blk-child").build().unwrap())
+            .unwrap()
+            .encode()
+            .unwrap();
+        provider.revoke_aegis_token("root.blk-valid", Some(now + 120_000));
         assert_eq!(
             provider.authenticate_token(&valid_tok),
+            Err(AuthError::InvalidToken)
+        );
+        assert_eq!(
+            provider.authenticate_token(&child_tok),
             Err(AuthError::InvalidToken)
         );
     }

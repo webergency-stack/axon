@@ -1505,7 +1505,7 @@ fn test_edge_aegis_tenant_binding_scoping_and_live_revocation() {
         // C. Revoking active subscriber's Aegis token immediately halts Deliver pushes & disconnects
         edge.config
             .aegis_verifier
-            .revoke_token("blk-acme-live", Some(now_ms + 60_000));
+            .revoke_token("root.blk-acme-live", Some(now_ms + 60_000));
         publish(&mut pub_client, "events", "alerts/2", "after-revoke").await;
 
         match timeout(Duration::from_secs(2), sub_client.next()).await {
