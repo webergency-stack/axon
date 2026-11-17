@@ -13,9 +13,10 @@ use webergency_stack_core::net::{
     MqttUnsubAck, MqttVersion, TopicAliasTable,
 };
 use webergency_stack_core::rt::{mpsc, select, spawn};
+use webergency_stack_core::security::auth::VerifiedAegisToken;
 
 use crate::config::EdgeConfig;
-use crate::connector::{ClientAuthState, authenticate_token_candidate};
+use crate::connector::{ClientAuthState, authenticate_token_candidate, is_edge_aegis_active};
 use crate::state::{EdgeRouter, decode_deliver_header, encode_publish_payload};
 
 #[derive(Debug, Clone)]
@@ -90,11 +91,17 @@ pub async fn handle_mqtt_client<S: AsyncStream>(
         Arc::new(std::sync::RwLock::new(Vec::new()));
     let negotiated_ver = Arc::new(AtomicU8::new(5));
     let next_pkt_id = Arc::new(AtomicU16::new(1));
+    let conn_cancel = CancellationToken::new();
+    let active_aegis: Arc<std::sync::RwLock<Option<VerifiedAegisToken>>> =
+        Arc::new(std::sync::RwLock::new(None));
 
     let writer_subs = Arc::clone(&shared_subs);
     let writer_ver = Arc::clone(&negotiated_ver);
     let writer_pkt_id = Arc::clone(&next_pkt_id);
-    let writer_cancel = cancel.clone();
+    let writer_cancel = conn_cancel.clone();
+    let writer_global_cancel = cancel.clone();
+    let writer_aegis = Arc::clone(&active_aegis);
+    let writer_verifier = Arc::clone(&config.aegis_verifier);
 
     let writer_handle = spawn(async move {
         enum Outbound {
@@ -104,7 +111,7 @@ pub async fn handle_mqtt_client<S: AsyncStream>(
         }
         loop {
             let item = select! {
-                _ = writer_cancel.cancelled() => Outbound::Cancel,
+                _ = writer_global_cancel.cancelled() => Outbound::Cancel,
                 d = direct_rx.recv() => Outbound::Direct(d),
                 p = deliver_rx.recv() => Outbound::Deliver(p),
             };
@@ -116,6 +123,10 @@ pub async fn handle_mqtt_client<S: AsyncStream>(
                     }
                 }
                 Outbound::Deliver(Some(frame)) => {
+                    if !is_edge_aegis_active(&writer_aegis, &writer_verifier) {
+                        writer_cancel.cancel();
+                        break;
+                    }
                     if let Some(mp) =
                         deliver_frame_to_mqtt(frame, &writer_subs, &writer_ver, &writer_pkt_id)
                         && sink.send(mp).await.is_err()
@@ -135,6 +146,7 @@ pub async fn handle_mqtt_client<S: AsyncStream>(
     loop {
         select! {
             _ = cancel.cancelled() => break,
+            _ = conn_cancel.cancelled() => break,
             next = stream_rx.next() => {
                 let Some(Ok((pkt, version))) = next else {
                     break;
@@ -143,25 +155,42 @@ pub async fn handle_mqtt_client<S: AsyncStream>(
 
                 match pkt {
                     MqttPacket::Connect(conn) => {
-                        let token_candidate = conn
-                            .password
-                            .as_ref()
-                            .and_then(|p| std::str::from_utf8(p).ok())
-                            .or(conn.username.as_deref());
-
-                        let auth_ok = if let Some(tok) = token_candidate {
-                            match authenticate_token_candidate(tok, &config) {
-                                Ok(state) => {
+                        let auth_res: Result<ClientAuthState, String> =
+                            if let Some(ref pw_bytes) = conn.password {
+                                match std::str::from_utf8(pw_bytes) {
+                                    Ok(pw) if !pw.is_empty() => {
+                                        authenticate_token_candidate(pw, &config)
+                                    }
+                                    _ => Err("Unauthorized: invalid password".to_string()),
+                                }
+                            } else if let Some(ref user) = conn.username {
+                                if !user.is_empty() {
+                                    authenticate_token_candidate(user, &config)
+                                } else {
+                                    Err("Unauthorized: empty username".to_string())
+                                }
+                            } else if config.allow_anonymous {
+                                Ok(ClientAuthState::Anonymous)
+                            } else {
+                                Err("Unauthorized".to_string())
+                            };
+                        let auth_ok = match auth_res {
+                            Ok(state) => {
+                                if let ClientAuthState::Aegis(ref id) = state
+                                    && let Some(ref user) = conn.username
+                                    && !user.is_empty()
+                                    && user != "aegis"
+                                    && user != &id.subject
+                                {
+                                    false
+                                } else {
                                     auth_state = state;
+                                    *active_aegis.write().unwrap_or_else(|e| e.into_inner()) =
+                                        auth_state.active_aegis().cloned();
                                     true
                                 }
-                                Err(_) => false,
                             }
-                        } else if config.allow_anonymous {
-                            auth_state = ClientAuthState::Anonymous;
-                            true
-                        } else {
-                            false
+                            Err(_) => false,
                         };
 
                         if !auth_ok {
@@ -219,16 +248,17 @@ pub async fn handle_mqtt_client<S: AsyncStream>(
                         };
 
                         let explicit_q = pub_pkt.properties.get_user_property("queue");
-                        let (queue, topic) = resolve_queue_and_topic(
+                        let (raw_queue, topic) = resolve_queue_and_topic(
                             &resolved_topic,
                             explicit_q,
                             &config.mqtt_default_queue,
                         );
+                        let scoped_q = auth_state.scoped_queue(raw_queue);
 
                         if !auth_state.is_authorized(
                             &config.aegis_verifier,
                             "publish",
-                            queue,
+                            &scoped_q,
                             Some(topic),
                         ) {
                             if pub_pkt.qos != MqttQoS::AtMostOnce
@@ -245,7 +275,7 @@ pub async fn handle_mqtt_client<S: AsyncStream>(
                             continue;
                         }
 
-                        let bin_payload = encode_publish_payload(queue, topic, &pub_pkt.payload);
+                        let bin_payload = encode_publish_payload(&scoped_q, topic, &pub_pkt.payload);
                         let flags = FrameFlags {
                             retain: pub_pkt.retain,
                             ..Default::default()
@@ -274,15 +304,16 @@ pub async fn handle_mqtt_client<S: AsyncStream>(
                         let mut return_codes = Vec::with_capacity(sub_pkt.subscriptions.len());
 
                         for sub in &sub_pkt.subscriptions {
-                            let (queue, pattern) = resolve_queue_and_topic(
+                            let (raw_queue, pattern) = resolve_queue_and_topic(
                                 &sub.topic_filter,
                                 explicit_q,
                                 &config.mqtt_default_queue,
                             );
+                            let scoped_q = auth_state.scoped_queue(raw_queue);
                             if !auth_state.is_authorized(
                                 &config.aegis_verifier,
                                 "subscribe",
-                                queue,
+                                &scoped_q,
                                 Some(pattern),
                             ) {
                                 return_codes.push(if version == MqttVersion::V5 {
@@ -298,16 +329,16 @@ pub async fn handle_mqtt_client<S: AsyncStream>(
                                     shared_subs.write().unwrap_or_else(|e| e.into_inner());
                                 if let Some(existing) = guard
                                     .iter_mut()
-                                    .find(|(q, p, _)| q == queue && p == pattern)
+                                    .find(|(q, p, _)| q == &scoped_q && p == pattern)
                                 {
                                     existing.2 = qos_u8;
                                 } else {
-                                    guard.push((queue.to_string(), pattern.to_string(), qos_u8));
+                                    guard.push((scoped_q.clone(), pattern.to_string(), qos_u8));
                                 }
                             }
                             router.register_subscription(
                                 client_id,
-                                queue.to_string(),
+                                scoped_q,
                                 pattern.to_string(),
                                 deliver_tx.clone(),
                             );
@@ -330,16 +361,17 @@ pub async fn handle_mqtt_client<S: AsyncStream>(
 
                         let mut reason_codes = Vec::with_capacity(unsub_pkt.topic_filters.len());
                         for tf in &unsub_pkt.topic_filters {
-                            let (queue, pattern) = resolve_queue_and_topic(
+                            let (raw_queue, pattern) = resolve_queue_and_topic(
                                 tf,
                                 None,
                                 &config.mqtt_default_queue,
                             );
+                            let scoped_q = auth_state.scoped_queue(raw_queue);
                             shared_subs
                                 .write()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .retain(|(q, p, _)| !(q == queue && p == pattern));
-                            router.unregister_subscription(client_id, queue, pattern);
+                                .retain(|(q, p, _)| !(q == &scoped_q && p == pattern));
+                            router.unregister_subscription(client_id, &scoped_q, pattern);
                             reason_codes.push(0x00);
                         }
 

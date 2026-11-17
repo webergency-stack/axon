@@ -1047,13 +1047,13 @@ async function runTestSuite(): Promise<void>
                     effect   : 'allow',
                     domain   : 'axon',
                     resource : 'queue:jobs.billing',
-                    actions  : [ 'publish', 'subscribe', 'ack', 'read' ]
+                    actions  : [ 'publish', 'subscribe', 'ack', 'state:read' ]
                 },
                 {
                     effect   : 'allow',
                     domain   : 'axon',
                     resource : 'queue:events.orders',
-                    actions  : [ 'publish', 'subscribe', 'ack', 'read' ]
+                    actions  : [ 'publish', 'subscribe', 'ack', 'state:read' ]
                 }
             ]
         });

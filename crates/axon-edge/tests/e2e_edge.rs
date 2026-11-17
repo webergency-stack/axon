@@ -1113,12 +1113,12 @@ root = "{root_pk}"
                 .allow(
                     "axon",
                     "queue:jobs.resize",
-                    ["publish", "subscribe", "ack", "read"],
+                    ["publish", "subscribe", "ack", "state:read"],
                 )
                 .allow(
                     "axon",
                     "queue:audit.events",
-                    ["publish", "subscribe", "ack", "read"],
+                    ["publish", "subscribe", "ack", "state:read"],
                 )
                 .allow("axon", "topic:events/**", ["publish", "subscribe"])
                 .build()
@@ -1296,6 +1296,227 @@ root = "{root_pk}"
         match timeout(Duration::from_secs(5), client.next()).await {
             Ok(Some(Ok(AxonFrame::Standard(f)))) => assert_eq!(f.opcode, StandardOpcode::CmdAck),
             other => panic!("expected CmdAck for CommitOffset, got {:?}", other),
+        }
+
+        edge.shutdown().await;
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn test_edge_aegis_tenant_binding_scoping_and_live_revocation() {
+    let rt = webergency_stack_core::rt::Builder::new_multi_thread()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use webergency_stack_core::security::auth::{AegisBlock, AegisToken, ClaimValue};
+
+        let dir = make_temp_dir("edge-aegis-rev");
+        let root_kp = Ed25519Keypair::generate().unwrap();
+
+        let ht_port = free_port();
+        let ht_addr = format!("127.0.0.1:{}", ht_port);
+        let mut server_cfg = make_server_config(&dir.to_string_lossy(), ht_addr.clone());
+        server_cfg.auth.providers.push(AuthProviderConfig {
+            provider_type: "aegis".into(),
+            tokens: None,
+            algorithm: None,
+            secret: Some(root_kp.public_key_hex()),
+            issuer: Some("root".into()),
+        });
+        let mut acme_events = server_cfg.queues[0].clone();
+        acme_events.name = "acme/events".into();
+        server_cfg.queues.push(acme_events);
+        let server = AxonServer::start(server_cfg, None).await.unwrap();
+
+        let edge_cfg = EdgeConfig {
+            edge_id: "edge-tenant-guard".into(),
+            listen_addr: "127.0.0.1:0".into(),
+            upstream_addr: ht_addr,
+            upstream_auth: UpstreamAuth::Token("edge-admin-token".into()),
+            reconnect_interval_ms: 50,
+            allow_anonymous: false,
+            ..Default::default()
+        };
+        edge_cfg
+            .register_aegis_root_key_hex("root", &root_kp.public_key_hex())
+            .unwrap();
+        let edge = AxonEdge::start(edge_cfg).await.unwrap();
+
+        for _ in 0..50 {
+            if edge.router.is_uplink_connected() {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        assert!(edge.router.is_uplink_connected());
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        let sub_tok = AegisToken::create_with_options(
+            "aegis",
+            "root",
+            &root_kp,
+            AegisBlock::builder()
+                .id("blk-acme-live")
+                .claim("sub", ClaimValue::String("w_acme".into()))
+                .claim("tenant", ClaimValue::String("acme".into()))
+                .exp_ms(now_ms + 60_000)
+                .allow("axon", "topic:acme/events/**", ["publish", "subscribe"])
+                .build()
+                .unwrap(),
+            true,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+
+        let pub_tok = AegisToken::create_with_options(
+            "aegis",
+            "root",
+            &root_kp,
+            AegisBlock::builder()
+                .id("blk-acme-pub")
+                .claim("sub", ClaimValue::String("w_acme_pub".into()))
+                .claim("tenant", ClaimValue::String("acme".into()))
+                .exp_ms(now_ms + 60_000)
+                .allow("axon", "topic:acme/events/**", ["publish", "subscribe"])
+                .build()
+                .unwrap(),
+            true,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+
+        // A. Auth rejects Block 0 tenant/subject mismatches
+        {
+            let stream = TcpStream::connect(edge.listen_addr).await.unwrap();
+            let mut bad_tenant = Framed::new(stream, AxonFrameCodec::default());
+            let auth_payload = json::to_vec(&json::json!({
+                "token": &sub_tok,
+                "tenant_id": "other",
+                "subject": "w_acme",
+            }))
+            .unwrap();
+            bad_tenant
+                .send(AxonFrame::Standard(StandardFrame::new(
+                    StandardOpcode::Auth,
+                    1,
+                    Bytes::from(auth_payload),
+                )))
+                .await
+                .unwrap();
+            match timeout(Duration::from_secs(3), bad_tenant.next()).await {
+                Ok(Some(Ok(AxonFrame::Standard(f)))) => {
+                    assert_eq!(f.opcode, StandardOpcode::Error);
+                    let msg = std::str::from_utf8(&f.payload).unwrap_or("");
+                    assert!(msg.contains("tenant mismatch"), "got: {}", msg);
+                }
+                other => panic!("expected tenant mismatch Error, got {:?}", other),
+            }
+        }
+        {
+            let stream = TcpStream::connect(edge.listen_addr).await.unwrap();
+            let mut bad_sub = Framed::new(stream, AxonFrameCodec::default());
+            let auth_payload = json::to_vec(&json::json!({
+                "token": &sub_tok,
+                "tenant_id": "acme",
+                "subject": "forged",
+            }))
+            .unwrap();
+            bad_sub
+                .send(AxonFrame::Standard(StandardFrame::new(
+                    StandardOpcode::Auth,
+                    2,
+                    Bytes::from(auth_payload),
+                )))
+                .await
+                .unwrap();
+            match timeout(Duration::from_secs(3), bad_sub.next()).await {
+                Ok(Some(Ok(AxonFrame::Standard(f)))) => {
+                    assert_eq!(f.opcode, StandardOpcode::Error);
+                    let msg = std::str::from_utf8(&f.payload).unwrap_or("");
+                    assert!(msg.contains("subject mismatch"), "got: {}", msg);
+                }
+                other => panic!("expected subject mismatch Error, got {:?}", other),
+            }
+        }
+
+        // B. Unprefixed targets scope to acme/*; default/* and other/* are rejected
+        let mut sub_client = connect_and_auth(edge.listen_addr, &sub_tok).await;
+        let mut pub_client = connect_and_auth(edge.listen_addr, &pub_tok).await;
+
+        subscribe(&mut sub_client, "events", "alerts/#").await;
+        publish(&mut pub_client, "events", "alerts/1", "hello-acme").await;
+        let (delivered_q, delivered_topic, delivered_body) = recv_deliver(&mut sub_client).await;
+        assert_eq!(delivered_q, "acme/events");
+        assert_eq!(delivered_topic, "alerts/1");
+        assert_eq!(delivered_body, "hello-acme");
+
+        for cross_q in ["default/events", "other/events"] {
+            let sub_bad =
+                json::to_vec(&json::json!({ "queue": cross_q, "pattern": "alerts/#" })).unwrap();
+            sub_client
+                .send(AxonFrame::Standard(StandardFrame::new(
+                    StandardOpcode::Subscribe,
+                    10,
+                    Bytes::from(sub_bad),
+                )))
+                .await
+                .unwrap();
+            match timeout(Duration::from_secs(3), sub_client.next()).await {
+                Ok(Some(Ok(AxonFrame::Standard(f)))) => assert_eq!(f.opcode, StandardOpcode::Error),
+                other => panic!(
+                    "expected Error on cross-tenant edge subscribe '{}', got {:?}",
+                    cross_q, other
+                ),
+            }
+
+            let pub_bad = json::to_vec(&json::json!({
+                "queue": cross_q,
+                "topic": "alerts/1",
+                "payload": "blocked",
+            }))
+            .unwrap();
+            pub_client
+                .send(AxonFrame::Standard(StandardFrame::new(
+                    StandardOpcode::Publish,
+                    11,
+                    Bytes::from(pub_bad),
+                )))
+                .await
+                .unwrap();
+            match timeout(Duration::from_secs(3), pub_client.next()).await {
+                Ok(Some(Ok(AxonFrame::Standard(f)))) => assert_eq!(f.opcode, StandardOpcode::Error),
+                other => panic!(
+                    "expected Error on cross-tenant edge publish '{}', got {:?}",
+                    cross_q, other
+                ),
+            }
+        }
+
+        // C. Revoking active subscriber's Aegis token immediately halts Deliver pushes & disconnects
+        edge.config
+            .aegis_verifier
+            .revoke_token("blk-acme-live", Some(now_ms + 60_000));
+        publish(&mut pub_client, "events", "alerts/2", "after-revoke").await;
+
+        match timeout(Duration::from_secs(2), sub_client.next()).await {
+            Ok(Some(Ok(AxonFrame::Standard(f)))) if f.opcode == StandardOpcode::Deliver => {
+                panic!("revoked subscriber must never receive post-revocation Deliver");
+            }
+            Ok(Some(Ok(other))) => {
+                panic!("unexpected frame after subscriber revocation: {:?}", other);
+            }
+            Ok(None) | Ok(Some(Err(_))) => {}
+            Err(_) => panic!("timed out waiting for revoked subscriber disconnect"),
         }
 
         edge.shutdown().await;

@@ -6,11 +6,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axon_protocol::bytes::{Bytes, BytesMut};
 use axon_protocol::codec::{AsyncStream, Decoder, Encoder, Framed};
+use axon_protocol::sync::CancellationToken;
 use webergency_stack_core::net::{
     MqttConnAck, MqttPacket, MqttProperties, MqttPubAck, MqttPublish, MqttQoS, MqttSubAck,
     MqttUnsubAck, MqttVersion, TopicAliasTable,
 };
 use webergency_stack_core::rt::{mpsc, oneshot, select, spawn};
+use webergency_stack_core::security::auth::{AegisVerifier, VerifiedAegisToken};
 
 use axon_engine::Permission;
 use axon_engine::processor::pubsub::matches_topic;
@@ -377,33 +379,56 @@ where
         Arc::new(std::sync::RwLock::new(Vec::new()));
     let negotiated_version = Arc::new(AtomicU8::new(mqtt_version_to_u8(MqttVersion::V5)));
     let next_out_packet_id = Arc::new(AtomicU16::new(1));
+    let active_aegis: Arc<std::sync::RwLock<Option<VerifiedAegisToken>>> =
+        Arc::new(std::sync::RwLock::new(None));
+    let conn_cancel = CancellationToken::new();
 
     let writer_subs = shared_subs.clone();
     let writer_ver = negotiated_version.clone();
     let writer_pkt_id = next_out_packet_id.clone();
+    let writer_aegis = active_aegis.clone();
+    let writer_verifier = ctx.auth_provider.aegis_verifier().clone();
+    let writer_cancel = conn_cancel.clone();
+
+    let is_writer_aegis_active = |state: &Arc<std::sync::RwLock<Option<VerifiedAegisToken>>>,
+                                  verifier: &Arc<AegisVerifier>|
+     -> bool {
+        state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_none_or(|tok| verifier.is_verified_token_active(tok, current_time_ms()))
+    };
 
     // Dedicated MQTT coalescing writer task (up to 64 packets per flush)
     let writer_handle = spawn(async move {
         enum MqttOutbound {
+            Cancel,
             Direct(Option<(MqttPacket, MqttVersion)>),
             Push(Option<ServerPush>),
         }
-        loop {
+        'writer: loop {
             let item = select! {
+                _ = writer_cancel.cancelled() => MqttOutbound::Cancel,
                 d = out_rx.recv() => MqttOutbound::Direct(d),
                 p = push_rx.recv() => MqttOutbound::Push(p),
             };
             match item {
+                MqttOutbound::Cancel => break 'writer,
                 MqttOutbound::Direct(Some(pkt)) => {
                     if sink.feed(pkt).await.is_err() {
-                        break;
+                        break 'writer;
                     }
                     for _ in 0..(MAX_MQTT_IN_FLIGHT - 1) {
                         if let Some(next_direct) = out_rx.try_recv() {
                             if sink.feed(next_direct).await.is_err() {
-                                break;
+                                break 'writer;
                             }
                         } else if let Some(next_push) = push_rx.try_recv() {
+                            if !is_writer_aegis_active(&writer_aegis, &writer_verifier) {
+                                writer_cancel.cancel();
+                                break 'writer;
+                            }
                             if let Some(mp) = server_push_to_mqtt(
                                 next_push,
                                 &writer_subs,
@@ -411,33 +436,41 @@ where
                                 &writer_pkt_id,
                             ) && sink.feed(mp).await.is_err()
                             {
-                                break;
+                                break 'writer;
                             }
                         } else {
                             break;
                         }
                     }
                     if sink.flush::<(MqttPacket, MqttVersion)>().await.is_err() {
-                        break;
+                        break 'writer;
                     }
                 }
                 MqttOutbound::Push(Some(push)) => {
+                    if !is_writer_aegis_active(&writer_aegis, &writer_verifier) {
+                        writer_cancel.cancel();
+                        break 'writer;
+                    }
                     let mut fed = false;
                     if let Some(mp) =
                         server_push_to_mqtt(push, &writer_subs, &writer_ver, &writer_pkt_id)
                     {
                         if sink.feed(mp).await.is_err() {
-                            break;
+                            break 'writer;
                         }
                         fed = true;
                     }
                     for _ in 0..63 {
                         if let Some(next_direct) = out_rx.try_recv() {
                             if sink.feed(next_direct).await.is_err() {
-                                break;
+                                break 'writer;
                             }
                             fed = true;
                         } else if let Some(next_push) = push_rx.try_recv() {
+                            if !is_writer_aegis_active(&writer_aegis, &writer_verifier) {
+                                writer_cancel.cancel();
+                                break 'writer;
+                            }
                             if let Some(mp) = server_push_to_mqtt(
                                 next_push,
                                 &writer_subs,
@@ -445,7 +478,7 @@ where
                                 &writer_pkt_id,
                             ) {
                                 if sink.feed(mp).await.is_err() {
-                                    break;
+                                    break 'writer;
                                 }
                                 fed = true;
                             }
@@ -454,7 +487,7 @@ where
                         }
                     }
                     if fed && sink.flush::<(MqttPacket, MqttVersion)>().await.is_err() {
-                        break;
+                        break 'writer;
                     }
                 }
                 MqttOutbound::Direct(None) | MqttOutbound::Push(None) => {
@@ -466,6 +499,10 @@ where
                         pending = true;
                     }
                     while let Some(p) = push_rx.try_recv() {
+                        if !is_writer_aegis_active(&writer_aegis, &writer_verifier) {
+                            writer_cancel.cancel();
+                            break;
+                        }
                         if let Some(mp) =
                             server_push_to_mqtt(p, &writer_subs, &writer_ver, &writer_pkt_id)
                         {
@@ -478,7 +515,7 @@ where
                     if pending {
                         let _ = sink.flush::<(MqttPacket, MqttVersion)>().await;
                     }
-                    break;
+                    break 'writer;
                 }
             }
         }
@@ -489,8 +526,7 @@ where
     let mut session_registered = false;
     let mut authenticated_tenant = "default".to_string();
     let mut authenticated_roles = vec!["admin".to_string()];
-    let mut authenticated_aegis: Option<webergency_stack_core::security::auth::VerifiedAegisToken> =
-        None;
+    let mut authenticated_aegis: Option<VerifiedAegisToken> = None;
     let mut grace_ms = 0u64;
     let mut topic_aliases = TopicAliasTable::new(64);
     let mut known_queues: HashSet<String> = HashSet::new();
@@ -499,12 +535,19 @@ where
 
     // Pure inbound MQTT reader loop: drains ready buffered packets before flushing staged QoS 1 writes
     loop {
+        if conn_cancel.is_cancelled() {
+            break;
+        }
         let frame_res = if staged_mqtt_ops.len() < MAX_MQTT_IN_FLIGHT {
             match stream_rx.try_next() {
                 Ok(Some(item)) => Ok(item),
                 Ok(None) => {
                     flush_staged_mqtt_ops(&mut staged_mqtt_ops, &mqtt_op_tx);
-                    match stream_rx.next().await {
+                    let next_item = select! {
+                        _ = conn_cancel.cancelled() => None,
+                        res = stream_rx.next() => res,
+                    };
+                    match next_item {
                         Some(res) => res,
                         None => break,
                     }
@@ -513,7 +556,11 @@ where
             }
         } else {
             flush_staged_mqtt_ops(&mut staged_mqtt_ops, &mqtt_op_tx);
-            match stream_rx.next().await {
+            let next_item = select! {
+                _ = conn_cancel.cancelled() => None,
+                res = stream_rx.next() => res,
+            };
+            match next_item {
                 Some(res) => res,
                 None => break,
             }
@@ -573,6 +620,8 @@ where
                             authenticated_tenant = identity.tenant_id.clone();
                             authenticated_roles = identity.get_roles();
                             authenticated_aegis = identity.aegis.clone();
+                            *active_aegis.write().unwrap_or_else(|e| e.into_inner()) =
+                                authenticated_aegis.clone();
                         }
                         None => {
                             let ack = MqttPacket::ConnAck(MqttConnAck {

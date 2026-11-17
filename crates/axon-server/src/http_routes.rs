@@ -187,10 +187,12 @@ async fn auth_middleware(
 
     let configured_token = state.admin_token.as_deref();
 
-    let path = req.uri().path();
+    let norm_path = normalize_http_path(req.uri().path());
+    let path = norm_path.as_str();
     let method = req.method();
     let requires_explicit_auth = path.starts_with("/admin")
         || (path.starts_with("/api") && method != &Method::GET && method != &Method::OPTIONS);
+    let is_admin_drain = path == "/admin/drain";
 
     let caller = if let Some(ref tok) = provided_token {
         if let Some(expected) = configured_token
@@ -200,6 +202,17 @@ async fn auth_middleware(
                 tenant_id: header_tenant.unwrap_or_else(|| "*".to_string()),
                 roles: vec!["super_admin".to_string()],
             }
+        } else if !tok.starts_with("sk_")
+            && !tok.contains('.')
+            && (state
+                .auth_provider
+                .as_ref()
+                .is_some_and(|ap| ap.aegis_verifier().matches_prefix(tok))
+                || tok.starts_with("aegis_"))
+        {
+            return unauthorized_text(
+                "UNAUTHORIZED: Aegis tokens are not supported on HTTP routes",
+            );
         } else {
             let from_provider = state.auth_provider.as_ref().and_then(|ap| {
                 ap.authenticate_token(tok)
@@ -267,7 +280,7 @@ async fn auth_middleware(
         }
     };
 
-    if path == "/admin/drain" && !caller.is_super_admin() {
+    if is_admin_drain && !caller.is_super_admin() {
         return forbidden_text("FORBIDDEN: SuperAdmin permission required for node drain");
     }
 
@@ -277,6 +290,28 @@ async fn auth_middleware(
         resp.headers_mut().insert("Allow", allow_val);
     }
     resp
+}
+
+fn normalize_http_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().max(1));
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    if out.is_empty() {
+        out.push('/');
+    } else if out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
 }
 
 pub fn build_http_router(mut state: AxonHttpState) -> Router<()> {

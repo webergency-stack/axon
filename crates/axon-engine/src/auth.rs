@@ -153,10 +153,14 @@ pub fn identity_from_aegis(verified: VerifiedAegisToken) -> AuthIdentity {
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .unwrap_or_else(default_tenant_id);
-    let mut roles = match block0.get("roles") {
-        Some(ClaimValue::StringList(list)) => list.clone(),
-        Some(ClaimValue::String(single)) => vec![single.clone()],
-        _ => Vec::new(),
+    let mut roles = if block0.get("roles").is_some() {
+        match verified.claims().get("roles") {
+            Some(ClaimValue::StringList(list)) => list.clone(),
+            Some(ClaimValue::String(single)) => vec![single.clone()],
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
     };
     roles.retain(|r| !r.is_empty());
     let role = roles
@@ -286,5 +290,157 @@ mod hex {
             .iter()
             .map(|b| format!("{:02x}", b))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use webergency_stack_core::security::auth::{AegisBlock, AegisToken};
+    use webergency_stack_core::security::crypto::ed25519::Ed25519Keypair;
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+
+    #[test]
+    fn test_identity_from_aegis_block0_binding_and_child_role_attenuation() {
+        let kp = Ed25519Keypair::generate().unwrap();
+        let verifier = AegisVerifier::new();
+        verifier
+            .register_root_key_hex("root", &kp.public_key_hex())
+            .unwrap();
+        let exp = now_ms() + 60_000;
+
+        // 1. Block 0 defines sub, tenant, roles; child narrows roles -> narrowed roles honored,
+        //    and sub/tenant remain bound to Block 0.
+        let b0 = AegisBlock::builder()
+            .id("blk-0")
+            .claim("sub", ClaimValue::String("alice".into()))
+            .claim("tenant", ClaimValue::String("acme".into()))
+            .claim(
+                "roles",
+                ClaimValue::StringList(vec!["tenant_admin".into(), "reader".into()]),
+            )
+            .exp_ms(exp)
+            .build()
+            .unwrap();
+        let root_tok = AegisToken::create("root", &kp, b0).unwrap();
+
+        let widen_tenant = AegisBlock::builder()
+            .id("blk-widen-tenant")
+            .claim("tenant", ClaimValue::String("*".into()))
+            .build()
+            .unwrap();
+        assert!(root_tok.clone().narrow(widen_tenant).is_err());
+
+        let narrow_roles = AegisBlock::builder()
+            .id("blk-child-roles")
+            .claim("roles", ClaimValue::StringList(vec!["reader".into()]))
+            .build()
+            .unwrap();
+        let encoded = root_tok.narrow(narrow_roles).unwrap().encode().unwrap();
+        let verified = verifier.verify_at(&encoded, exp - 1_000).unwrap();
+        let id = identity_from_aegis(verified);
+        assert_eq!(id.subject, "alice");
+        assert_eq!(id.tenant_id, "acme");
+        assert_eq!(id.roles, vec!["reader".to_string()]);
+        assert_eq!(id.role, "reader");
+
+        // 2. When Block 0 omits roles/sub/tenant, a child block injecting them cannot elevate identity.
+        let bare_b0 = AegisBlock::builder()
+            .id("blk-bare-0")
+            .exp_ms(exp)
+            .build()
+            .unwrap();
+        let bare_root = AegisToken::create("root", &kp, bare_b0).unwrap();
+        let child_inject = AegisBlock::builder()
+            .id("blk-inject")
+            .claim("sub", ClaimValue::String("forged-sub".into()))
+            .claim("tenant", ClaimValue::String("other".into()))
+            .claim("roles", ClaimValue::StringList(vec!["super_admin".into()]))
+            .build()
+            .unwrap();
+        let injected_enc = bare_root.narrow(child_inject).unwrap().encode().unwrap();
+        let injected_verified = verifier.verify_at(&injected_enc, exp - 1_000).unwrap();
+        let injected_id = identity_from_aegis(injected_verified);
+        assert_eq!(injected_id.subject, "aegis");
+        assert_eq!(injected_id.tenant_id, "default");
+        assert!(injected_id.roles.is_empty());
+        assert_eq!(injected_id.role, "aegis");
+    }
+
+    #[test]
+    fn test_auth_provider_aegis_valid_expired_and_invalid_mapping() {
+        let kp = Ed25519Keypair::generate().unwrap();
+        let provider = AuthProvider::new();
+        provider
+            .register_aegis_root_key_hex("root", &kp.public_key_hex())
+            .unwrap();
+
+        let now = now_ms();
+        let valid_tok = AegisToken::create_with_options(
+            "aegis",
+            "root",
+            &kp,
+            AegisBlock::builder()
+                .id("blk-valid")
+                .claim("sub", ClaimValue::String("svc".into()))
+                .claim("tenant", ClaimValue::String("acme".into()))
+                .exp_ms(now + 120_000)
+                .build()
+                .unwrap(),
+            true,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+
+        let id = provider.authenticate_token(&valid_tok).unwrap();
+        assert_eq!(id.subject, "svc");
+        assert_eq!(id.tenant_id, "acme");
+        assert!(id.aegis.is_some());
+
+        // Expired well beyond clock skew
+        let expired_tok = AegisToken::create_with_options(
+            "aegis",
+            "root",
+            &kp,
+            AegisBlock::builder()
+                .id("blk-expired")
+                .claim("sub", ClaimValue::String("svc".into()))
+                .exp_ms(1_000)
+                .build()
+                .unwrap(),
+            true,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        assert_eq!(
+            provider.authenticate_token(&expired_tok),
+            Err(AuthError::TokenExpired)
+        );
+
+        // Tampered token maps to InvalidToken
+        let mut tampered = valid_tok.clone();
+        let replacement = if tampered.ends_with('a') { 'b' } else { 'a' };
+        tampered.pop();
+        tampered.push(replacement);
+        assert_eq!(
+            provider.authenticate_token(&tampered),
+            Err(AuthError::InvalidToken)
+        );
+
+        // Revoked token maps to InvalidToken
+        provider.revoke_aegis_token("blk-valid", Some(now + 120_000));
+        assert_eq!(
+            provider.authenticate_token(&valid_tok),
+            Err(AuthError::InvalidToken)
+        );
     }
 }

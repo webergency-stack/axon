@@ -28,12 +28,30 @@ fn current_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
+pub(crate) fn is_edge_aegis_active(
+    active_aegis: &std::sync::RwLock<Option<VerifiedAegisToken>>,
+    verifier: &webergency_stack_core::security::auth::AegisVerifier,
+) -> bool {
+    active_aegis
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_none_or(|tok| verifier.is_verified_token_active(tok, current_unix_ms()))
+}
+
+#[derive(Clone)]
+pub(crate) struct EdgeAegisIdentity {
+    pub(crate) token: VerifiedAegisToken,
+    pub(crate) tenant_id: String,
+    pub(crate) subject: String,
+}
+
 #[derive(Clone)]
 pub(crate) enum ClientAuthState {
     Unauthenticated,
     Anonymous,
     StaticToken(String),
-    Aegis(Box<VerifiedAegisToken>),
+    Aegis(Box<EdgeAegisIdentity>),
 }
 
 impl ClientAuthState {
@@ -47,6 +65,25 @@ impl ClientAuthState {
 
     pub(crate) fn is_authenticated(&self) -> bool {
         !matches!(self, Self::Unauthenticated)
+    }
+
+    pub(crate) fn active_aegis(&self) -> Option<&VerifiedAegisToken> {
+        match self {
+            Self::Aegis(id) => Some(&id.token),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn scoped_queue(&self, raw_queue: &str) -> String {
+        if let Self::Aegis(id) = self
+            && id.tenant_id != "*"
+            && id.tenant_id != "default"
+            && !raw_queue.contains('/')
+        {
+            format!("{}/{}", id.tenant_id, raw_queue)
+        } else {
+            raw_queue.to_string()
+        }
     }
 
     pub(crate) fn is_authorized(
@@ -69,8 +106,11 @@ impl ClientAuthState {
         match self {
             Self::Unauthenticated => false,
             Self::Anonymous | Self::StaticToken(_) => true,
-            Self::Aegis(tok) => {
-                if !verifier.is_verified_token_active(tok, current_unix_ms()) {
+            Self::Aegis(id) => {
+                if axon_engine::is_cross_tenant_aegis_queue(&id.tenant_id, queue) {
+                    return false;
+                }
+                if !verifier.is_verified_token_active(&id.token, current_unix_ms()) {
                     return false;
                 }
                 let Some(candidates) =
@@ -86,7 +126,7 @@ impl ClientAuthState {
                 let target_slice = &refs[..count];
                 actions
                     .iter()
-                    .any(|&action| tok.can_any(target_slice, action, None))
+                    .any(|&action| id.token.can_any(target_slice, action, None))
             }
         }
     }
@@ -98,7 +138,17 @@ pub(crate) fn authenticate_token_candidate(
 ) -> Result<ClientAuthState, String> {
     if !token.starts_with("sk_") && config.aegis_verifier.matches_prefix(token) {
         return match config.aegis_verifier.verify(token) {
-            Ok(verified) => Ok(ClientAuthState::Aegis(Box::new(verified))),
+            Ok(verified) => {
+                let id = axon_engine::identity_from_aegis(verified);
+                let token = id
+                    .aegis
+                    .ok_or_else(|| "Aegis verification failed: missing token".to_string())?;
+                Ok(ClientAuthState::Aegis(Box::new(EdgeAegisIdentity {
+                    token,
+                    tenant_id: id.tenant_id,
+                    subject: id.subject,
+                })))
+            }
             Err(e) => Err(format!("Aegis verification failed: {}", e)),
         };
     }
@@ -202,15 +252,28 @@ async fn handle_axon_binary<S: AsyncStream>(
     };
 
     let (tx, mut rx) = mpsc::channel::<AxonFrame>(1024);
-    let writer_cancel = cancel.clone();
+    let conn_cancel = CancellationToken::new();
+    let active_aegis: Arc<std::sync::RwLock<Option<VerifiedAegisToken>>> =
+        Arc::new(std::sync::RwLock::new(None));
+    let writer_cancel = conn_cancel.clone();
+    let writer_global_cancel = cancel.clone();
+    let writer_aegis = active_aegis.clone();
+    let writer_verifier = config.aegis_verifier.clone();
     let writer_handle = spawn(async move {
         loop {
             select! {
-                _ = writer_cancel.cancelled() => break,
+                _ = writer_global_cancel.cancelled() => break,
                 msg = rx.recv() => {
                     let Some(frame) = msg else {
                         break;
                     };
+                    if let AxonFrame::Standard(ref sf) = frame
+                        && sf.opcode == StandardOpcode::Deliver
+                        && !is_edge_aegis_active(&writer_aegis, &writer_verifier)
+                    {
+                        writer_cancel.cancel();
+                        break;
+                    }
                     if writer.send(frame).await.is_err() {
                         break;
                     }
@@ -224,6 +287,7 @@ async fn handle_axon_binary<S: AsyncStream>(
     loop {
         select! {
             _ = cancel.cancelled() => break,
+            _ = conn_cancel.cancelled() => break,
             incoming = reader.next() => {
                 let Some(Ok(frame)) = incoming else {
                     break;
@@ -232,6 +296,7 @@ async fn handle_axon_binary<S: AsyncStream>(
                     frame,
                     client_id,
                     &mut auth_state,
+                    &active_aegis,
                     &config,
                     &router,
                     &tx,
@@ -261,7 +326,13 @@ async fn handle_axon_websocket<S: AsyncStream>(
     let (tx, mut rx) = mpsc::channel::<AxonFrame>(1024);
     let (pong_tx, mut pong_rx) = mpsc::channel::<Vec<u8>>(16);
     let max_frame_size = config.max_frame_size;
-    let writer_cancel = cancel.clone();
+    let conn_cancel = CancellationToken::new();
+    let active_aegis: Arc<std::sync::RwLock<Option<VerifiedAegisToken>>> =
+        Arc::new(std::sync::RwLock::new(None));
+    let writer_cancel = conn_cancel.clone();
+    let writer_global_cancel = cancel.clone();
+    let writer_aegis = active_aegis.clone();
+    let writer_verifier = config.aegis_verifier.clone();
 
     let writer_handle = spawn(async move {
         enum WsOut {
@@ -274,13 +345,20 @@ async fn handle_axon_websocket<S: AsyncStream>(
 
         loop {
             let item = select! {
-                _ = writer_cancel.cancelled() => WsOut::Cancel,
+                _ = writer_global_cancel.cancelled() => WsOut::Cancel,
                 f = rx.recv() => WsOut::Frame(f),
                 p = pong_rx.recv() => WsOut::Pong(p),
             };
             match item {
                 WsOut::Cancel => break,
                 WsOut::Frame(Some(frame)) => {
+                    if let AxonFrame::Standard(ref sf) = frame
+                        && sf.opcode == StandardOpcode::Deliver
+                        && !is_edge_aegis_active(&writer_aegis, &writer_verifier)
+                    {
+                        writer_cancel.cancel();
+                        break;
+                    }
                     encode_buf.clear();
                     if encode_codec.encode(frame, &mut encode_buf).is_ok()
                         && ws_sink
@@ -308,6 +386,7 @@ async fn handle_axon_websocket<S: AsyncStream>(
     loop {
         select! {
             _ = cancel.cancelled() => break,
+            _ = conn_cancel.cancelled() => break,
             inbound = ws_source.next() => {
                 match inbound {
                     Some(Ok(WsMessage::Binary(bin))) => {
@@ -320,6 +399,7 @@ async fn handle_axon_websocket<S: AsyncStream>(
                                         frame,
                                         client_id,
                                         &mut auth_state,
+                                        &active_aegis,
                                         &config,
                                         &router,
                                         &tx,
@@ -367,6 +447,7 @@ fn process_axon_frame(
     frame: AxonFrame,
     client_id: u64,
     auth_state: &mut ClientAuthState,
+    active_aegis: &std::sync::RwLock<Option<VerifiedAegisToken>>,
     config: &EdgeConfig,
     router: &EdgeRouter,
     tx: &mpsc::Sender<AxonFrame>,
@@ -396,28 +477,49 @@ fn process_axon_frame(
                     true
                 }
                 StandardOpcode::Auth => {
-                    let tok = extract_auth_token(&sf.payload);
+                    let (tok, client_tenant, client_subject) =
+                        extract_auth_credentials(&sf.payload);
                     match authenticate_token_candidate(&tok, config) {
                         Ok(state) => {
-                            let (subject, exp_ms) = match &state {
-                                ClientAuthState::Aegis(v) => (
-                                    Some(
-                                        v.block0_claims()
-                                            .get("sub")
-                                            .and_then(|c| c.as_str())
-                                            .unwrap_or("aegis")
-                                            .to_string(),
-                                    ),
-                                    v.expires_at_ms(),
+                            if let ClientAuthState::Aegis(ref id) = state {
+                                if let Some(ref req_t) = client_tenant
+                                    && req_t != &id.tenant_id
+                                {
+                                    send_error(
+                                        tx,
+                                        corr,
+                                        "Authentication failed: Aegis token tenant mismatch",
+                                    );
+                                    return false;
+                                }
+                                if let Some(ref req_sub) = client_subject
+                                    && req_sub != &id.subject
+                                {
+                                    send_error(
+                                        tx,
+                                        corr,
+                                        "Authentication failed: Aegis token subject mismatch",
+                                    );
+                                    return false;
+                                }
+                            }
+                            let (subject, tenant_id, exp_ms) = match &state {
+                                ClientAuthState::Aegis(id) => (
+                                    Some(id.subject.clone()),
+                                    Some(id.tenant_id.clone()),
+                                    id.token.expires_at_ms(),
                                 ),
-                                ClientAuthState::StaticToken(s) => (Some(s.clone()), None),
-                                _ => (None, None),
+                                ClientAuthState::StaticToken(s) => (Some(s.clone()), None, None),
+                                _ => (None, None, None),
                             };
                             *auth_state = state;
+                            *active_aegis.write().unwrap_or_else(|e| e.into_inner()) =
+                                auth_state.active_aegis().cloned();
                             let payload = json::to_vec(&json::json!({
                                 "status": "ok",
                                 "edge_id": config.edge_id,
                                 "subject": subject,
+                                "tenant_id": tenant_id,
                                 "expires_at_ms": exp_ms,
                             }))
                             .unwrap_or_default();
@@ -443,23 +545,25 @@ fn process_axon_frame(
                         send_error(tx, corr, "Invalid SUBSCRIBE payload");
                         return true;
                     };
+                    let scoped_q = auth_state.scoped_queue(&queue);
+                    let payload = rewrite_payload_queue(&sf.payload, &queue, &scoped_q);
                     let pat_opt = (!pattern.is_empty()).then_some(pattern.as_str());
                     if !auth_state.is_authorized(
                         &config.aegis_verifier,
                         "subscribe",
-                        &queue,
+                        &scoped_q,
                         pat_opt,
                     ) {
                         send_error(tx, corr, "Unauthorized: subscribe denied by Aegis policy");
                         return true;
                     }
                     if pattern.is_empty() {
-                        router.register_work_consumer(client_id, queue, tx.clone());
+                        router.register_work_consumer(client_id, scoped_q, tx.clone());
                         if router.is_uplink_connected()
                             && router.proxy_request(
                                 StandardOpcode::Subscribe,
                                 sf.flags,
-                                sf.payload,
+                                payload,
                                 tx.clone(),
                                 corr,
                             )
@@ -472,7 +576,7 @@ fn process_axon_frame(
                             Bytes::from_static(br#"{"status":"subscribed"}"#),
                         )));
                     } else {
-                        router.register_subscription(client_id, queue, pattern, tx.clone());
+                        router.register_subscription(client_id, scoped_q, pattern, tx.clone());
                         let _ = tx.try_send(AxonFrame::Standard(StandardFrame::new(
                             StandardOpcode::SubAck,
                             corr,
@@ -490,11 +594,13 @@ fn process_axon_frame(
                         send_error(tx, corr, "Invalid PUBLISH payload");
                         return true;
                     };
+                    let scoped_q = auth_state.scoped_queue(&queue);
+                    let payload = rewrite_payload_queue(&sf.payload, &queue, &scoped_q);
                     let topic_opt = (!topic.is_empty()).then_some(topic.as_str());
                     if !auth_state.is_authorized(
                         &config.aegis_verifier,
                         "publish",
-                        &queue,
+                        &scoped_q,
                         topic_opt,
                     ) {
                         send_error(tx, corr, "Unauthorized: publish denied by Aegis policy");
@@ -502,13 +608,13 @@ fn process_axon_frame(
                     }
 
                     let wants_upstream_ack =
-                        sf.flags.ack_quorum || sf.flags.batch || sf.payload.starts_with(b"{");
+                        sf.flags.ack_quorum || sf.flags.batch || payload.starts_with(b"{");
                     if wants_upstream_ack
                         && router.is_uplink_connected()
                         && router.proxy_request(
                             StandardOpcode::Publish,
                             sf.flags,
-                            sf.payload.clone(),
+                            payload.clone(),
                             tx.clone(),
                             corr,
                         )
@@ -516,7 +622,7 @@ fn process_axon_frame(
                         return true;
                     }
 
-                    router.forward_publish(sf.flags, sf.payload);
+                    router.forward_publish(sf.flags, payload);
                     let ack = StandardFrame::new(
                         StandardOpcode::PubAck,
                         corr,
@@ -541,17 +647,19 @@ fn process_axon_frame(
                         send_error(tx, corr, "Invalid stateful request payload");
                         return true;
                     };
+                    let scoped_q = auth_state.scoped_queue(&queue);
+                    let payload = rewrite_payload_queue(&sf.payload, &queue, &scoped_q);
                     let allowed = auth_state.is_authorized_any_action(
                         &config.aegis_verifier,
                         &["ack", "subscribe"],
-                        &queue,
+                        &scoped_q,
                         None,
                     );
                     if !allowed {
                         send_error(tx, corr, "Unauthorized: acknowledge denied by Aegis policy");
                         return true;
                     }
-                    if !router.proxy_request(sf.opcode, sf.flags, sf.payload, tx.clone(), corr) {
+                    if !router.proxy_request(sf.opcode, sf.flags, payload, tx.clone(), corr) {
                         send_error(tx, corr, "Upstream unavailable");
                     }
                     true
@@ -565,21 +673,23 @@ fn process_axon_frame(
                         send_error(tx, corr, "Invalid FETCH_OFFSET payload");
                         return true;
                     };
+                    let scoped_q = auth_state.scoped_queue(&queue);
+                    let payload = rewrite_payload_queue(&sf.payload, &queue, &scoped_q);
                     let allowed = auth_state.is_authorized_any_action(
                         &config.aegis_verifier,
-                        &["subscribe", "read"],
-                        &queue,
+                        &["subscribe", "state:read"],
+                        &scoped_q,
                         None,
                     );
                     if !allowed {
                         send_error(
                             tx,
                             corr,
-                            "Unauthorized: read/subscribe denied by Aegis policy",
+                            "Unauthorized: state:read/subscribe denied by Aegis policy",
                         );
                         return true;
                     }
-                    if !router.proxy_request(sf.opcode, sf.flags, sf.payload, tx.clone(), corr) {
+                    if !router.proxy_request(sf.opcode, sf.flags, payload, tx.clone(), corr) {
                         send_error(tx, corr, "Upstream unavailable");
                     }
                     true
@@ -637,14 +747,61 @@ async fn handle_http_probe<S: AsyncWriteStream>(
     let _ = stream.flush().await;
 }
 
-fn extract_auth_token(payload: &[u8]) -> String {
+fn extract_auth_credentials(payload: &[u8]) -> (String, Option<String>, Option<String>) {
     if payload.starts_with(b"{")
         && let Ok(val) = json::from_slice::<json::Value>(payload)
         && let Some(token) = val["token"].as_str()
     {
-        return token.trim().to_string();
+        let tenant = val["tenant"]
+            .as_str()
+            .or_else(|| val["tenant_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let subject = val["subject"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        return (token.trim().to_string(), tenant, subject);
     }
-    String::from_utf8_lossy(payload).trim().to_string()
+    (
+        String::from_utf8_lossy(payload).trim().to_string(),
+        None,
+        None,
+    )
+}
+
+fn rewrite_payload_queue(payload: &Bytes, raw_queue: &str, scoped_queue: &str) -> Bytes {
+    if raw_queue == scoped_queue {
+        return payload.clone();
+    }
+    if payload.starts_with(b"{")
+        && let Ok(json::Value::Object(mut map)) = json::from_slice::<json::Value>(payload)
+    {
+        map.insert(
+            "queue".to_string(),
+            json::Value::String(scoped_queue.to_string()),
+        );
+        if let Ok(encoded) = json::to_vec(&json::Value::Object(map)) {
+            return Bytes::from(encoded);
+        }
+    }
+    if payload.len() >= 2 {
+        let q_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+        if payload.len() >= 2 + q_len
+            && &payload[2..2 + q_len] == raw_queue.as_bytes()
+            && let Ok(new_len) = u16::try_from(scoped_queue.len())
+        {
+            let rest = &payload[2 + q_len..];
+            let mut out = BytesMut::with_capacity(2 + scoped_queue.len() + rest.len());
+            out.extend_from_slice(&new_len.to_be_bytes());
+            out.extend_from_slice(scoped_queue.as_bytes());
+            out.extend_from_slice(rest);
+            return out.freeze();
+        }
+    }
+    payload.clone()
 }
 
 fn parse_subscribe_payload(payload: &[u8]) -> Option<(String, String)> {
@@ -678,7 +835,16 @@ fn parse_publish_target(payload: &[u8]) -> Option<(String, String)> {
         && let Ok(val) = json::from_slice::<json::Value>(payload)
         && let Some(queue) = val["queue"].as_str()
     {
-        let topic = val["topic"].as_str().unwrap_or_default().to_string();
+        let is_work_or_stream = !val["job_id"].is_null()
+            || !val["priority"].is_null()
+            || !val["deliver_at_ms"].is_null()
+            || !val["repeat_every_ms"].is_null()
+            || !val["partition"].is_null();
+        let topic = if is_work_or_stream {
+            String::new()
+        } else {
+            val["topic"].as_str().unwrap_or_default().to_string()
+        };
         return Some((queue.to_string(), topic));
     }
 

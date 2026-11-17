@@ -72,7 +72,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     } else {
         EdgeConfig::default()
     };
-    config.apply_env_overrides();
+    config.try_apply_env_overrides()?;
 
     let edge = AxonEdge::start(config).await?;
 

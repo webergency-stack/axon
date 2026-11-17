@@ -234,7 +234,7 @@ pub fn permission_to_aegis_action(perm: Permission) -> &'static str {
         Permission::UserManage => "user:manage",
         Permission::TenantAdmin => "tenant:admin",
         Permission::SuperRead => "super:read",
-        Permission::Admin => "*",
+        Permission::Admin => "super:admin",
     }
 }
 
@@ -277,6 +277,24 @@ pub fn normalize_mqtt_filter_to_aegis(filter: &str) -> Option<String> {
     normalize_mqtt_filter_cow(filter).map(Cow::into_owned)
 }
 
+/// Returns true if an Aegis queue target crosses tenant boundaries for `tenant_id`.
+pub fn is_cross_tenant_aegis_queue(tenant_id: &str, queue: &str) -> bool {
+    let raw = queue.strip_prefix("queue:").unwrap_or(queue);
+    if tenant_id == "*" || raw == "*" {
+        return false;
+    }
+    if tenant_id == "default" {
+        if let Some((prefix, _)) = raw.split_once('/') {
+            return prefix != "default";
+        }
+        return false;
+    }
+    match raw.split_once('/') {
+        Some((prefix, rest)) => prefix != tenant_id || rest.is_empty(),
+        None => true,
+    }
+}
+
 /// Builds canonical Aegis resource candidate names (`topic:`/`queue:`) for a queue and optional topic.
 pub fn build_aegis_resource_candidates(queue: &str, topic: Option<&str>) -> Option<Vec<String>> {
     if let Some(t) = topic.filter(|s| !s.is_empty()) {
@@ -287,15 +305,11 @@ pub fn build_aegis_resource_candidates(queue: &str, topic: Option<&str>) -> Opti
         Some(vec![
             format!("topic:{}/{}", norm_q, norm_t),
             format!("topic:{}", norm_t),
-            format!("queue:{}", norm_q),
         ])
     } else {
         let raw_queue = queue.strip_prefix("queue:").unwrap_or(queue);
         let norm_q = normalize_mqtt_filter_cow(raw_queue)?;
-        Some(vec![
-            format!("queue:{}", norm_q),
-            format!("topic:{}", norm_q),
-        ])
+        Some(vec![format!("queue:{}", norm_q)])
     }
 }
 
@@ -652,6 +666,56 @@ impl AclEngine {
         None
     }
 
+    fn is_target_identity_allowed(
+        target_role: &str,
+        target_perms: &[String],
+        allow_tenant_admin: bool,
+    ) -> bool {
+        // Cannot grant super_admin or super_reader
+        let lower_role = target_role.trim().to_ascii_lowercase();
+        if matches!(
+            lower_role.as_str(),
+            "admin"
+                | "super_admin"
+                | "super-admin"
+                | "super:admin"
+                | "superadmin"
+                | "super_reader"
+                | "super-reader"
+                | "super_read"
+                | "super-read"
+                | "super:read"
+                | "superread"
+        ) {
+            return false;
+        }
+
+        for p in target_perms {
+            if let Some(parsed) = Permission::from_str_name(p)
+                && matches!(parsed, Permission::Admin | Permission::SuperRead)
+            {
+                return false;
+            }
+        }
+
+        // A user_manager who is not tenant_admin cannot grant tenant_admin
+        if !allow_tenant_admin {
+            if matches!(
+                lower_role.as_str(),
+                "tenant_admin" | "tenant-admin" | "tenant:admin" | "tenantadmin"
+            ) {
+                return false;
+            }
+            for p in target_perms {
+                if Permission::from_str_name(p) == Some(Permission::TenantAdmin) {
+                    return false;
+                }
+            }
+        }
+
+        true
+    }
+
     /// Privilege-escalation guard for creating/updating/deleting users, API keys, and ACLs.
     pub fn can_manage_identity(
         &self,
@@ -683,51 +747,90 @@ impl AclEngine {
             return false;
         }
 
-        // Cannot grant super_admin or super_reader
-        let lower_role = target_role.trim().to_ascii_lowercase();
-        if matches!(
-            lower_role.as_str(),
-            "admin"
-                | "super_admin"
-                | "super-admin"
-                | "super:admin"
-                | "superadmin"
-                | "super_reader"
-                | "super-reader"
-                | "super_read"
-                | "super-read"
-                | "super:read"
-                | "superread"
-        ) {
-            return false;
-        }
+        let is_tenant_admin =
+            self.is_authorized_tenant(caller_tenant, caller_roles, Permission::TenantAdmin, "*");
+        Self::is_target_identity_allowed(target_role, target_perms, is_tenant_admin)
+    }
 
-        for p in target_perms {
-            if let Some(parsed) = Permission::from_str_name(p)
-                && matches!(parsed, Permission::Admin | Permission::SuperRead)
+    /// Privilege-escalation guard for identity/ACL mutations when an Aegis token may be active.
+    #[allow(clippy::too_many_arguments)]
+    pub fn can_manage_identity_with_aegis(
+        &self,
+        caller_tenant: &str,
+        caller_roles: &[String],
+        aegis: Option<&VerifiedAegisToken>,
+        target_tenant: &str,
+        target_role: &str,
+        target_perms: &[String],
+        require_tenant_admin: bool,
+        now_ms: u64,
+    ) -> bool {
+        let Some(tok) = aegis else {
+            if Self::has_super_admin_role(caller_roles) {
+                return true;
+            }
+            if require_tenant_admin
+                && !self.is_authorized_tenant(
+                    caller_tenant,
+                    caller_roles,
+                    Permission::TenantAdmin,
+                    "*",
+                )
             {
                 return false;
             }
+            return self.can_manage_identity(
+                caller_tenant,
+                caller_roles,
+                target_tenant,
+                target_role,
+                target_perms,
+            );
+        };
+
+        if caller_tenant == "*"
+            && self.authorize_with_aegis(
+                caller_tenant,
+                caller_roles,
+                Some(tok),
+                Permission::Admin,
+                "*",
+                None,
+                now_ms,
+            )
+        {
+            return true;
         }
 
-        // A user_manager who is not tenant_admin cannot grant tenant_admin
-        let is_tenant_admin =
-            self.is_authorized_tenant(caller_tenant, caller_roles, Permission::TenantAdmin, "*");
-        if !is_tenant_admin {
-            if matches!(
-                lower_role.as_str(),
-                "tenant_admin" | "tenant-admin" | "tenant:admin" | "tenantadmin"
-            ) {
-                return false;
-            }
-            for p in target_perms {
-                if Permission::from_str_name(p) == Some(Permission::TenantAdmin) {
-                    return false;
-                }
-            }
+        if target_tenant == "*" || (caller_tenant != "*" && target_tenant != caller_tenant) {
+            return false;
         }
 
-        true
+        let has_tenant_admin = self.authorize_with_aegis(
+            caller_tenant,
+            caller_roles,
+            Some(tok),
+            Permission::TenantAdmin,
+            "*",
+            None,
+            now_ms,
+        );
+        let allowed = has_tenant_admin
+            || (!require_tenant_admin
+                && self.authorize_with_aegis(
+                    caller_tenant,
+                    caller_roles,
+                    Some(tok),
+                    Permission::UserManage,
+                    "*",
+                    None,
+                    now_ms,
+                ));
+        if !allowed {
+            return false;
+        }
+
+        Self::is_target_identity_allowed(target_role, target_perms, has_tenant_admin)
     }
 
     pub fn has_super_admin_role(roles: &[String]) -> bool {
@@ -774,6 +877,7 @@ impl AclEngine {
         }
     }
 
+    #[allow(dead_code)]
     fn is_cross_tenant_target(&self, tenant_id: &str, target: &str) -> bool {
         if tenant_id != "*"
             && let Some((target_tenant, _)) = target.split_once('/')
@@ -827,7 +931,7 @@ impl AclEngine {
             return perms.iter().any(|&p| check_tenant(p));
         };
 
-        if self.is_cross_tenant_target(tenant_id, queue) {
+        if is_cross_tenant_aegis_queue(tenant_id, queue) {
             return false;
         }
         if !self.aegis_verifier.is_verified_token_active(tok, now_ms) {
@@ -852,6 +956,9 @@ impl AclEngine {
 
         let inline_rules = tok.has_inline_block0_rules();
         for &perm in perms {
+            if perm == Permission::Admin && tenant_id != "*" {
+                continue;
+            }
             let action = permission_to_aegis_action(perm);
             if inline_rules {
                 if tok.can_any(target_slice, action, None) {
@@ -1051,5 +1158,345 @@ impl FromJson for AclSnapshot {
             users: val.get_or_default("users"),
             acl_epoch: val.get_as("acl_epoch")?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use webergency_stack_core::security::auth::{AegisBlock, AegisToken, ClaimValue};
+    use webergency_stack_core::security::crypto::ed25519::Ed25519Keypair;
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+
+    fn sign_and_verify(
+        verifier: &AegisVerifier,
+        kp: &Ed25519Keypair,
+        block: AegisBlock,
+        now: u64,
+    ) -> VerifiedAegisToken {
+        let tok = AegisToken::create("root", kp, block)
+            .unwrap()
+            .seal()
+            .unwrap()
+            .encode()
+            .unwrap();
+        verifier.verify_at(&tok, now).unwrap()
+    }
+
+    #[test]
+    fn test_normalize_mqtt_and_strict_topic_queue_candidates() {
+        assert_eq!(normalize_mqtt_filter_to_aegis(""), None);
+        assert_eq!(normalize_mqtt_filter_to_aegis("a//b"), None);
+        assert_eq!(normalize_mqtt_filter_to_aegis("/a"), None);
+        assert_eq!(normalize_mqtt_filter_to_aegis("a/#/b"), None);
+        assert_eq!(normalize_mqtt_filter_to_aegis("a+"), None);
+        assert_eq!(
+            normalize_mqtt_filter_to_aegis("sensors/+/temp/#").as_deref(),
+            Some("sensors/*/temp/**")
+        );
+
+        assert_eq!(
+            build_aegis_resource_candidates("acme/events", Some("user/+/alert/#")).unwrap(),
+            vec![
+                "topic:acme/events/user/*/alert/**".to_string(),
+                "topic:user/*/alert/**".to_string(),
+            ]
+        );
+        assert_eq!(
+            build_aegis_resource_candidates("acme/jobs", None).unwrap(),
+            vec!["queue:acme/jobs".to_string()]
+        );
+        assert_eq!(
+            build_aegis_resource_candidates("acme/jobs", Some("")).unwrap(),
+            vec!["queue:acme/jobs".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_is_cross_tenant_aegis_queue() {
+        assert!(!is_cross_tenant_aegis_queue("*", "acme/jobs"));
+        assert!(!is_cross_tenant_aegis_queue("acme", "*"));
+        assert!(!is_cross_tenant_aegis_queue("acme", "acme/jobs"));
+        assert!(!is_cross_tenant_aegis_queue("acme", "queue:acme/jobs"));
+        assert!(is_cross_tenant_aegis_queue("acme", "jobs"));
+        assert!(is_cross_tenant_aegis_queue("acme", "default/jobs"));
+        assert!(is_cross_tenant_aegis_queue("acme", "other/jobs"));
+        assert!(is_cross_tenant_aegis_queue("acme", "acme/"));
+
+        assert!(!is_cross_tenant_aegis_queue("default", "jobs"));
+        assert!(!is_cross_tenant_aegis_queue("default", "default/jobs"));
+        assert!(is_cross_tenant_aegis_queue("default", "acme/jobs"));
+    }
+
+    #[test]
+    fn test_authorize_any_with_aegis_inline_base_rule_and_admin_guard() {
+        let kp = Ed25519Keypair::generate().unwrap();
+        let now = now_ms();
+        let mut acls = AclEngine::new();
+        acls.add_rule(AclRule::new_tenant(
+            "acme",
+            "worker",
+            vec![Permission::Publish, Permission::Consume],
+            "acme/**",
+        ));
+        acls.aegis_verifier()
+            .register_root_key_hex("root", &kp.public_key_hex())
+            .unwrap();
+
+        // Non-inline token relies on base RBAC rule narrowed to queue:acme/jobs.
+        let root_no_rules = AegisToken::create(
+            "root",
+            &kp,
+            AegisBlock::builder()
+                .id("blk-base")
+                .claim("sub", ClaimValue::String("w1".into()))
+                .claim("tenant", ClaimValue::String("acme".into()))
+                .claim("roles", ClaimValue::StringList(vec!["worker".into()]))
+                .exp_ms(now + 60_000)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        let child_q = AegisBlock::builder()
+            .id("blk-child")
+            .allow("axon", "queue:acme/jobs", ["publish"])
+            .build()
+            .unwrap();
+        let narrowed = acls
+            .aegis_verifier()
+            .verify_at(
+                &root_no_rules
+                    .narrow(child_q)
+                    .unwrap()
+                    .seal()
+                    .unwrap()
+                    .encode()
+                    .unwrap(),
+                now,
+            )
+            .unwrap();
+        assert!(acls.authorize_with_aegis(
+            "acme",
+            &["worker".into()],
+            Some(&narrowed),
+            Permission::Publish,
+            "acme/jobs",
+            None,
+            now,
+        ));
+        assert!(!acls.authorize_with_aegis(
+            "acme",
+            &["worker".into()],
+            Some(&narrowed),
+            Permission::Consume,
+            "acme/jobs",
+            None,
+            now,
+        ));
+        assert!(!acls.authorize_with_aegis(
+            "acme",
+            &["worker".into()],
+            Some(&narrowed),
+            Permission::Publish,
+            "other/jobs",
+            None,
+            now,
+        ));
+
+        // Permission::Admin maps to "super:admin" and is blocked when tenant_id != "*".
+        assert_eq!(permission_to_aegis_action(Permission::Admin), "super:admin");
+        let tenant_star = sign_and_verify(
+            acls.aegis_verifier(),
+            &kp,
+            AegisBlock::builder()
+                .id("blk-tenant-admin")
+                .claim("tenant", ClaimValue::String("acme".into()))
+                .exp_ms(now + 60_000)
+                .allow("axon", "**", ["*"])
+                .build()
+                .unwrap(),
+            now,
+        );
+        assert!(!acls.authorize_with_aegis(
+            "acme",
+            &[],
+            Some(&tenant_star),
+            Permission::Admin,
+            "*",
+            None,
+            now,
+        ));
+
+        let global_super = sign_and_verify(
+            acls.aegis_verifier(),
+            &kp,
+            AegisBlock::builder()
+                .id("blk-global-super")
+                .claim("tenant", ClaimValue::String("*".into()))
+                .exp_ms(now + 60_000)
+                .allow("axon", "**", ["super:admin"])
+                .build()
+                .unwrap(),
+            now,
+        );
+        assert!(acls.authorize_with_aegis(
+            "*",
+            &[],
+            Some(&global_super),
+            Permission::Admin,
+            "*",
+            None,
+            now,
+        ));
+    }
+
+    #[test]
+    fn test_can_manage_identity_with_aegis_containment() {
+        let kp = Ed25519Keypair::generate().unwrap();
+        let now = now_ms();
+        let acls = AclEngine::new();
+        acls.aegis_verifier()
+            .register_root_key_hex("root", &kp.public_key_hex())
+            .unwrap();
+
+        // Attenuated user:manage token carrying Block 0 super_admin role cannot escalate
+        let user_mgr = sign_and_verify(
+            acls.aegis_verifier(),
+            &kp,
+            AegisBlock::builder()
+                .id("blk-um")
+                .claim("tenant", ClaimValue::String("acme".into()))
+                .claim("roles", ClaimValue::StringList(vec!["super_admin".into()]))
+                .exp_ms(now + 60_000)
+                .allow("axon", "**", ["user:manage"])
+                .build()
+                .unwrap(),
+            now,
+        );
+        assert!(!acls.can_manage_identity_with_aegis(
+            "acme",
+            &["super_admin".into()],
+            Some(&user_mgr),
+            "acme",
+            "super_admin",
+            &[],
+            false,
+            now,
+        ));
+        assert!(!acls.can_manage_identity_with_aegis(
+            "acme",
+            &["super_admin".into()],
+            Some(&user_mgr),
+            "acme",
+            "tenant_admin",
+            &[],
+            false,
+            now,
+        ));
+        assert!(!acls.can_manage_identity_with_aegis(
+            "acme",
+            &["super_admin".into()],
+            Some(&user_mgr),
+            "acme",
+            "worker",
+            &[],
+            true,
+            now,
+        ));
+        assert!(acls.can_manage_identity_with_aegis(
+            "acme",
+            &["super_admin".into()],
+            Some(&user_mgr),
+            "acme",
+            "worker",
+            &["Publish".into()],
+            false,
+            now,
+        ));
+
+        // Roleless inline-rule tenant:admin token works within own tenant
+        let roleless_ta = sign_and_verify(
+            acls.aegis_verifier(),
+            &kp,
+            AegisBlock::builder()
+                .id("blk-ta")
+                .claim("tenant", ClaimValue::String("acme".into()))
+                .exp_ms(now + 60_000)
+                .allow("axon", "**", ["tenant:admin"])
+                .build()
+                .unwrap(),
+            now,
+        );
+        assert!(acls.can_manage_identity_with_aegis(
+            "acme",
+            &[],
+            Some(&roleless_ta),
+            "acme",
+            "tenant_admin",
+            &[],
+            true,
+            now,
+        ));
+        assert!(!acls.can_manage_identity_with_aegis(
+            "acme",
+            &[],
+            Some(&roleless_ta),
+            "other",
+            "worker",
+            &[],
+            false,
+            now,
+        ));
+
+        // Wildcard tenant:admin Aegis operator can manage specific tenant "acme", not "*" or super_admin
+        let wildcard_ta = sign_and_verify(
+            acls.aegis_verifier(),
+            &kp,
+            AegisBlock::builder()
+                .id("blk-wta")
+                .claim("tenant", ClaimValue::String("*".into()))
+                .exp_ms(now + 60_000)
+                .allow("axon", "**", ["tenant:admin"])
+                .build()
+                .unwrap(),
+            now,
+        );
+        assert!(acls.can_manage_identity_with_aegis(
+            "*",
+            &[],
+            Some(&wildcard_ta),
+            "acme",
+            "worker",
+            &[],
+            true,
+            now,
+        ));
+        assert!(!acls.can_manage_identity_with_aegis(
+            "*",
+            &[],
+            Some(&wildcard_ta),
+            "*",
+            "worker",
+            &[],
+            false,
+            now,
+        ));
+        assert!(!acls.can_manage_identity_with_aegis(
+            "*",
+            &[],
+            Some(&wildcard_ta),
+            "acme",
+            "super_admin",
+            &[],
+            false,
+            now,
+        ));
     }
 }

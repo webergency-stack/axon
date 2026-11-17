@@ -93,7 +93,27 @@ impl AxonServer {
         }
 
         // 1. Auth Provider setup
+        let custom_aegis_prefix = std::env::var("AXON_AEGIS_PREFIX")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                config
+                    .auth
+                    .providers
+                    .iter()
+                    .find(|p| p.provider_type == "aegis")
+                    .and_then(|p| p.algorithm.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ed25519"))
+                    .map(str::to_string)
+            });
         let mut auth_provider = AuthProvider::new();
+        if let Some(ref prefix) = custom_aegis_prefix {
+            let verifier =
+                webergency_stack_core::security::auth::AegisVerifier::for_prefix(prefix.clone())
+                    .map_err(|e| format!("Invalid Aegis prefix '{}': {}", prefix, e))?;
+            auth_provider = auth_provider.with_aegis_verifier(Arc::new(verifier));
+        }
         for p in &config.auth.providers {
             if p.provider_type == "api_token" {
                 if let Some(ref tokens) = p.tokens {

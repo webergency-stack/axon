@@ -3665,10 +3665,14 @@ fn test_http_routes_reject_aegis_bearer_tokens() {
         sleep(Duration::from_millis(80)).await;
 
         let root_kp = Ed25519Keypair::generate().unwrap();
-        let auth_provider = AuthProvider::new();
+        let mut auth_provider = AuthProvider::new();
         auth_provider
             .register_aegis_root_key_hex("root", &root_kp.public_key_hex())
             .unwrap();
+        auth_provider.add_static_token(
+            "tenant-op-tok",
+            axon_engine::AuthIdentity::new_tenant("acme", "op", vec!["tenant_admin".into()]),
+        );
         let aegis_tok = AegisToken::create_with_options(
             "aegis",
             "root",
@@ -3706,6 +3710,29 @@ fn test_http_routes_reject_aegis_bearer_tokens() {
             body.contains("Aegis tokens are not supported on HTTP routes"),
             "unexpected 401 body: {body}"
         );
+
+        // Path normalization must prevent //admin/drain from bypassing auth or SuperAdmin checks
+        let unauth_drain = Request::new(Method::POST, Uri::new("//admin/drain"))
+            .with_connect_info("10.0.0.8:5000".parse::<SocketAddr>().unwrap());
+        let unauth_resp = router.dispatch(unauth_drain).await;
+        assert_eq!(unauth_resp.status, StatusCode::UNAUTHORIZED);
+
+        let mut non_super_drain = Request::new(Method::POST, Uri::new("//admin/drain"))
+            .with_connect_info("10.0.0.8:5000".parse::<SocketAddr>().unwrap());
+        non_super_drain
+            .headers_mut()
+            .insert("Authorization", HeaderValue::new("Bearer tenant-op-tok"));
+        let non_super_resp = router.dispatch(non_super_drain).await;
+        assert_eq!(non_super_resp.status, StatusCode::FORBIDDEN);
+
+        let mut aegis_drain = Request::new(Method::POST, Uri::new("//admin/drain"))
+            .with_connect_info("10.0.0.8:5000".parse::<SocketAddr>().unwrap());
+        aegis_drain.headers_mut().insert(
+            "Authorization",
+            HeaderValue::new(&format!("Bearer {aegis_tok}")),
+        );
+        let aegis_drain_resp = router.dispatch(aegis_drain).await;
+        assert_eq!(aegis_drain_resp.status, StatusCode::UNAUTHORIZED);
 
         server.shutdown().await;
     });
@@ -4779,6 +4806,355 @@ fn test_tier4_competing_consumers_single_pass_push_pipelined_batch_ack_and_class
         drop(survivor_w2);
         drop(publisher);
         drop(ram_pub);
+        drop(admin);
+        server.shutdown().await;
+    });
+}
+
+#[test]
+fn test_aegis_server_auth_binding_topic_queue_separation_and_admin_containment() {
+    Runtime::new().unwrap().block_on(async {
+        use webergency_stack_core::security::Ed25519Keypair;
+        use webergency_stack_core::security::auth::{AegisBlock, AegisToken, ClaimValue};
+
+        let root_kp = Ed25519Keypair::generate().unwrap();
+        let tmp = TempDir::new();
+        let config = ServerConfig {
+            node_id: 931,
+            data_dir: tmp.path().to_str().unwrap().into(),
+            cluster: ClusterConfig {
+                secret: "test-cluster-secret-32-bytes-long".into(),
+                peers: vec![],
+                listen_addr: "127.0.0.1:0".into(),
+                shards: 360,
+            },
+            connectors: ConnectorsConfig {
+                high_throughput: Some(HighThroughputConfig {
+                    enabled: true,
+                    listen_addr: "127.0.0.1:0".into(),
+                    max_frame_size: 1048576,
+                    batch_enabled: true,
+                    pipelining_enabled: true,
+                    auth_timeout_ms: 5000,
+                    tls: None,
+                }),
+                low_bandwidth: None,
+                websocket: None,
+                mqtt: None,
+                http: None,
+                tls: None,
+            },
+            tenants: vec![],
+            auth: AuthConfig {
+                providers: vec![
+                    AuthProviderConfig {
+                        provider_type: "api_token".into(),
+                        tokens: Some(vec![TokenEntryConfig {
+                            token: "admin-token-secret".into(),
+                            role: "admin".into(),
+                            subject: "root-admin".into(),
+                            tenant_id: Some("*".into()),
+                            roles: Some(vec!["admin".into(), "SuperAdmin".into()]),
+                        }]),
+                        algorithm: None,
+                        secret: None,
+                        issuer: None,
+                    },
+                    AuthProviderConfig {
+                        provider_type: "aegis".into(),
+                        tokens: None,
+                        algorithm: None,
+                        secret: Some(root_kp.public_key_hex()),
+                        issuer: Some("root".into()),
+                    },
+                ],
+            },
+            acls: vec![],
+            queues: vec![],
+            auto_migrate: false,
+        };
+
+        let server = AxonServer::start(config, Some(MeshNetworkHub::new()))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(120)).await;
+        let ht_addr = server.ht_addr().unwrap();
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        let make_tok = |id: &str,
+                        sub: &str,
+                        tenant: &str,
+                        roles: Vec<&str>,
+                        resource: &str,
+                        actions: &[&str]| {
+            let mut b = AegisBlock::builder()
+                .id(id)
+                .claim("sub", ClaimValue::String(sub.into()))
+                .claim("tenant", ClaimValue::String(tenant.into()))
+                .exp_ms(now_ms + 60_000);
+            if !roles.is_empty() {
+                b = b.claim(
+                    "roles",
+                    ClaimValue::StringList(roles.into_iter().map(String::from).collect()),
+                );
+            }
+            b = b.allow("axon", resource, actions.iter().copied());
+            AegisToken::create_with_options("aegis", "root", &root_kp, b.build().unwrap(), true)
+                .unwrap()
+                .encode()
+                .unwrap()
+        };
+
+        let mgr_tok = make_tok(
+            "blk-um",
+            "mgr_acme",
+            "acme",
+            vec!["super_admin"],
+            "**",
+            &["user:manage"],
+        );
+        let ta_tok = make_tok(
+            "blk-ta",
+            "ta_acme",
+            "acme",
+            vec!["admin"],
+            "**",
+            &["*"],
+        );
+        let topic_only_tok = make_tok(
+            "blk-top",
+            "top_acme",
+            "acme",
+            vec![],
+            "topic:**",
+            &["publish", "subscribe"],
+        );
+        let queue_only_tok = make_tok(
+            "blk-que",
+            "que_acme",
+            "acme",
+            vec![],
+            "queue:**",
+            &["publish", "subscribe"],
+        );
+
+        // Seed queues as cluster SuperAdmin
+        let mut admin = connect_client(ht_addr).await;
+        let _ = send_auth(&mut admin, "admin-token-secret", 0, None, Some("root-admin")).await;
+        for (qname, qtype) in [
+            ("acme/wq.jobs", "single_consumer"),
+            ("acme/stream.events", "multi_consumer"),
+            ("acme/pubsub.events", "pubsub"),
+            ("default/jobs", "pubsub"),
+            ("other/jobs", "pubsub"),
+        ] {
+            send_admin(
+                &mut admin,
+                10,
+                AdminRequest::CreateQueue {
+                    name: qname.into(),
+                    queue_type: qtype.into(),
+                    max_messages: 1000,
+                    max_bytes: 1_048_576,
+                    overflow_policy: "reject-publish".into(),
+                    dlq: None,
+                    storage_tier: Some("memory".into()),
+                    partitions: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        // 1. Auth rejects Block 0 tenant and subject mismatches
+        for (bad_body, expected_frag) in [
+            (
+                serde_json::json!({ "token": &mgr_tok, "tenant_id": "other", "subject": "mgr_acme" }),
+                "tenant mismatch",
+            ),
+            (
+                serde_json::json!({ "token": &mgr_tok, "tenant_id": "acme", "subject": "wrong" }),
+                "subject mismatch",
+            ),
+        ] {
+            let mut c = connect_client(ht_addr).await;
+            let frame = StandardFrame::new(
+                StandardOpcode::Auth,
+                1,
+                Bytes::from(serde_json::to_vec(&bad_body).unwrap()),
+            );
+            c.send(AxonFrame::Standard(frame)).await.unwrap();
+            match c.next().await.unwrap().unwrap() {
+                AxonFrame::Standard(f) => {
+                    assert_eq!(f.opcode, StandardOpcode::Error);
+                    let msg = String::from_utf8_lossy(&f.payload);
+                    assert!(msg.contains(expected_frag), "got: {msg}");
+                }
+                _ => panic!("expected Error frame"),
+            }
+        }
+
+        // 2. user:manage + Block 0 roles=["super_admin"] cannot escalate or run cluster ops
+        let mut mgr_client = connect_client(ht_addr).await;
+        let auth_ok = send_auth(&mut mgr_client, &mgr_tok, 0, None, Some("mgr_acme")).await;
+        assert_eq!(auth_ok["status"].as_str(), Some("ok"));
+
+        for blocked_role in ["super_admin", "tenant_admin"] {
+            let res = send_admin(
+                &mut mgr_client,
+                20,
+                AdminRequest::CreateApiKey {
+                    name: format!("key-{blocked_role}"),
+                    environment: Some("live".into()),
+                    tenant_id: "acme".into(),
+                    role: blocked_role.into(),
+                    permissions: vec![],
+                },
+            )
+            .await;
+            assert!(res.is_err(), "expected {blocked_role} key creation denial");
+        }
+        let quota_denial = send_admin(
+            &mut mgr_client,
+            21,
+            AdminRequest::SetTenantQuotas {
+                tenant_id: "acme".into(),
+                quotas: axon_engine::quotas::TenantQuotas {
+                    max_queues: 10,
+                    max_storage_bytes: 1_048_576,
+                    max_publish_rate_bytes_per_sec: 1_048_576,
+                    max_connections: 10,
+                    max_inflight_leases: 10,
+                },
+            },
+        )
+        .await;
+        assert!(quota_denial.is_err(), "expected SetTenantQuotas denial");
+
+        let ok_key = send_admin(
+            &mut mgr_client,
+            22,
+            AdminRequest::CreateApiKey {
+                name: "worker-key".into(),
+                environment: Some("live".into()),
+                tenant_id: "acme".into(),
+                role: "worker".into(),
+                permissions: vec!["Publish".into()],
+            },
+        )
+        .await;
+        assert!(ok_key.is_ok(), "worker key creation should succeed: {:?}", ok_key);
+
+        // 3. Tenant-bound Aegis with roles=["admin"] and ["*"] stays scoped & cannot touch default/other/cluster ops
+        let mut ta_client = connect_client(ht_addr).await;
+        let _ = send_auth(&mut ta_client, &ta_tok, 0, None, Some("ta_acme")).await;
+        let created = send_admin(
+            &mut ta_client,
+            30,
+            AdminRequest::CreateQueue {
+                name: "scoped_q".into(),
+                queue_type: "pubsub".into(),
+                max_messages: 100,
+                max_bytes: 65_536,
+                overflow_policy: "reject-publish".into(),
+                dlq: None,
+                storage_tier: Some("memory".into()),
+                partitions: None,
+            },
+        )
+        .await;
+        assert!(created.is_ok(), "scoped CreateQueue should succeed: {:?}", created);
+        // Proves it created acme/scoped_q (admin deletes the explicitly scoped name)
+        let deleted_by_admin = send_admin(
+            &mut admin,
+            31,
+            AdminRequest::DeleteQueue {
+                name: "acme/scoped_q".into(),
+            },
+        )
+        .await;
+        assert!(deleted_by_admin.is_ok(), "expected acme/scoped_q to exist");
+
+        for foreign_q in ["default/jobs", "other/jobs"] {
+            let del_res = send_admin(
+                &mut ta_client,
+                32,
+                AdminRequest::DeleteQueue {
+                    name: foreign_q.into(),
+                },
+            )
+            .await;
+            assert!(del_res.is_err(), "expected denial deleting {foreign_q}");
+        }
+        let ta_quota_denial = send_admin(
+            &mut ta_client,
+            33,
+            AdminRequest::SetTenantQuotas {
+                tenant_id: "acme".into(),
+                quotas: axon_engine::quotas::TenantQuotas {
+                    max_queues: 10,
+                    max_storage_bytes: 1_048_576,
+                    max_publish_rate_bytes_per_sec: 1_048_576,
+                    max_connections: 10,
+                    max_inflight_leases: 10,
+                },
+            },
+        )
+        .await;
+        assert!(
+            ta_quota_denial.is_err(),
+            "tenant-bound Aegis token must be denied cluster SetTenantQuotas"
+        );
+
+        // 4. Strict topic:/queue: separation across WorkQueue, Stream, and PubSub
+        let mut topic_client = connect_client(ht_addr).await;
+        let _ = send_auth(&mut topic_client, &topic_only_tok, 0, None, Some("top_acme")).await;
+        for non_pubsub in ["wq.jobs", "stream.events"] {
+            match send_publish(&mut topic_client, 40, non_pubsub, "fake", b"x", false).await {
+                AxonFrame::Standard(f) => assert_eq!(
+                    f.opcode,
+                    StandardOpcode::Error,
+                    "topic-only token must fail publish to {non_pubsub}"
+                ),
+                other => panic!("unexpected frame: {:?}", other),
+            }
+            match send_subscribe(&mut topic_client, 41, non_pubsub, "fake").await {
+                AxonFrame::Standard(f) => assert_eq!(
+                    f.opcode,
+                    StandardOpcode::Error,
+                    "topic-only token must fail subscribe to {non_pubsub}"
+                ),
+                other => panic!("unexpected frame: {:?}", other),
+            }
+        }
+        match send_publish(&mut topic_client, 42, "pubsub.events", "news", b"ok", false).await {
+            AxonFrame::Standard(f) => assert_eq!(f.opcode, StandardOpcode::PubAck),
+            other => panic!("expected PubAck on pubsub, got {:?}", other),
+        }
+
+        let mut queue_client = connect_client(ht_addr).await;
+        let _ = send_auth(&mut queue_client, &queue_only_tok, 0, None, Some("que_acme")).await;
+        match send_publish(&mut queue_client, 50, "pubsub.events", "news", b"no", false).await {
+            AxonFrame::Standard(f) => assert_eq!(f.opcode, StandardOpcode::Error),
+            other => panic!("expected Error on pubsub publish, got {:?}", other),
+        }
+        match send_subscribe(&mut queue_client, 51, "pubsub.events", "#").await {
+            AxonFrame::Standard(f) => assert_eq!(f.opcode, StandardOpcode::Error),
+            other => panic!("expected Error on pubsub subscribe, got {:?}", other),
+        }
+        match send_publish(&mut queue_client, 52, "wq.jobs", "", b"job1", false).await {
+            AxonFrame::Standard(f) => assert_eq!(f.opcode, StandardOpcode::PubAck),
+            other => panic!("expected PubAck on workqueue, got {:?}", other),
+        }
+
+        drop(queue_client);
+        drop(topic_client);
+        drop(ta_client);
+        drop(mgr_client);
         drop(admin);
         server.shutdown().await;
     });

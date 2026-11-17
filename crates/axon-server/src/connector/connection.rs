@@ -258,9 +258,25 @@ pub struct ConnectionHandler {
     authenticated_tenant: String,
     authenticated_roles: Vec<String>,
     authenticated_aegis: Option<webergency_stack_core::security::auth::VerifiedAegisToken>,
+    active_aegis:
+        Arc<std::sync::RwLock<Option<webergency_stack_core::security::auth::VerifiedAegisToken>>>,
+    conn_cancel: axon_protocol::sync::CancellationToken,
     epoch: u64,
     grace_ms: u64,
     last_ping_time: Instant,
+}
+
+fn is_writer_aegis_active(
+    active_aegis: &std::sync::RwLock<
+        Option<webergency_stack_core::security::auth::VerifiedAegisToken>,
+    >,
+    verifier: &webergency_stack_core::security::auth::AegisVerifier,
+) -> bool {
+    active_aegis
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_none_or(|tok| verifier.is_verified_token_active(tok, current_time_ms()))
 }
 
 impl ConnectionHandler {
@@ -290,10 +306,32 @@ impl ConnectionHandler {
             authenticated_tenant: "default".to_string(),
             authenticated_roles: Vec::new(),
             authenticated_aegis: None,
+            active_aegis: Arc::new(std::sync::RwLock::new(None)),
+            conn_cancel: axon_protocol::sync::CancellationToken::new(),
             epoch: 0,
             grace_ms: 0,
             last_ping_time: Instant::now(),
         }
+    }
+
+    async fn is_non_pubsub_queue(&mut self, queue: &str) -> bool {
+        if self.known_non_pubsub_queues.contains(queue) {
+            return true;
+        }
+        let is_non_pubsub = {
+            let router = self.ctx.state_machine.router().read().await;
+            matches!(
+                router.get_queue(queue),
+                Some(
+                    axon_engine::QueueInstance::SingleConsumer { .. }
+                        | axon_engine::QueueInstance::MultiConsumer { .. }
+                )
+            )
+        };
+        if is_non_pubsub {
+            self.known_non_pubsub_queues.insert(queue.to_string());
+        }
+        is_non_pubsub
     }
 
     #[inline]
@@ -545,10 +583,11 @@ impl ConnectionHandler {
 
     fn scoped_queue(&self, raw_queue: &str) -> String {
         if self.authenticated_tenant == "*"
-            || self
-                .authenticated_roles
-                .iter()
-                .any(|r| r == "admin" || r == "SuperAdmin")
+            || (self.authenticated_aegis.is_none()
+                && self
+                    .authenticated_roles
+                    .iter()
+                    .any(|r| r == "admin" || r == "SuperAdmin"))
         {
             raw_queue.to_string()
         } else if let Some((_tenant, _)) = raw_queue.split_once('/') {
@@ -593,6 +632,10 @@ impl ConnectionHandler {
             .unwrap_or_else(|| mpsc::channel::<ServerPush>(1).1);
         let writer_subs = self.shared_subs.clone();
         let writer_gates = self.work_sub_gates.clone();
+        let writer_aegis = self.active_aegis.clone();
+        let writer_verifier = self.ctx.auth_provider.aegis_verifier().clone();
+        let writer_closed = self.conn_closed.clone();
+        let writer_cancel = self.conn_cancel.clone();
 
         let (pipe_tx_opt, pipe_handle_opt, raft_op_driver_opt) = if self.ctx.pipelining_enabled {
             let (ptx, mut prx) = mpsc::channel::<PipelineSlot>(MAX_CONNECTION_IN_FLIGHT * 2);
@@ -740,7 +783,7 @@ impl ConnectionHandler {
                 Data(Option<AxonFrame>),
                 Push(Option<ServerPush>),
             }
-            loop {
+            'writer: loop {
                 let item = select! {
                     c = control_rx.recv() => OutboundItem::Control(c),
                     d = data_rx.recv() => OutboundItem::Data(d),
@@ -813,14 +856,19 @@ impl ConnectionHandler {
                             }
                             if let Some(next) = data_rx.try_recv() {
                                 if frame_sink.feed(next).await.is_err() {
-                                    break;
+                                    break 'writer;
                                 }
                             } else if let Some(push) = push_rx.try_recv() {
+                                if !is_writer_aegis_active(&writer_aegis, &writer_verifier) {
+                                    writer_closed.store(true, std::sync::atomic::Ordering::Release);
+                                    writer_cancel.cancel();
+                                    break 'writer;
+                                }
                                 if let Some(pf) =
                                     writer_gates.try_buffer_live_push(push, &writer_subs)
                                     && frame_sink.feed(pf).await.is_err()
                                 {
-                                    break;
+                                    break 'writer;
                                 }
                             } else {
                                 break;
@@ -828,15 +876,20 @@ impl ConnectionHandler {
                         }
                         if let Err(e) = frame_sink.flush::<AxonFrame>().await {
                             log::debug!("Connection writer data flush error: {}", e);
-                            break;
+                            break 'writer;
                         }
                     }
                     OutboundItem::Push(Some(push)) => {
+                        if !is_writer_aegis_active(&writer_aegis, &writer_verifier) {
+                            writer_closed.store(true, std::sync::atomic::Ordering::Release);
+                            writer_cancel.cancel();
+                            break 'writer;
+                        }
                         let mut fed = false;
                         if let Some(pf) = writer_gates.try_buffer_live_push(push, &writer_subs) {
                             if let Err(e) = frame_sink.feed(pf).await {
                                 log::debug!("Connection writer push feed error: {}", e);
-                                break;
+                                break 'writer;
                             }
                             fed = true;
                         }
@@ -856,17 +909,22 @@ impl ConnectionHandler {
                                 break;
                             }
                             if let Some(next_push) = push_rx.try_recv() {
+                                if !is_writer_aegis_active(&writer_aegis, &writer_verifier) {
+                                    writer_closed.store(true, std::sync::atomic::Ordering::Release);
+                                    writer_cancel.cancel();
+                                    break 'writer;
+                                }
                                 if let Some(pf) =
                                     writer_gates.try_buffer_live_push(next_push, &writer_subs)
                                 {
                                     if frame_sink.feed(pf).await.is_err() {
-                                        break;
+                                        break 'writer;
                                     }
                                     fed = true;
                                 }
                             } else if let Some(next_data) = data_rx.try_recv() {
                                 if frame_sink.feed(next_data).await.is_err() {
-                                    break;
+                                    break 'writer;
                                 }
                                 fed = true;
                             } else {
@@ -875,7 +933,7 @@ impl ConnectionHandler {
                         }
                         if fed && let Err(e) = frame_sink.flush::<AxonFrame>().await {
                             log::debug!("Connection writer push flush error: {}", e);
-                            break;
+                            break 'writer;
                         }
                     }
                     OutboundItem::Control(None)
@@ -904,6 +962,11 @@ impl ConnectionHandler {
                             pending = true;
                         }
                         while let Some(p) = push_rx.try_recv() {
+                            if !is_writer_aegis_active(&writer_aegis, &writer_verifier) {
+                                writer_closed.store(true, std::sync::atomic::Ordering::Release);
+                                writer_cancel.cancel();
+                                break;
+                            }
                             if let Some(pf) = writer_gates.try_buffer_live_push(p, &writer_subs) {
                                 if frame_sink.feed(pf).await.is_err() {
                                     break;
@@ -914,7 +977,7 @@ impl ConnectionHandler {
                         if pending {
                             let _ = frame_sink.flush::<AxonFrame>().await;
                         }
-                        break;
+                        break 'writer;
                     }
                 }
             }
@@ -922,7 +985,10 @@ impl ConnectionHandler {
 
         // Pure inbound socket reader loop: drains all ready frames in the 64 KiB read buffer
         // before flushing staged Raft writes so Frame #1 never triggers a premature 1-entry fsync.
-        while let Some(inbound) = frame_stream.next().await {
+        while let Some(inbound) = select! {
+            _ = self.conn_cancel.cancelled() => None,
+            res = frame_stream.next() => res,
+        } {
             match inbound {
                 Ok(frame) => {
                     let mut should_continue = self
@@ -1043,6 +1109,10 @@ impl ConnectionHandler {
             .unwrap_or_else(|| mpsc::channel::<ServerPush>(1).1);
         let writer_subs = self.shared_subs.clone();
         let writer_gates = self.work_sub_gates.clone();
+        let writer_aegis = self.active_aegis.clone();
+        let writer_verifier = self.ctx.auth_provider.aegis_verifier().clone();
+        let writer_closed = self.conn_closed.clone();
+        let writer_cancel = self.conn_cancel.clone();
 
         // Coalescing WebSocket writer task
         let writer_handle = spawn(async move {
@@ -1065,7 +1135,7 @@ impl ConnectionHandler {
                     .map(|()| WsMessage::Binary(buf.to_vec()))
             };
 
-            loop {
+            'writer: loop {
                 let item = select! {
                     c = control_rx.recv() => OutboundWs::Control(c),
                     d = data_rx.recv() => OutboundWs::Data(d),
@@ -1157,29 +1227,39 @@ impl ConnectionHandler {
                                     break;
                                 }
                             } else if let Some(push) = push_rx.try_recv() {
+                                if !is_writer_aegis_active(&writer_aegis, &writer_verifier) {
+                                    writer_closed.store(true, std::sync::atomic::Ordering::Release);
+                                    writer_cancel.cancel();
+                                    break 'writer;
+                                }
                                 if let Some(pf) =
                                     writer_gates.try_buffer_live_push(push, &writer_subs)
                                     && let Some(msg) =
                                         encode_ws(pf, &mut encode_codec, &mut encode_buf)
                                     && ws_sink.feed(msg).await.is_err()
                                 {
-                                    break;
+                                    break 'writer;
                                 }
                             } else {
                                 break;
                             }
                         }
                         if ws_sink.flush::<WsMessage>().await.is_err() {
-                            break;
+                            break 'writer;
                         }
                     }
                     OutboundWs::Push(Some(push)) => {
+                        if !is_writer_aegis_active(&writer_aegis, &writer_verifier) {
+                            writer_closed.store(true, std::sync::atomic::Ordering::Release);
+                            writer_cancel.cancel();
+                            break 'writer;
+                        }
                         let mut fed = false;
                         if let Some(pf) = writer_gates.try_buffer_live_push(push, &writer_subs)
                             && let Some(msg) = encode_ws(pf, &mut encode_codec, &mut encode_buf)
                         {
                             if ws_sink.feed(msg).await.is_err() {
-                                break;
+                                break 'writer;
                             }
                             fed = true;
                         }
@@ -1206,13 +1286,18 @@ impl ConnectionHandler {
                                 break;
                             }
                             if let Some(next_push) = push_rx.try_recv() {
+                                if !is_writer_aegis_active(&writer_aegis, &writer_verifier) {
+                                    writer_closed.store(true, std::sync::atomic::Ordering::Release);
+                                    writer_cancel.cancel();
+                                    break 'writer;
+                                }
                                 if let Some(pf) =
                                     writer_gates.try_buffer_live_push(next_push, &writer_subs)
                                     && let Some(msg) =
                                         encode_ws(pf, &mut encode_codec, &mut encode_buf)
                                 {
                                     if ws_sink.feed(msg).await.is_err() {
-                                        break;
+                                        break 'writer;
                                     }
                                     fed = true;
                                 }
@@ -1221,7 +1306,7 @@ impl ConnectionHandler {
                                     encode_ws(next_data, &mut encode_codec, &mut encode_buf)
                                 {
                                     if ws_sink.feed(msg).await.is_err() {
-                                        break;
+                                        break 'writer;
                                     }
                                     fed = true;
                                 }
@@ -1230,7 +1315,7 @@ impl ConnectionHandler {
                             }
                         }
                         if fed && ws_sink.flush::<WsMessage>().await.is_err() {
-                            break;
+                            break 'writer;
                         }
                     }
                     OutboundWs::Control(None) | OutboundWs::Data(None) | OutboundWs::Push(None) => {
@@ -1288,7 +1373,10 @@ impl ConnectionHandler {
         let mut close_ws = false;
 
         // Pure WebSocket inbound reader loop
-        while let Some(inbound) = ws_source.next().await {
+        while let Some(inbound) = select! {
+            _ = self.conn_cancel.cancelled() => None,
+            res = ws_source.next() => res,
+        } {
             match inbound {
                 Ok(WsMessage::Binary(bin)) => {
                     read_buf.extend_from_slice(&bin);
@@ -1643,21 +1731,23 @@ impl ConnectionHandler {
                 match auth_res {
                     Ok(id) => id,
                     Err(e) => {
-                        let acls = self.ctx.state_machine.acls().read().await;
-                        let skip_dynamic_aegis = Arc::ptr_eq(
-                            self.ctx.auth_provider.aegis_verifier(),
-                            acls.aegis_verifier(),
-                        ) && !token.starts_with("sk_")
-                            && !token.contains('.')
-                            && self
-                                .ctx
-                                .auth_provider
-                                .aegis_verifier()
-                                .matches_prefix(&token);
-                        let dyn_id = if skip_dynamic_aegis {
-                            None
-                        } else {
-                            acls.authenticate_dynamic(&token, client_subject.as_deref())
+                        let dyn_id = {
+                            let acls = self.ctx.state_machine.acls().read().await;
+                            let skip_dynamic_aegis = Arc::ptr_eq(
+                                self.ctx.auth_provider.aegis_verifier(),
+                                acls.aegis_verifier(),
+                            ) && !token.starts_with("sk_")
+                                && !token.contains('.')
+                                && self
+                                    .ctx
+                                    .auth_provider
+                                    .aegis_verifier()
+                                    .matches_prefix(&token);
+                            if skip_dynamic_aegis {
+                                None
+                            } else {
+                                acls.authenticate_dynamic(&token, client_subject.as_deref())
+                            }
                         };
                         match dyn_id {
                             Some(id) => id,
@@ -1722,14 +1812,11 @@ impl ConnectionHandler {
         };
 
         // Check connection quota limit
-        if let Err(e) = self
-            .ctx
-            .state_machine
-            .quotas()
-            .read()
-            .await
-            .check_connection_limit(&effective_tenant)
-        {
+        let conn_quota_res = {
+            let qm = self.ctx.state_machine.quotas().read().await;
+            qm.check_connection_limit(&effective_tenant)
+        };
+        if let Err(e) = conn_quota_res {
             let err_frame = StandardFrame::new(
                 StandardOpcode::Error,
                 correlation_id,
@@ -1760,6 +1847,8 @@ impl ConnectionHandler {
         self.authenticated_roles = identity.get_roles();
         self.authenticated_role = Some(identity.role.clone());
         self.authenticated_aegis = identity.aegis.clone();
+        *self.active_aegis.write().unwrap_or_else(|e| e.into_inner()) =
+            self.authenticated_aegis.clone();
         let session_id = if identity.aegis.is_some() {
             identity.subject.clone()
         } else {
@@ -2072,9 +2161,17 @@ impl ConnectionHandler {
 
             // ACL check
             if self.authenticated_role.is_some() {
+                let is_non_pubsub = self.is_non_pubsub_queue(&queue).await;
+                let acl_topic = if is_non_pubsub {
+                    None
+                } else if topic.is_empty() && self.authenticated_aegis.is_some() {
+                    Some("#")
+                } else {
+                    Some(topic.as_str())
+                };
                 let authorized = {
                     let acls = self.ctx.state_machine.acls().read().await;
-                    self.check_acl(&acls, Permission::Publish, &raw_queue, &queue, Some(&topic))
+                    self.check_acl(&acls, Permission::Publish, &raw_queue, &queue, acl_topic)
                 };
                 if !authorized {
                     let err = StandardFrame::new(
@@ -2334,9 +2431,17 @@ impl ConnectionHandler {
 
         // ACL check
         if self.authenticated_role.is_some() {
+            let is_non_pubsub = self.is_non_pubsub_queue(&queue).await;
+            let acl_topic = if is_non_pubsub {
+                None
+            } else if topic.is_empty() && self.authenticated_aegis.is_some() {
+                Some("#")
+            } else {
+                Some(topic.as_str())
+            };
             let authorized = {
                 let acls = self.ctx.state_machine.acls().read().await;
-                self.check_acl(&acls, Permission::Publish, &raw_queue, &queue, Some(&topic))
+                self.check_acl(&acls, Permission::Publish, &raw_queue, &queue, acl_topic)
             };
             if !authorized {
                 let err = StandardFrame::new(
@@ -2614,29 +2719,6 @@ impl ConnectionHandler {
 
         let queue = self.scoped_queue(&raw_queue);
 
-        // ACL check
-        if self.authenticated_role.is_some() {
-            let authorized = {
-                let acls = self.ctx.state_machine.acls().read().await;
-                self.check_acl(
-                    &acls,
-                    Permission::Consume,
-                    &raw_queue,
-                    &queue,
-                    Some(&pattern),
-                )
-            };
-            if !authorized {
-                let err = StandardFrame::new(
-                    StandardOpcode::Error,
-                    correlation_id,
-                    Bytes::from("Unauthorized: consume permission denied by ACL"),
-                );
-                let _ = control_tx.send(AxonFrame::Standard(err)).await;
-                return;
-            }
-        }
-
         enum SubQueueKind {
             PubSub,
             WorkQueue { is_standalone_mem: bool },
@@ -2657,6 +2739,33 @@ impl ConnectionHandler {
                 _ => SubQueueKind::PubSub,
             }
         };
+
+        // ACL check
+        if self.authenticated_role.is_some() {
+            let acl_pattern = match queue_kind {
+                SubQueueKind::WorkQueue { .. } | SubQueueKind::Stream => None,
+                SubQueueKind::PubSub => {
+                    if pattern.is_empty() && self.authenticated_aegis.is_some() {
+                        Some("#")
+                    } else {
+                        Some(pattern.as_str())
+                    }
+                }
+            };
+            let authorized = {
+                let acls = self.ctx.state_machine.acls().read().await;
+                self.check_acl(&acls, Permission::Consume, &raw_queue, &queue, acl_pattern)
+            };
+            if !authorized {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Unauthorized: consume permission denied by ACL"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+        }
 
         if let SubQueueKind::WorkQueue { is_standalone_mem } = queue_kind {
             let max_leases = self
@@ -2960,14 +3069,17 @@ impl ConnectionHandler {
         let queue = self.scoped_queue(&raw_queue);
 
         if self.authenticated_role.is_some() {
-            let acls = self.ctx.state_machine.acls().read().await;
-            if !self.check_acl_any(
-                &acls,
-                &[Permission::Acknowledge, Permission::Consume],
-                &raw_queue,
-                &queue,
-                None,
-            ) {
+            let authorized = {
+                let acls = self.ctx.state_machine.acls().read().await;
+                self.check_acl_any(
+                    &acls,
+                    &[Permission::Acknowledge, Permission::Consume],
+                    &raw_queue,
+                    &queue,
+                    None,
+                )
+            };
+            if !authorized {
                 let err = StandardFrame::new(
                     StandardOpcode::Error,
                     correlation_id,
@@ -3086,6 +3198,28 @@ impl ConnectionHandler {
 
         let queue = self.scoped_queue(&raw_queue);
 
+        if self.authenticated_role.is_some() {
+            let authorized = {
+                let acls = self.ctx.state_machine.acls().read().await;
+                self.check_acl_any(
+                    &acls,
+                    &[Permission::Acknowledge, Permission::Consume],
+                    &raw_queue,
+                    &queue,
+                    None,
+                )
+            };
+            if !authorized {
+                let err = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Unauthorized: job progress permission denied by ACL"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                return;
+            }
+        }
+
         let consumer_id = self
             .session_id
             .clone()
@@ -3160,8 +3294,17 @@ impl ConnectionHandler {
         let queue = self.scoped_queue(&raw_queue);
 
         if self.authenticated_role.is_some() {
-            let acls = self.ctx.state_machine.acls().read().await;
-            if !self.check_acl(&acls, Permission::Consume, &raw_queue, &queue, None) {
+            let authorized = {
+                let acls = self.ctx.state_machine.acls().read().await;
+                self.check_acl_any(
+                    &acls,
+                    &[Permission::Consume, Permission::StateRead],
+                    &raw_queue,
+                    &queue,
+                    None,
+                )
+            };
+            if !authorized {
                 let err = StandardFrame::new(
                     StandardOpcode::Error,
                     correlation_id,
@@ -3231,14 +3374,17 @@ impl ConnectionHandler {
         let queue = self.scoped_queue(&raw_queue);
 
         if self.authenticated_role.is_some() {
-            let acls = self.ctx.state_machine.acls().read().await;
-            if !self.check_acl_any(
-                &acls,
-                &[Permission::Acknowledge, Permission::Consume],
-                &raw_queue,
-                &queue,
-                None,
-            ) {
+            let authorized = {
+                let acls = self.ctx.state_machine.acls().read().await;
+                self.check_acl_any(
+                    &acls,
+                    &[Permission::Acknowledge, Permission::Consume],
+                    &raw_queue,
+                    &queue,
+                    None,
+                )
+            };
+            if !authorized {
                 let err = StandardFrame::new(
                     StandardOpcode::Error,
                     correlation_id,
@@ -3325,16 +3471,44 @@ impl ConnectionHandler {
                 partitions,
             } => {
                 let scoped_name = self.scoped_queue(&name);
+                let scoped_dlq = dlq.map(|d| self.scoped_queue(&d));
                 if !is_super_admin {
-                    let acls = self.ctx.state_machine.acls().read().await;
-                    if !self.authorize_admin_any(
-                        &acls,
-                        &[
-                            (Permission::QueueCreate, &scoped_name),
-                            (Permission::TenantAdmin, "*"),
-                        ],
-                        now_ms,
-                    ) {
+                    if self.authenticated_aegis.is_some()
+                        && (scoped_name == "*"
+                            || axon_engine::is_cross_tenant_aegis_queue(
+                                &self.authenticated_tenant,
+                                &scoped_name,
+                            )
+                            || scoped_dlq.as_deref().is_some_and(|d| {
+                                d == "*"
+                                    || axon_engine::is_cross_tenant_aegis_queue(
+                                        &self.authenticated_tenant,
+                                        d,
+                                    )
+                            }))
+                    {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from(
+                                "Unauthorized: cross-tenant queue create denied by Aegis policy",
+                            ),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                    let authorized = {
+                        let acls = self.ctx.state_machine.acls().read().await;
+                        self.authorize_admin_any(
+                            &acls,
+                            &[
+                                (Permission::QueueCreate, &scoped_name),
+                                (Permission::TenantAdmin, "*"),
+                            ],
+                            now_ms,
+                        )
+                    };
+                    if !authorized {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
@@ -3344,14 +3518,16 @@ impl ConnectionHandler {
                         return;
                     }
 
-                    let router = self.ctx.state_machine.router().read().await;
-                    let current_count = router
-                        .queue_names()
-                        .filter(|q| q.starts_with(&format!("{}/", self.authenticated_tenant)))
-                        .count();
-                    let qm = self.ctx.state_machine.quotas().read().await;
-                    if let Err(e) = qm.check_queue_limit(&self.authenticated_tenant, current_count)
-                    {
+                    let quota_res = {
+                        let router = self.ctx.state_machine.router().read().await;
+                        let current_count = router
+                            .queue_names()
+                            .filter(|q| q.starts_with(&format!("{}/", self.authenticated_tenant)))
+                            .count();
+                        let qm = self.ctx.state_machine.quotas().read().await;
+                        qm.check_queue_limit(&self.authenticated_tenant, current_count)
+                    };
+                    if let Err(e) = quota_res {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
@@ -3367,7 +3543,7 @@ impl ConnectionHandler {
                     max_messages,
                     max_bytes,
                     overflow_policy,
-                    dlq,
+                    dlq: scoped_dlq,
                     storage_tier,
                     partitions,
                 }
@@ -3375,15 +3551,35 @@ impl ConnectionHandler {
             AdminRequest::DeleteQueue { name } => {
                 let scoped_name = self.scoped_queue(&name);
                 if !is_super_admin {
-                    let acls = self.ctx.state_machine.acls().read().await;
-                    if !self.authorize_admin_any(
-                        &acls,
-                        &[
-                            (Permission::QueueDelete, &scoped_name),
-                            (Permission::TenantAdmin, "*"),
-                        ],
-                        now_ms,
-                    ) {
+                    if self.authenticated_aegis.is_some()
+                        && (scoped_name == "*"
+                            || axon_engine::is_cross_tenant_aegis_queue(
+                                &self.authenticated_tenant,
+                                &scoped_name,
+                            ))
+                    {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from(
+                                "Unauthorized: cross-tenant queue delete denied by Aegis policy",
+                            ),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                    let authorized = {
+                        let acls = self.ctx.state_machine.acls().read().await;
+                        self.authorize_admin_any(
+                            &acls,
+                            &[
+                                (Permission::QueueDelete, &scoped_name),
+                                (Permission::TenantAdmin, "*"),
+                            ],
+                            now_ms,
+                        )
+                    };
+                    if !authorized {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
@@ -3398,16 +3594,36 @@ impl ConnectionHandler {
             AdminRequest::PurgeQueue { name } => {
                 let scoped_name = self.scoped_queue(&name);
                 if !is_super_admin {
-                    let acls = self.ctx.state_machine.acls().read().await;
-                    if !self.authorize_admin_any(
-                        &acls,
-                        &[
-                            (Permission::QueuePurge, &scoped_name),
-                            (Permission::QueueDelete, &scoped_name),
-                            (Permission::TenantAdmin, "*"),
-                        ],
-                        now_ms,
-                    ) {
+                    if self.authenticated_aegis.is_some()
+                        && (scoped_name == "*"
+                            || axon_engine::is_cross_tenant_aegis_queue(
+                                &self.authenticated_tenant,
+                                &scoped_name,
+                            ))
+                    {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from(
+                                "Unauthorized: cross-tenant queue purge denied by Aegis policy",
+                            ),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                    let authorized = {
+                        let acls = self.ctx.state_machine.acls().read().await;
+                        self.authorize_admin_any(
+                            &acls,
+                            &[
+                                (Permission::QueuePurge, &scoped_name),
+                                (Permission::QueueDelete, &scoped_name),
+                                (Permission::TenantAdmin, "*"),
+                            ],
+                            now_ms,
+                        )
+                    };
+                    if !authorized {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
@@ -3427,15 +3643,53 @@ impl ConnectionHandler {
                 let scoped_dlq = self.scoped_queue(&dlq_name);
                 let scoped_target = self.scoped_queue(&target_queue);
                 if !is_super_admin {
-                    let acls = self.ctx.state_machine.acls().read().await;
-                    if !self.authorize_admin_any(
-                        &acls,
-                        &[
-                            (Permission::DlqReplay, &scoped_dlq),
-                            (Permission::TenantAdmin, "*"),
-                        ],
-                        now_ms,
-                    ) {
+                    if self.authenticated_aegis.is_some()
+                        && (scoped_dlq == "*"
+                            || scoped_target == "*"
+                            || axon_engine::is_cross_tenant_aegis_queue(
+                                &self.authenticated_tenant,
+                                &scoped_dlq,
+                            )
+                            || axon_engine::is_cross_tenant_aegis_queue(
+                                &self.authenticated_tenant,
+                                &scoped_target,
+                            ))
+                    {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from(
+                                "Unauthorized: cross-tenant dlq replay denied by Aegis policy",
+                            ),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                    let authorized = {
+                        let acls = self.ctx.state_machine.acls().read().await;
+                        if self.authorize_admin_any(
+                            &acls,
+                            &[(Permission::TenantAdmin, "*")],
+                            now_ms,
+                        ) {
+                            true
+                        } else {
+                            self.authorize_admin_any(
+                                &acls,
+                                &[(Permission::DlqReplay, &scoped_dlq)],
+                                now_ms,
+                            ) && acls.authorize_any_with_aegis(
+                                &self.authenticated_tenant,
+                                &self.authenticated_roles,
+                                self.authenticated_aegis.as_ref(),
+                                &[Permission::Publish, Permission::DlqReplay],
+                                &scoped_target,
+                                None,
+                                now_ms,
+                            )
+                        }
+                    };
+                    if !authorized {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
@@ -3458,27 +3712,20 @@ impl ConnectionHandler {
                 pattern,
             } => {
                 if !is_super_admin {
-                    let acls = self.ctx.state_machine.acls().read().await;
-                    let aegis_allowed = self.authenticated_aegis.is_none()
-                        || (acls.authorize_with_aegis(
+                    let authorized = {
+                        let acls = self.ctx.state_machine.acls().read().await;
+                        acls.can_manage_identity_with_aegis(
                             &self.authenticated_tenant,
                             &self.authenticated_roles,
                             self.authenticated_aegis.as_ref(),
-                            Permission::TenantAdmin,
-                            "*",
-                            None,
-                            now_ms,
-                        ) && (self.authenticated_tenant == "*"
-                            || tenant_id == self.authenticated_tenant));
-                    if !aegis_allowed
-                        || !acls.can_manage_identity(
-                            &self.authenticated_tenant,
-                            &self.authenticated_roles,
                             &tenant_id,
                             &role,
                             &permissions,
+                            true,
+                            now_ms,
                         )
-                    {
+                    };
+                    if !authorized {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
@@ -3508,24 +3755,18 @@ impl ConnectionHandler {
                         let _ = control_tx.send(AxonFrame::Standard(err)).await;
                         return;
                     }
-                    let acls = self.ctx.state_machine.acls().read().await;
-                    if !acls.authorize_with_aegis(
-                        &self.authenticated_tenant,
-                        &self.authenticated_roles,
-                        self.authenticated_aegis.as_ref(),
-                        Permission::TenantAdmin,
-                        "*",
-                        None,
-                        now_ms,
-                    ) && !acls.authorize_with_aegis(
-                        &self.authenticated_tenant,
-                        &self.authenticated_roles,
-                        self.authenticated_aegis.as_ref(),
-                        Permission::UserManage,
-                        "*",
-                        None,
-                        now_ms,
-                    ) {
+                    let authorized = {
+                        let acls = self.ctx.state_machine.acls().read().await;
+                        self.authorize_admin_any(
+                            &acls,
+                            &[
+                                (Permission::TenantAdmin, "*"),
+                                (Permission::UserManage, "*"),
+                            ],
+                            now_ms,
+                        )
+                    };
+                    if !authorized {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
@@ -3551,35 +3792,20 @@ impl ConnectionHandler {
                         tenant_id
                     };
                 if !is_super_admin {
-                    let acls = self.ctx.state_machine.acls().read().await;
-                    let aegis_allowed = self.authenticated_aegis.is_none()
-                        || ((acls.authorize_with_aegis(
+                    let authorized = {
+                        let acls = self.ctx.state_machine.acls().read().await;
+                        acls.can_manage_identity_with_aegis(
                             &self.authenticated_tenant,
                             &self.authenticated_roles,
                             self.authenticated_aegis.as_ref(),
-                            Permission::UserManage,
-                            "*",
-                            None,
-                            now_ms,
-                        ) || acls.authorize_with_aegis(
-                            &self.authenticated_tenant,
-                            &self.authenticated_roles,
-                            self.authenticated_aegis.as_ref(),
-                            Permission::TenantAdmin,
-                            "*",
-                            None,
-                            now_ms,
-                        )) && (self.authenticated_tenant == "*"
-                            || effective_target_tenant == self.authenticated_tenant));
-                    if !aegis_allowed
-                        || !acls.can_manage_identity(
-                            &self.authenticated_tenant,
-                            &self.authenticated_roles,
                             &effective_target_tenant,
                             &role,
                             &permissions,
+                            false,
+                            now_ms,
                         )
-                    {
+                    };
+                    if !authorized {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
@@ -3603,75 +3829,25 @@ impl ConnectionHandler {
                 id_or_name,
                 tenant_id,
             } => {
-                let effective_tenant_filter = if is_super_admin {
-                    tenant_id
-                } else if self.authenticated_tenant == "*" && self.authenticated_aegis.is_some() {
-                    let acls = self.ctx.state_machine.acls().read().await;
-                    if !acls.authorize_with_aegis(
-                        &self.authenticated_tenant,
-                        &self.authenticated_roles,
-                        self.authenticated_aegis.as_ref(),
-                        Permission::UserManage,
-                        "*",
-                        None,
+                let effective_tenant_filter = match self
+                    .resolve_user_manage_tenant_filter(
+                        is_super_admin,
+                        tenant_id,
                         now_ms,
-                    ) && !acls.authorize_with_aegis(
-                        &self.authenticated_tenant,
-                        &self.authenticated_roles,
-                        self.authenticated_aegis.as_ref(),
-                        Permission::TenantAdmin,
-                        "*",
-                        None,
-                        now_ms,
-                    ) {
+                        "Unauthorized: cannot revoke API key for another tenant",
+                    )
+                    .await
+                {
+                    Ok(filter) => filter,
+                    Err(msg) => {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
-                            Bytes::from("Unauthorized: user:manage permission required"),
+                            Bytes::from(msg),
                         );
                         let _ = control_tx.send(AxonFrame::Standard(err)).await;
                         return;
                     }
-                    tenant_id
-                } else {
-                    if let Some(ref req_t) = tenant_id
-                        && req_t != &self.authenticated_tenant
-                    {
-                        let err = StandardFrame::new(
-                            StandardOpcode::Error,
-                            correlation_id,
-                            Bytes::from("Unauthorized: cannot revoke API key for another tenant"),
-                        );
-                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
-                        return;
-                    }
-                    let acls = self.ctx.state_machine.acls().read().await;
-                    if !acls.authorize_with_aegis(
-                        &self.authenticated_tenant,
-                        &self.authenticated_roles,
-                        self.authenticated_aegis.as_ref(),
-                        Permission::UserManage,
-                        "*",
-                        None,
-                        now_ms,
-                    ) && !acls.authorize_with_aegis(
-                        &self.authenticated_tenant,
-                        &self.authenticated_roles,
-                        self.authenticated_aegis.as_ref(),
-                        Permission::TenantAdmin,
-                        "*",
-                        None,
-                        now_ms,
-                    ) {
-                        let err = StandardFrame::new(
-                            StandardOpcode::Error,
-                            correlation_id,
-                            Bytes::from("Unauthorized: user:manage permission required"),
-                        );
-                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
-                        return;
-                    }
-                    Some(self.authenticated_tenant.clone())
                 };
                 AdminRequest::RevokeApiKey {
                     id_or_name,
@@ -3692,35 +3868,20 @@ impl ConnectionHandler {
                         tenant_id
                     };
                 if !is_super_admin {
-                    let acls = self.ctx.state_machine.acls().read().await;
-                    let aegis_allowed = self.authenticated_aegis.is_none()
-                        || ((acls.authorize_with_aegis(
+                    let authorized = {
+                        let acls = self.ctx.state_machine.acls().read().await;
+                        acls.can_manage_identity_with_aegis(
                             &self.authenticated_tenant,
                             &self.authenticated_roles,
                             self.authenticated_aegis.as_ref(),
-                            Permission::UserManage,
-                            "*",
-                            None,
-                            now_ms,
-                        ) || acls.authorize_with_aegis(
-                            &self.authenticated_tenant,
-                            &self.authenticated_roles,
-                            self.authenticated_aegis.as_ref(),
-                            Permission::TenantAdmin,
-                            "*",
-                            None,
-                            now_ms,
-                        )) && (self.authenticated_tenant == "*"
-                            || effective_target_tenant == self.authenticated_tenant));
-                    if !aegis_allowed
-                        || !acls.can_manage_identity(
-                            &self.authenticated_tenant,
-                            &self.authenticated_roles,
                             &effective_target_tenant,
                             &role,
                             &permissions,
+                            false,
+                            now_ms,
                         )
-                    {
+                    };
+                    if !authorized {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
@@ -3768,12 +3929,15 @@ impl ConnectionHandler {
             }
             AdminRequest::ClusterStatus => {
                 if !is_super_admin {
-                    let acls = self.ctx.state_machine.acls().read().await;
-                    if !self.authorize_admin_any(
-                        &acls,
-                        &[(Permission::TenantAdmin, "*"), (Permission::StateRead, "*")],
-                        now_ms,
-                    ) {
+                    let authorized = {
+                        let acls = self.ctx.state_machine.acls().read().await;
+                        self.authorize_admin_any(
+                            &acls,
+                            &[(Permission::TenantAdmin, "*"), (Permission::StateRead, "*")],
+                            now_ms,
+                        )
+                    };
+                    if !authorized {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
@@ -3787,12 +3951,13 @@ impl ConnectionHandler {
             }
             _ => {
                 if !is_super_admin {
-                    let aegis_admin = if self.authenticated_aegis.is_some() {
-                        let acls = self.ctx.state_machine.acls().read().await;
-                        self.authorize_admin_any(&acls, &[(Permission::Admin, "*")], now_ms)
-                    } else {
-                        false
-                    };
+                    let aegis_admin =
+                        if self.authenticated_aegis.is_some() && self.authenticated_tenant == "*" {
+                            let acls = self.ctx.state_machine.acls().read().await;
+                            self.authorize_admin_any(&acls, &[(Permission::Admin, "*")], now_ms)
+                        } else {
+                            false
+                        };
                     if !aegis_admin {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,

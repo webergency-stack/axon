@@ -274,6 +274,12 @@ impl EdgeConfig {
     }
 
     pub fn apply_env_overrides(&mut self) {
+        if let Err(e) = self.try_apply_env_overrides() {
+            axon_protocol::log::error!("{}", e);
+        }
+    }
+
+    pub fn try_apply_env_overrides(&mut self) -> Result<(), String> {
         if let Ok(v) = std::env::var("AXON_EDGE_ID")
             && !v.is_empty()
         {
@@ -344,8 +350,11 @@ impl EdgeConfig {
         }
         if let Ok(v) = std::env::var("AXON_EDGE_AEGIS_PREFIX")
             && !v.is_empty()
-            && let Ok(verifier) = AegisVerifier::for_prefix(v)
         {
+            let verifier = self
+                .aegis_verifier
+                .with_expected_prefix(&v)
+                .map_err(|e| format!("Invalid AXON_EDGE_AEGIS_PREFIX '{}': {}", v, e))?;
             self.aegis_verifier = Arc::new(verifier);
         }
         if let Ok(v) = std::env::var("AXON_EDGE_AEGIS_ROOT_KEYS")
@@ -356,7 +365,9 @@ impl EdgeConfig {
                     Some((k, pk)) => (k.trim(), pk.trim()),
                     None => ("root", entry),
                 };
-                let _ = self.register_aegis_root_key_hex(kid, hex_pk);
+                self.register_aegis_root_key_hex(kid, hex_pk).map_err(|e| {
+                    format!("Invalid AXON_EDGE_AEGIS_ROOT_KEYS entry '{}': {}", kid, e)
+                })?;
             }
             if env_explicit_anon.is_none() {
                 self.allow_anonymous = false;
@@ -380,6 +391,99 @@ impl EdgeConfig {
                 ca_cert_path,
                 require_client_cert,
             });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use webergency_stack_core::security::auth::{AegisBlock, AegisToken};
+    use webergency_stack_core::security::crypto::ed25519::Ed25519Keypair;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let prev = std::env::var(key).ok();
+            unsafe {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_edge_config_toml_root_keys_and_env_overrides() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _prefix_guard = EnvVarGuard::set("AXON_EDGE_AEGIS_PREFIX", Some("svc2"));
+        let _keys_guard = EnvVarGuard::set("AXON_EDGE_AEGIS_ROOT_KEYS", None);
+
+        let kp = Ed25519Keypair::generate().unwrap();
+        let toml = format!(
+            "[auth]\nallow_anonymous = false\n\n[auth.aegis_root_keys]\nroot = \"{}\"\n",
+            kp.public_key_hex()
+        );
+        let mut cfg = EdgeConfig::from_toml_str(&toml).unwrap();
+        cfg.try_apply_env_overrides().unwrap();
+
+        let tok_custom = AegisToken::create_with_options(
+            "svc2",
+            "root",
+            &kp,
+            AegisBlock::builder().id("blk-svc2").build().unwrap(),
+            true,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        assert!(cfg.aegis_verifier.matches_prefix(&tok_custom));
+        assert!(cfg.aegis_verifier.verify(&tok_custom).is_ok());
+
+        let tok_default = AegisToken::create_with_options(
+            "aegis",
+            "root",
+            &kp,
+            AegisBlock::builder().id("blk-def").build().unwrap(),
+            true,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        assert!(cfg.aegis_verifier.verify(&tok_default).is_err());
+
+        // Invalid prefix returns Err
+        {
+            let _bad_prefix = EnvVarGuard::set("AXON_EDGE_AEGIS_PREFIX", Some("bad_prefix"));
+            assert!(cfg.try_apply_env_overrides().is_err());
+        }
+
+        // Invalid hex in AXON_EDGE_AEGIS_ROOT_KEYS returns Err
+        {
+            let _ok_prefix = EnvVarGuard::set("AXON_EDGE_AEGIS_PREFIX", None);
+            let _bad_keys = EnvVarGuard::set("AXON_EDGE_AEGIS_ROOT_KEYS", Some("root:not-hex"));
+            assert!(cfg.try_apply_env_overrides().is_err());
         }
     }
 }
