@@ -14,7 +14,9 @@
         "example:all": "tsx examples/run-all.ts",
         "test": "tsx test/client.test.ts"
     },
-    "dependencies": {},
+    "dependencies": {
+        "@webergency-utils/aegis": "file:../../core/aegis-ts"
+    },
     "devDependencies": {
         "tsx": "^4.19.3",
         "typescript": "^5.7.3",

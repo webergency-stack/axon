@@ -3621,6 +3621,92 @@ fn test_unset_admin_token_connect_info_loopback_and_413_body_limit() {
 }
 
 #[test]
+fn test_http_routes_reject_aegis_bearer_tokens() {
+    Runtime::new().unwrap().block_on(async {
+        use axon_engine::AuthProvider;
+        use axon_server::http_routes::{AxonHttpState, build_http_router};
+        use std::net::SocketAddr;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use webergency_stack_core::net::http::web::headers::HeaderValue;
+        use webergency_stack_core::net::http::web::request::{Method, Request, Uri};
+        use webergency_stack_core::net::http::web::status::StatusCode;
+        use webergency_stack_core::security::Ed25519Keypair;
+        use webergency_stack_core::security::auth::{AegisBlock, AegisToken, ClaimValue};
+
+        let tmp = TempDir::new();
+        let config = ServerConfig {
+            node_id: 921,
+            data_dir: tmp.path().to_str().unwrap().into(),
+            cluster: ClusterConfig {
+                secret: "test-cluster-secret-32-bytes-long".into(),
+                peers: vec![],
+                listen_addr: "127.0.0.1:0".into(),
+                shards: 360,
+            },
+            connectors: ConnectorsConfig {
+                high_throughput: None,
+                low_bandwidth: None,
+                websocket: None,
+                mqtt: None,
+                http: None,
+                tls: None,
+            },
+            tenants: vec![],
+            auth: AuthConfig::default(),
+            acls: vec![],
+            queues: vec![],
+            auto_migrate: false,
+        };
+
+        let server = AxonServer::start(config, Some(MeshNetworkHub::new()))
+            .await
+            .unwrap();
+        sleep(Duration::from_millis(80)).await;
+
+        let root_kp = Ed25519Keypair::generate().unwrap();
+        let auth_provider = AuthProvider::new();
+        auth_provider
+            .register_aegis_root_key_hex("root", &root_kp.public_key_hex())
+            .unwrap();
+        let aegis_tok = AegisToken::create_with_options(
+            "aegis",
+            "root",
+            &root_kp,
+            AegisBlock::builder()
+                .id("http-denied")
+                .claim("roles", ClaimValue::StringList(vec!["super_admin".into()]))
+                .allow("*", "**", ["*"])
+                .build()
+                .unwrap(),
+            true,
+        )
+        .unwrap()
+        .to_string();
+
+        let router = build_http_router(AxonHttpState {
+            raft: server.raft.clone(),
+            state_machine: server.state_machine.clone(),
+            start_time: Instant::now(),
+            is_draining: Arc::new(AtomicBool::new(false)),
+            admin_token: Some(Arc::from("secret-admin")),
+            auth_provider: Some(Arc::new(auth_provider)),
+        });
+
+        let mut req = Request::new(Method::GET, Uri::new("/api/cluster"))
+            .with_connect_info("10.0.0.8:5000".parse::<SocketAddr>().unwrap());
+        req.headers_mut().insert(
+            "Authorization",
+            HeaderValue::new(&format!("Bearer {aegis_tok}")),
+        );
+        let resp = router.dispatch(req).await;
+        assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+
+        server.shutdown().await;
+    });
+}
+
+#[test]
 fn test_e2e_binary_fetch_offset_batch_wire_compactness() {
     Runtime::new().unwrap().block_on(async {
         let server = create_test_server(1, vec![], MeshNetworkHub::new()).await;

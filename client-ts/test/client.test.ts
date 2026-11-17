@@ -11,15 +11,15 @@ import
     AxonConnection, 
     DEFAULT_STREAM_PARTITIONS, 
     StandardOpcode, 
-    attenuateAegisToken,
+    AegisToken,
+    AegisVerifier,
     createApiKeyChallenge, 
+    decodeBase64Url,
+    encodeBase64Url,
     generateEd25519Seed,
-    inspectAegisToken,
-    mintRootAegisToken,
     parseAxonApiKey, 
     shardIdForKey, 
-    shardIdForPartition,
-    verifyAegisTokenOffline
+    shardIdForPartition
 } 
 from '../src/index.js';
 
@@ -996,111 +996,116 @@ async function runTestSuite(): Promise<void>
 
         await client.disconnect();
 
-        // 13. Aegis offline mint/attenuation/verification & live TS <-> Rust axon-edge E2E
+        // 13. Aegis v2 offline create/narrow/seal/verification & live TS <-> Rust axon-edge E2E
         console.log( '\n[13] Testing Aegis tokens (offline chain & live axon-edge proxy)...' );
         const rootKp = generateEd25519Seed();
-        const nodeKp = generateEd25519Seed();
         const nowMs = Date.now();
 
-        const rootToken = mintRootAegisToken(
+        const rootToken = AegisToken.create(
         {
-            environment        : 'live',
-            keyId              : 'root',
-            rootPrivateSeedHex : rootKp.seedHex,
-            block              :
-            {
-                id               : 'ts-blk-root',
-                audience         : 'axon',
-                nextPublicKeyHex : nodeKp.publicKeyHex,
-                rules            :
-                [
-                    {
-                        effect   : 'allow',
-                        service  : 'axon',
-                        resource : 'topic:**',
-                        actions  : [ 'publish', 'subscribe' ]
-                    },
-                    {
-                        effect   : 'allow',
-                        service  : 'axon',
-                        resource : 'queue:*',
-                        actions  : '*'
-                    }
-                ]
-            }
+            keyId    : 'root',
+            rootSeed : rootKp.seedHex,
+            id       : 'ts-blk-root',
+            claims   : { sub: 'u_ts_42' },
+            rules    :
+            [
+                {
+                    effect   : 'allow',
+                    domain   : 'axon',
+                    resource : 'topic:**',
+                    actions  : [ 'publish', 'subscribe' ]
+                },
+                {
+                    effect   : 'allow',
+                    domain   : 'axon',
+                    resource : 'queue:*',
+                    actions  : '*'
+                }
+            ]
         });
 
-        const phoneToken = attenuateAegisToken(
-            rootToken,
-            {
-                id          : 'ts-blk-phone',
-                subject     : 'u_ts_42',
-                expiresAtMs : nowMs + 60_000,
-                rules       :
-                [
-                    {
-                        effect   : 'allow',
-                        service  : 'axon',
-                        resource : 'topic:telemetry.sensors/challenge/#',
-                        actions  : [ 'publish', 'subscribe' ]
-                    },
-                    {
-                        effect   : 'allow',
-                        service  : 'axon',
-                        resource : 'topic:telemetry.sensors/user/${sub}',
-                        actions  : [ 'publish', 'subscribe' ]
-                    },
-                    {
-                        effect   : 'allow',
-                        service  : 'axon',
-                        resource : 'queue:jobs.billing',
-                        actions  : [ 'publish', 'subscribe', 'ack', 'read' ]
-                    },
-                    {
-                        effect   : 'allow',
-                        service  : 'axon',
-                        resource : 'queue:events.orders',
-                        actions  : [ 'publish', 'subscribe', 'ack', 'read' ]
-                    }
-                ]
-            },
-            nodeKp.seedHex
-        );
-
-        const inspectedPhone = inspectAegisToken( phoneToken );
-
-        if( !inspectedPhone.sealed || inspectedPhone.subject !== 'u_ts_42' )
+        const phoneToken = rootToken.narrow(
         {
-            throw new Error( 'Inspected Aegis phone token did not match expected sealed state/subject' );
+            id     : 'ts-blk-phone',
+            expMs  : nowMs + 60_000,
+            seal   : true,
+            rules  :
+            [
+                {
+                    effect   : 'allow',
+                    domain   : 'axon',
+                    resource : 'topic:telemetry.sensors/challenge/**',
+                    actions  : [ 'publish', 'subscribe' ]
+                },
+                {
+                    effect   : 'allow',
+                    domain   : 'axon',
+                    resource : 'topic:telemetry.sensors/user/${sub}',
+                    actions  : [ 'publish', 'subscribe' ]
+                },
+                {
+                    effect   : 'allow',
+                    domain   : 'axon',
+                    resource : 'queue:jobs.billing',
+                    actions  : [ 'publish', 'subscribe', 'ack', 'read' ]
+                },
+                {
+                    effect   : 'allow',
+                    domain   : 'axon',
+                    resource : 'queue:events.orders',
+                    actions  : [ 'publish', 'subscribe', 'ack', 'read' ]
+                }
+            ]
+        });
+
+        const parsedPhone = AegisToken.parse( phoneToken.toString() );
+
+        if( !parsedPhone.sealed || parsedPhone.claims.sub !== 'u_ts_42' )
+        {
+            throw new Error( 'Parsed Aegis phone token did not match expected sealed state/subject' );
         }
 
-        verifyAegisTokenOffline( phoneToken, { root: rootKp.publicKeyHex }, { expectedService: 'axon' } );
+        const verifier = new AegisVerifier().registerRootKey( 'root', rootKp.publicKeyHex );
+        verifier.verify( rootToken.toString() );
+        const verifiedPhone = verifier.verify( phoneToken.toString() );
 
-        let strippedRejected = false;
+        if(
+            !verifiedPhone.can( 'axon', 'topic:telemetry.sensors/user/u_ts_42', 'publish' )
+            || verifiedPhone.can( 'axon', 'topic:telemetry.sensors/user/u_other', 'publish' )
+        )
+        {
+            throw new Error( 'Verified Aegis phone token policy evaluation mismatch' );
+        }
+
+        const rootStr = rootToken.toString();
+        const tamperedWire = decodeBase64Url( rootStr.slice( rootStr.indexOf( '_' ) + 1 ) );
+        tamperedWire[ tamperedWire.length - 1 ] ^= 0xff;
+        const tamperedToken = `aegis_${ encodeBase64Url( tamperedWire ) }`;
+
+        let tamperedRejected = false;
 
         try
         {
-            verifyAegisTokenOffline( rootToken, { root: rootKp.publicKeyHex } );
+            verifier.verify( tamperedToken );
         }
         catch( _err )
         {
-            strippedRejected = true;
+            tamperedRejected = true;
         }
 
-        if( !strippedRejected )
+        if( !tamperedRejected )
         {
-            throw new Error( 'Expected unsealed Aegis root token to be rejected (anti-stripping)' );
+            throw new Error( 'Expected tampered tail-seed Aegis token to be rejected' );
         }
 
         let revokedRejected = false;
 
         try
         {
-            verifyAegisTokenOffline(
-                phoneToken,
-                { root: rootKp.publicKeyHex },
-                { revokedIds: [ 'ts-blk-phone' ] }
-            );
+            const revokedVerifier = new AegisVerifier()
+                .registerRootKey( 'root', rootKp.publicKeyHex )
+                .revokeId( 'ts-blk-phone', nowMs + 60_000 );
+            revokedVerifier.verify( phoneToken.toString() );
         }
         catch( _err )
         {
@@ -1112,49 +1117,43 @@ async function runTestSuite(): Promise<void>
             throw new Error( 'Expected revoked Aegis block ID to be rejected' );
         }
 
-        const bearerRoot = mintRootAegisToken(
+        const bearerRoot = AegisToken.create(
         {
-            environment        : 'live',
-            keyId              : 'root',
-            rootPrivateSeedHex : rootKp.seedHex,
-            bearerAttenuable   : true,
-            block              :
-            {
-                id       : 'ts-blk-bearer',
-                audience : 'axon',
-                rules    :
-                [
-                    {
-                        effect   : 'allow',
-                        service  : 'axon',
-                        resource : 'topic:**',
-                        actions  : [ 'publish', 'subscribe' ]
-                    }
-                ]
-            }
-        });
-
-        const bearerSealed = attenuateAegisToken( bearerRoot,
-        {
-            id          : 'ts-blk-bearer-sealed',
-            subject     : 'u_bearer',
-            expiresAtMs : nowMs + 60_000,
-            rules       :
+            keyId    : 'root',
+            rootSeed : rootKp.seedHex,
+            id       : 'ts-blk-bearer',
+            claims   : { sub: 'u_bearer' },
+            rules    :
             [
                 {
                     effect   : 'allow',
-                    service  : 'axon',
-                    resource : 'topic:telemetry.sensors/user/${sub}',
+                    domain   : 'axon',
+                    resource : 'topic:**',
                     actions  : [ 'publish', 'subscribe' ]
                 }
             ]
         });
 
-        const verifiedBearer = verifyAegisTokenOffline( bearerSealed, { root: rootKp.publicKeyHex } );
-
-        if( !verifiedBearer.sealed || verifiedBearer.subject !== 'u_bearer' )
+        const bearerSealed = bearerRoot.narrow(
         {
-            throw new Error( 'Bearer-attenuable sealing verification failed' );
+            id     : 'ts-blk-bearer-sealed',
+            expMs  : nowMs + 60_000,
+            rules  :
+            [
+                {
+                    effect   : 'allow',
+                    domain   : 'axon',
+                    resource : 'topic:telemetry.sensors/user/${sub}',
+                    actions  : [ 'publish', 'subscribe' ]
+                }
+            ]
+        }).seal();
+
+        const verifiedBearer = verifier.verify( bearerSealed.toString() );
+
+        if( !verifiedBearer.sealed || verifiedBearer.claims.sub !== 'u_bearer' )
+        {
+            throw new Error( 'Open-to-sealed (0x03) Aegis verification failed' );
         }
 
         const edgePort = await getFreePort();
@@ -1185,15 +1184,15 @@ async function runTestSuite(): Promise<void>
         {
             edgeProc = await startEdgeBinary( edgeTomlPath, edgePort );
 
-            // Unsealed token must be rejected by Rust axon-edge
+            // Tampered tail-seed token must be rejected by Rust axon-edge
             const badClient = new AxonClient(
             {
                 host       : '127.0.0.1',
                 port       : edgePort,
-                aegisToken : rootToken
+                aegisToken : tamperedToken
             });
 
-            let wireUnsealedRejected = false;
+            let wireTamperedRejected = false;
 
             try
             {
@@ -1201,16 +1200,16 @@ async function runTestSuite(): Promise<void>
             }
             catch( _err )
             {
-                wireUnsealedRejected = true;
+                wireTamperedRejected = true;
             }
             finally
             {
                 await badClient.disconnect();
             }
 
-            if( !wireUnsealedRejected )
+            if( !wireTamperedRejected )
             {
-                throw new Error( 'Expected unsealed TS Aegis token to be rejected by axon-edge' );
+                throw new Error( 'Expected tampered TS Aegis token to be rejected by axon-edge' );
             }
 
             // Connect ONE client to axon-edge and exercise PubSub + WorkQueue + Stream

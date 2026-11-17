@@ -640,9 +640,8 @@ fn test_aegis_attenuated_phone_e2e_across_axon_and_mqtt() {
     use std::time::{SystemTime, UNIX_EPOCH};
     use webergency_stack_core::net::{MqttPacket, MqttSubAck};
     use webergency_stack_core::security::Ed25519Keypair;
-    use webergency_stack_core::security::auth::{
-        ActionSet, AegisBlock, AegisToken, ApiKeyEnvironment,
-    };
+    use webergency_stack_core::security::auth::{AegisBlock, AegisToken, ClaimValue};
+    use webergency_stack_core::security::crypto::base64::{decode_url_safe, encode_url_safe};
 
     let rt = webergency_stack_core::rt::Builder::new_multi_thread()
         .build()
@@ -651,7 +650,6 @@ fn test_aegis_attenuated_phone_e2e_across_axon_and_mqtt() {
     rt.block_on(async {
         let dir = make_temp_dir("aegis_phone_e2e");
         let root_kp = Ed25519Keypair::generate().unwrap();
-        let node_kp = Ed25519Keypair::generate().unwrap();
 
         let ht_port = free_port();
         let ht_addr = format!("127.0.0.1:{}", ht_port);
@@ -706,49 +704,44 @@ fn test_aegis_attenuated_phone_e2e_across_axon_and_mqtt() {
             .unwrap_or_default()
             .as_millis() as u64;
 
-        // 1. Root mints a broad delegatable token delegated to Node's public key
-        let root_tok = AegisToken::mint_root(
-            ApiKeyEnvironment::Live,
+        // 1. Root mints an open-narrowable bearer token bound to subject "u_42"
+        let root_tok = AegisToken::create(
             "root",
             &root_kp,
             AegisBlock::builder()
                 .id("blk-root")
-                .audience("axon")
-                .allow(
-                    "axon",
-                    "topic:**",
-                    ActionSet::from_names(["publish", "subscribe"]),
-                )
-                .next_public_key(node_kp.public_key_bytes())
-                .build(),
+                .claim("sub", ClaimValue::String("u_42".into()))
+                .claim("roles", ClaimValue::StringList(vec!["super_admin".into()]))
+                .allow("axon", "topic:**", ["publish", "subscribe"])
+                .build()
+                .unwrap(),
         )
         .unwrap();
-        let raw_unsealed = root_tok.encode().unwrap();
 
-        // 2. Node offline-attenuates & seals for phone user u_42
+        // Corrupt tail_seed on open bearer token -> must be rejected by edge & MQTT
+        let raw_open = root_tok.to_string();
+        let mut open_wire = decode_url_safe(raw_open.split_once('_').unwrap().1).unwrap();
+        let wire_len = open_wire.len();
+        open_wire[wire_len - 1] ^= 0xff;
+        let tampered_open = format!("aegis_{}", encode_url_safe(&open_wire));
+
+        // 2. Narrow & seal (0x02) for phone user u_42
         let attenuated = root_tok
-            .attenuate_with_keypair(
-                &node_kp,
+            .narrow_with_seal(
                 AegisBlock::builder()
                     .id("blk-phone-u42")
-                    .subject("u_42")
-                    .expires_at_ms(now_ms + 60_000)
-                    .allow(
-                        "axon",
-                        "topic:challenge/#",
-                        ActionSet::from_names(["publish", "subscribe"]),
-                    )
-                    .allow(
-                        "axon",
-                        "topic:user/${sub}",
-                        ActionSet::from_names(["publish", "subscribe"]),
-                    )
-                    .build(),
+                    .exp_ms(now_ms + 60_000)
+                    .allow("axon", "topic:challenge/**", ["publish", "subscribe"])
+                    .allow("axon", "topic:user/${sub}", ["publish", "subscribe"])
+                    .build()
+                    .unwrap(),
+                true,
             )
             .unwrap();
+        assert!(attenuated.narrow(AegisBlock::builder().build().unwrap()).is_err());
         let phone_token = attenuated.encode().unwrap();
 
-        // 3. Anti-stripping: raw unsealed token must be rejected at Auth (0xA801) and MQTT CONNECT
+        // 3. Reject tampered tail_seed token at Auth (0xA801) and MQTT CONNECT
         {
             let stream = TcpStream::connect(edge.listen_addr).await.unwrap();
             let mut framed = Framed::new(stream, AxonFrameCodec::new(DEFAULT_MAX_FRAME_SIZE));
@@ -761,7 +754,7 @@ fn test_aegis_attenuated_phone_e2e_across_axon_and_mqtt() {
                 .await
                 .unwrap();
             let _ = framed.next().await.unwrap().unwrap();
-            let auth_payload = json::to_vec(&json::json!({ "token": raw_unsealed })).unwrap();
+            let auth_payload = json::to_vec(&json::json!({ "token": tampered_open })).unwrap();
             framed
                 .send(AxonFrame::Standard(StandardFrame::new(
                     StandardOpcode::Auth,
@@ -773,7 +766,7 @@ fn test_aegis_attenuated_phone_e2e_across_axon_and_mqtt() {
             match framed.next().await {
                 Some(Ok(AxonFrame::Standard(f))) => assert_eq!(f.opcode, StandardOpcode::Error),
                 other => panic!(
-                    "expected Error rejecting unsealed Aegis token, got {:?}",
+                    "expected Error rejecting tampered Aegis token, got {:?}",
                     other
                 ),
             }
@@ -787,9 +780,9 @@ fn test_aegis_attenuated_phone_e2e_across_axon_and_mqtt() {
                     clean_start: true,
                     keep_alive_secs: 30,
                     properties: MqttProperties::default(),
-                    client_id: "phone-unsealed".into(),
+                    client_id: "phone-tampered".into(),
                     username: Some("u_42".into()),
-                    password: Some(raw_unsealed.as_bytes().to_vec()),
+                    password: Some(tampered_open.as_bytes().to_vec()),
                 }),
                 MqttVersion::V5,
             ))
@@ -798,7 +791,7 @@ fn test_aegis_attenuated_phone_e2e_across_axon_and_mqtt() {
             match mqtt.next().await {
                 Some(Ok((MqttPacket::ConnAck(ack), _))) => assert_ne!(ack.reason_code, 0x00),
                 other => panic!(
-                    "expected non-zero MQTT ConnAck for unsealed token, got {:?}",
+                    "expected non-zero MQTT ConnAck for tampered token, got {:?}",
                     other
                 ),
             }
@@ -928,7 +921,7 @@ fn test_aegis_attenuated_phone_e2e_across_axon_and_mqtt() {
             }
         }
 
-        // 8. Direct axon-server Aegis auth & ACL enforcement check
+        // 8. Direct axon-server Aegis auth, ACL, and admin enforcement check
         {
             let mut direct = connect_and_auth(ht_addr.parse().unwrap(), &phone_token).await;
             subscribe(&mut direct, "events", "user/u_42").await;
@@ -946,71 +939,60 @@ fn test_aegis_attenuated_phone_e2e_across_axon_and_mqtt() {
                 Some(Ok(AxonFrame::Standard(f))) => assert_eq!(f.opcode, StandardOpcode::Error),
                 other => panic!("expected axon-server Error for user/u_99, got {:?}", other),
             }
+
+            // Even with roles=["super_admin"], inline topic-only rules must deny admin operations
+            let admin_req = json::to_vec(&json::json!({ "action": "cluster_status" })).unwrap();
+            direct
+                .send(AxonFrame::Standard(StandardFrame::new(
+                    StandardOpcode::Admin,
+                    61,
+                    Bytes::from(admin_req),
+                )))
+                .await
+                .unwrap();
+            match direct.next().await {
+                Some(Ok(AxonFrame::Standard(f))) => {
+                    assert_eq!(f.opcode, StandardOpcode::Error);
+                    let msg = std::str::from_utf8(&f.payload).unwrap_or("");
+                    assert!(
+                        msg.contains("Unauthorized"),
+                        "expected Unauthorized error, got {msg}"
+                    );
+                }
+                other => panic!(
+                    "expected axon-server Error denying admin for topic Aegis token, got {:?}",
+                    other
+                ),
+            }
         }
 
-        // 9. Bearer-attenuable sealing workflow
+        // 9. Open bearer narrow + seal (0x03) workflow
         {
-            let bearer_root = AegisToken::mint_root_bearer_attenuable(
-                ApiKeyEnvironment::Live,
+            let bearer_root = AegisToken::create(
                 "root",
                 &root_kp,
                 AegisBlock::builder()
                     .id("blk-bearer-root")
-                    .audience("axon")
-                    .allow(
-                        "axon",
-                        "topic:**",
-                        ActionSet::from_names(["publish", "subscribe"]),
-                    )
-                    .build(),
+                    .claim("sub", ClaimValue::String("u_77".into()))
+                    .allow("axon", "topic:**", ["publish", "subscribe"])
+                    .build()
+                    .unwrap(),
             )
             .unwrap();
-            let raw_bearer_unsealed = bearer_root.encode().unwrap();
 
-            // Raw unsealed bearer-attenuable token rejected
-            let stream = TcpStream::connect(edge.listen_addr).await.unwrap();
-            let mut framed = Framed::new(stream, AxonFrameCodec::new(DEFAULT_MAX_FRAME_SIZE));
-            framed
-                .send(AxonFrame::Standard(StandardFrame::new(
-                    StandardOpcode::Handshake,
-                    1,
-                    Bytes::from_static(br#"{"version":1}"#),
-                )))
-                .await
-                .unwrap();
-            let _ = framed.next().await.unwrap().unwrap();
-            let bad_auth = json::to_vec(&json::json!({ "token": raw_bearer_unsealed })).unwrap();
-            framed
-                .send(AxonFrame::Standard(StandardFrame::new(
-                    StandardOpcode::Auth,
-                    2,
-                    Bytes::from(bad_auth),
-                )))
-                .await
-                .unwrap();
-            match framed.next().await {
-                Some(Ok(AxonFrame::Standard(f))) => assert_eq!(f.opcode, StandardOpcode::Error),
-                other => panic!("expected Error for unsealed bearer root, got {:?}", other),
-            }
-
-            // Sealed bearer-attenuated token accepted
-            let sealed_bearer = bearer_root
-                .attenuate_bearer_and_seal(
+            let narrowed = bearer_root
+                .narrow(
                     AegisBlock::builder()
                         .id("blk-bearer-sealed")
-                        .subject("u_77")
-                        .expires_at_ms(now_ms + 60_000)
-                        .allow(
-                            "axon",
-                            "topic:user/${sub}",
-                            ActionSet::from_names(["publish", "subscribe"]),
-                        )
-                        .build(),
+                        .exp_ms(now_ms + 60_000)
+                        .allow("axon", "topic:user/${sub}", ["publish", "subscribe"])
+                        .build()
+                        .unwrap(),
                 )
-                .unwrap()
-                .encode()
                 .unwrap();
-            let mut authed = connect_and_auth(edge.listen_addr, &sealed_bearer).await;
+            let sealed_bearer = narrowed.seal().unwrap();
+            assert!(sealed_bearer.is_sealed());
+            let mut authed = connect_and_auth(edge.listen_addr, &sealed_bearer.to_string()).await;
             subscribe(&mut authed, "events", "user/u_77").await;
         }
 
@@ -1026,9 +1008,7 @@ fn test_edge_unified_workqueue_stream_proxy_and_failover() {
     use std::collections::BTreeMap;
     use std::time::{SystemTime, UNIX_EPOCH};
     use webergency_stack_core::security::Ed25519Keypair;
-    use webergency_stack_core::security::auth::{
-        ActionSet, AegisBlock, AegisToken, ApiKeyEnvironment,
-    };
+    use webergency_stack_core::security::auth::{AegisBlock, AegisToken, ClaimValue};
 
     let rt = webergency_stack_core::rt::Builder::new_multi_thread()
         .build()
@@ -1118,31 +1098,24 @@ root = "{root_pk}"
             .unwrap_or_default()
             .as_millis() as u64;
 
-        let tok = AegisToken::mint_root(
-            ApiKeyEnvironment::Live,
+        let tok = AegisToken::create_with_options(
+            "aegis",
             "root",
             &root_kp,
             AegisBlock::builder()
                 .id("blk-unified-client")
-                .subject("svc_worker")
-                .audience("axon")
-                .expires_at_ms(now_ms + 60_000)
-                .allow(
-                    "axon",
-                    "queue:jobs.resize",
-                    ActionSet::from_names(["publish", "subscribe", "ack", "read"]),
-                )
+                .claim("sub", ClaimValue::String("svc_worker".into()))
+                .exp_ms(now_ms + 60_000)
+                .allow("axon", "queue:jobs.resize", ["publish", "subscribe", "ack", "read"])
                 .allow(
                     "axon",
                     "queue:audit.events",
-                    ActionSet::from_names(["publish", "subscribe", "ack", "read"]),
+                    ["publish", "subscribe", "ack", "read"],
                 )
-                .allow(
-                    "axon",
-                    "topic:events/#",
-                    ActionSet::from_names(["publish", "subscribe"]),
-                )
-                .build(),
+                .allow("axon", "topic:events/**", ["publish", "subscribe"])
+                .build()
+                .unwrap(),
+            true,
         )
         .unwrap()
         .encode()

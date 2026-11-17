@@ -225,7 +225,12 @@ pub async fn handle_mqtt_client<S: AsyncStream>(
                             &config.mqtt_default_queue,
                         );
 
-                        if !auth_state.is_authorized("publish", queue, Some(topic)) {
+                        if !auth_state.is_authorized(
+                            &config.aegis_verifier,
+                            "publish",
+                            queue,
+                            Some(topic),
+                        ) {
                             if pub_pkt.qos != MqttQoS::AtMostOnce
                                 && let Some(pid) = pub_pkt.packet_id
                             {
@@ -274,7 +279,12 @@ pub async fn handle_mqtt_client<S: AsyncStream>(
                                 explicit_q,
                                 &config.mqtt_default_queue,
                             );
-                            if !auth_state.is_authorized("subscribe", queue, Some(pattern)) {
+                            if !auth_state.is_authorized(
+                                &config.aegis_verifier,
+                                "subscribe",
+                                queue,
+                                Some(pattern),
+                            ) {
                                 return_codes.push(if version == MqttVersion::V5 {
                                     0x87
                                 } else {

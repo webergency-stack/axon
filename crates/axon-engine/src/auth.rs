@@ -5,7 +5,8 @@ use webergency_stack_core::codec::{ConfigValue as Value, FromJson, ToJson};
 use webergency_stack_core::error::{CodecError, SecurityError};
 use webergency_stack_core::json;
 use webergency_stack_core::security::auth::jwt::decode_hs256;
-use webergency_stack_core::security::auth::{AegisVerifier, VerifiedAegisToken};
+use std::sync::Arc;
+use webergency_stack_core::security::auth::{AegisVerifier, ClaimValue, VerifiedAegisToken};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AuthError {
@@ -26,7 +27,7 @@ impl fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AuthIdentity {
     pub subject: String,
     pub role: String,
@@ -139,12 +140,44 @@ pub enum JwtAlgorithm {
     Hs256(Vec<u8>),
 }
 
+/// Extracts an identity strictly from Block 0 claims so child blocks cannot inject identity fields.
+pub fn identity_from_aegis(verified: VerifiedAegisToken) -> AuthIdentity {
+    let block0 = verified.block0_claims();
+    let subject = block0
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| "aegis".to_string());
+    let tenant_id = block0
+        .get("tenant")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(default_tenant_id);
+    let mut roles = match block0.get("roles") {
+        Some(ClaimValue::StringList(list)) => list.clone(),
+        Some(ClaimValue::String(single)) => vec![single.clone()],
+        _ => Vec::new(),
+    };
+    roles.retain(|r| !r.is_empty());
+    let role = roles
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "aegis".to_string());
+    AuthIdentity {
+        subject,
+        role,
+        tenant_id,
+        roles,
+        aegis: Some(verified),
+    }
+}
+
 #[derive(Debug)]
 pub struct AuthProvider {
     /// Maps SHA-256 hex digest of static token -> AuthIdentity
     static_tokens: HashMap<String, AuthIdentity>,
     jwt_secret: Option<Vec<u8>>,
-    aegis_verifier: AegisVerifier,
+    aegis_verifier: Arc<AegisVerifier>,
 }
 
 impl Default for AuthProvider {
@@ -152,7 +185,7 @@ impl Default for AuthProvider {
         Self {
             static_tokens: HashMap::new(),
             jwt_secret: None,
-            aegis_verifier: AegisVerifier::for_service("axon"),
+            aegis_verifier: Arc::new(AegisVerifier::new()),
         }
     }
 }
@@ -160,6 +193,15 @@ impl Default for AuthProvider {
 impl AuthProvider {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_aegis_verifier(mut self, verifier: Arc<AegisVerifier>) -> Self {
+        self.aegis_verifier = verifier;
+        self
+    }
+
+    pub fn aegis_verifier(&self) -> &Arc<AegisVerifier> {
+        &self.aegis_verifier
     }
 
     pub fn register_aegis_root_key_hex(
@@ -171,8 +213,8 @@ impl AuthProvider {
             .register_root_key_hex(key_id, pubkey_hex)
     }
 
-    pub fn revoke_aegis_token(&self, token_id: impl Into<String>) {
-        self.aegis_verifier.revoke_id(token_id);
+    pub fn revoke_aegis_token(&self, token_id: impl Into<String>, expires_at_ms: Option<u64>) {
+        self.aegis_verifier.revoke_token(token_id, expires_at_ms);
     }
 
     pub fn add_static_token(&mut self, token: &str, identity: AuthIdentity) {
@@ -185,30 +227,12 @@ impl AuthProvider {
     }
 
     pub fn authenticate_token(&self, token: &str) -> Result<AuthIdentity, AuthError> {
-        if token.starts_with("aegis_") {
-            match self.aegis_verifier.verify(token) {
-                Ok(verified) => {
-                    let subject = verified
-                        .subject
-                        .clone()
-                        .unwrap_or_else(|| "aegis".to_string());
-                    let tenant_id = verified.tenant_id.clone().unwrap_or_else(default_tenant_id);
-                    let roles = verified.roles.clone();
-                    let role = roles
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "aegis".to_string());
-                    return Ok(AuthIdentity {
-                        subject,
-                        role,
-                        tenant_id,
-                        roles,
-                        aegis: Some(verified),
-                    });
-                }
-                Err(SecurityError::TokenExpired) => return Err(AuthError::TokenExpired),
-                Err(_) => return Err(AuthError::InvalidToken),
-            }
+        if !token.starts_with("sk_") && self.aegis_verifier.matches_prefix(token) {
+            return match self.aegis_verifier.verify(token) {
+                Ok(verified) => Ok(identity_from_aegis(verified)),
+                Err(SecurityError::TokenExpired) => Err(AuthError::TokenExpired),
+                Err(_) => Err(AuthError::InvalidToken),
+            };
         }
         let digest = hex::encode(crc32(token.as_bytes()).to_be_bytes());
         if let Some(id) = self.static_tokens.get(&digest) {

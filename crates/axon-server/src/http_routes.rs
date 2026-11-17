@@ -216,6 +216,11 @@ async fn auth_middleware(
                     .authenticate_dynamic(tok, None),
             };
             match resolved {
+                Some(id) if id.aegis.is_some() => {
+                    return unauthorized_text(
+                        "UNAUTHORIZED: Aegis tokens are not supported on HTTP routes",
+                    );
+                }
                 Some(id) => {
                     let eff_tenant = if id.tenant_id != "*" && id.tenant_id != "default" {
                         if let Some(ref ht) = header_tenant

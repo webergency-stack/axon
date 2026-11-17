@@ -29,7 +29,7 @@ export type ConnectionOptions =
     host                ?: string
     port                ?: number
     token               ?: string
-    aegisToken          ?: string
+    aegisToken          ?: string | { toString(): string }
     apiKey              ?: string
     tenantId            ?: string
     subject             ?: string
@@ -476,8 +476,7 @@ export class AxonConnection
     {
         const rawApiKey = this.#options.apiKey
             ?? ( this.#options.token?.startsWith( 'sk_' ) ? this.#options.token : undefined );
-        const aegisToken = this.#options.aegisToken
-            ?? ( this.#options.token?.startsWith( 'aegis_' ) ? this.#options.token : undefined );
+        const aegisToken = this.#options.aegisToken?.toString();
 
         const authPayload: Record<string, any> =
         {

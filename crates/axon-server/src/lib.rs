@@ -160,6 +160,7 @@ impl AxonServer {
         // overwriting any queues/messages already recovered from snapshot
         {
             let mut acls_guard = acl_engine.write().await;
+            acls_guard.set_aegis_verifier(auth_provider.aegis_verifier().clone());
             for acl in &config.acls {
                 let mut perms = Vec::new();
                 for p_str in &acl.permissions {

@@ -1602,9 +1602,32 @@ impl ConnectionHandler {
             }
         };
 
-        // Enforce tenant binding: if identity is bound to a specific non-default tenant,
-        // reject attempts to impersonate another tenant via client_tenant.
-        if identity.tenant_id != "*"
+        // Enforce tenant and subject binding: Aegis tokens always bind both tenant and subject
+        // strictly from verified Block 0 claims. Legacy non-default tokens bind their tenant.
+        if identity.aegis.is_some() {
+            if let Some(ref req_t) = client_tenant
+                && req_t != &identity.tenant_id
+            {
+                let err_frame = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Authentication failed: Aegis token tenant mismatch"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+                return true;
+            }
+            if let Some(ref req_sub) = client_subject
+                && req_sub != &identity.subject
+            {
+                let err_frame = StandardFrame::new(
+                    StandardOpcode::Error,
+                    correlation_id,
+                    Bytes::from("Authentication failed: Aegis token subject mismatch"),
+                );
+                let _ = control_tx.send(AxonFrame::Standard(err_frame)).await;
+                return true;
+            }
+        } else if identity.tenant_id != "*"
             && identity.tenant_id != "default"
             && let Some(ref req_t) = client_tenant
             && req_t != &identity.tenant_id
@@ -1618,7 +1641,9 @@ impl ConnectionHandler {
             return true;
         }
 
-        let effective_tenant = if identity.tenant_id != "*" && identity.tenant_id != "default" {
+        let effective_tenant = if identity.aegis.is_some()
+            || (identity.tenant_id != "*" && identity.tenant_id != "default")
+        {
             identity.tenant_id.clone()
         } else {
             client_tenant.unwrap_or_else(|| identity.tenant_id.clone())
@@ -1663,7 +1688,11 @@ impl ConnectionHandler {
         self.authenticated_roles = identity.get_roles();
         self.authenticated_role = Some(identity.role.clone());
         self.authenticated_aegis = identity.aegis.clone();
-        let session_id = client_subject.unwrap_or(identity.subject);
+        let session_id = if identity.aegis.is_some() {
+            identity.subject.clone()
+        } else {
+            client_subject.unwrap_or(identity.subject)
+        };
         self.session_id = Some(session_id.clone());
         self.grace_ms = grace_ms;
 
@@ -3184,19 +3213,21 @@ impl ConnectionHandler {
             }
         };
 
-        let is_super_admin = {
-            let acls = self.ctx.state_machine.acls().read().await;
-            acls.is_authorized_tenant(
-                &self.authenticated_tenant,
-                &self.authenticated_roles,
-                Permission::Admin,
-                "*",
-            ) || self
-                .authenticated_roles
-                .iter()
-                .any(|r| r == "admin" || r == "SuperAdmin")
-                || self.authenticated_role.as_deref() == Some("admin")
-        };
+        let is_super_admin = self.authenticated_aegis.is_none()
+            && {
+                let acls = self.ctx.state_machine.acls().read().await;
+                acls.is_authorized_tenant(
+                    &self.authenticated_tenant,
+                    &self.authenticated_roles,
+                    Permission::Admin,
+                    "*",
+                ) || self
+                    .authenticated_roles
+                    .iter()
+                    .any(|r| r == "admin" || r == "SuperAdmin")
+                    || self.authenticated_role.as_deref() == Some("admin")
+            };
+        let now_ms = current_time_ms();
 
         let admin_req = match admin_req {
             AdminRequest::CreateQueue {
@@ -3212,16 +3243,22 @@ impl ConnectionHandler {
                 let scoped_name = self.scoped_queue(&name);
                 if !is_super_admin {
                     let acls = self.ctx.state_machine.acls().read().await;
-                    if !acls.is_authorized_tenant(
+                    if !acls.authorize_with_aegis(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
                         Permission::QueueCreate,
                         &scoped_name,
-                    ) && !acls.is_authorized_tenant(
+                        None,
+                        now_ms,
+                    ) && !acls.authorize_with_aegis(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
                         Permission::TenantAdmin,
                         "*",
+                        None,
+                        now_ms,
                     ) {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
@@ -3264,16 +3301,22 @@ impl ConnectionHandler {
                 let scoped_name = self.scoped_queue(&name);
                 if !is_super_admin {
                     let acls = self.ctx.state_machine.acls().read().await;
-                    if !acls.is_authorized_tenant(
+                    if !acls.authorize_with_aegis(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
                         Permission::QueueDelete,
                         &scoped_name,
-                    ) && !acls.is_authorized_tenant(
+                        None,
+                        now_ms,
+                    ) && !acls.authorize_with_aegis(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
                         Permission::TenantAdmin,
                         "*",
+                        None,
+                        now_ms,
                     ) {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
@@ -3290,21 +3333,30 @@ impl ConnectionHandler {
                 let scoped_name = self.scoped_queue(&name);
                 if !is_super_admin {
                     let acls = self.ctx.state_machine.acls().read().await;
-                    if !acls.is_authorized_tenant(
+                    if !acls.authorize_with_aegis(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
                         Permission::QueuePurge,
                         &scoped_name,
-                    ) && !acls.is_authorized_tenant(
+                        None,
+                        now_ms,
+                    ) && !acls.authorize_with_aegis(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
                         Permission::QueueDelete,
                         &scoped_name,
-                    ) && !acls.is_authorized_tenant(
+                        None,
+                        now_ms,
+                    ) && !acls.authorize_with_aegis(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
                         Permission::TenantAdmin,
                         "*",
+                        None,
+                        now_ms,
                     ) {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
@@ -3326,16 +3378,22 @@ impl ConnectionHandler {
                 let scoped_target = self.scoped_queue(&target_queue);
                 if !is_super_admin {
                     let acls = self.ctx.state_machine.acls().read().await;
-                    if !acls.is_authorized_tenant(
+                    if !acls.authorize_with_aegis(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
                         Permission::DlqReplay,
                         &scoped_dlq,
-                    ) && !acls.is_authorized_tenant(
+                        None,
+                        now_ms,
+                    ) && !acls.authorize_with_aegis(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
                         Permission::TenantAdmin,
                         "*",
+                        None,
+                        now_ms,
                     ) {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
@@ -3360,13 +3418,26 @@ impl ConnectionHandler {
             } => {
                 if !is_super_admin {
                     let acls = self.ctx.state_machine.acls().read().await;
-                    if !acls.can_manage_identity(
-                        &self.authenticated_tenant,
-                        &self.authenticated_roles,
-                        &tenant_id,
-                        &role,
-                        &permissions,
-                    ) {
+                    let aegis_allowed = self.authenticated_aegis.is_none()
+                        || (acls.authorize_with_aegis(
+                            &self.authenticated_tenant,
+                            &self.authenticated_roles,
+                            self.authenticated_aegis.as_ref(),
+                            Permission::TenantAdmin,
+                            "*",
+                            None,
+                            now_ms,
+                        ) && (self.authenticated_tenant == "*"
+                            || tenant_id == self.authenticated_tenant));
+                    if !aegis_allowed
+                        || !acls.can_manage_identity(
+                            &self.authenticated_tenant,
+                            &self.authenticated_roles,
+                            &tenant_id,
+                            &role,
+                            &permissions,
+                        )
+                    {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
@@ -3387,7 +3458,7 @@ impl ConnectionHandler {
             }
             AdminRequest::DeleteTenantAcl { tenant_id } => {
                 if !is_super_admin {
-                    if tenant_id != self.authenticated_tenant {
+                    if self.authenticated_tenant != "*" && tenant_id != self.authenticated_tenant {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
@@ -3397,16 +3468,22 @@ impl ConnectionHandler {
                         return;
                     }
                     let acls = self.ctx.state_machine.acls().read().await;
-                    if !acls.is_authorized_tenant(
+                    if !acls.authorize_with_aegis(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
                         Permission::TenantAdmin,
                         "*",
-                    ) && !acls.is_authorized_tenant(
+                        None,
+                        now_ms,
+                    ) && !acls.authorize_with_aegis(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
                         Permission::UserManage,
                         "*",
+                        None,
+                        now_ms,
                     ) {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
@@ -3434,13 +3511,34 @@ impl ConnectionHandler {
                     };
                 if !is_super_admin {
                     let acls = self.ctx.state_machine.acls().read().await;
-                    if !acls.can_manage_identity(
-                        &self.authenticated_tenant,
-                        &self.authenticated_roles,
-                        &effective_target_tenant,
-                        &role,
-                        &permissions,
-                    ) {
+                    let aegis_allowed = self.authenticated_aegis.is_none()
+                        || ((acls.authorize_with_aegis(
+                            &self.authenticated_tenant,
+                            &self.authenticated_roles,
+                            self.authenticated_aegis.as_ref(),
+                            Permission::UserManage,
+                            "*",
+                            None,
+                            now_ms,
+                        ) || acls.authorize_with_aegis(
+                            &self.authenticated_tenant,
+                            &self.authenticated_roles,
+                            self.authenticated_aegis.as_ref(),
+                            Permission::TenantAdmin,
+                            "*",
+                            None,
+                            now_ms,
+                        )) && (self.authenticated_tenant == "*"
+                            || effective_target_tenant == self.authenticated_tenant));
+                    if !aegis_allowed
+                        || !acls.can_manage_identity(
+                            &self.authenticated_tenant,
+                            &self.authenticated_roles,
+                            &effective_target_tenant,
+                            &role,
+                            &permissions,
+                        )
+                    {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
@@ -3466,6 +3564,34 @@ impl ConnectionHandler {
             } => {
                 let effective_tenant_filter = if is_super_admin {
                     tenant_id
+                } else if self.authenticated_tenant == "*" && self.authenticated_aegis.is_some() {
+                    let acls = self.ctx.state_machine.acls().read().await;
+                    if !acls.authorize_with_aegis(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
+                        Permission::UserManage,
+                        "*",
+                        None,
+                        now_ms,
+                    ) && !acls.authorize_with_aegis(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
+                        Permission::TenantAdmin,
+                        "*",
+                        None,
+                        now_ms,
+                    ) {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from("Unauthorized: user:manage permission required"),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                    tenant_id
                 } else {
                     if let Some(ref req_t) = tenant_id
                         && req_t != &self.authenticated_tenant
@@ -3479,16 +3605,22 @@ impl ConnectionHandler {
                         return;
                     }
                     let acls = self.ctx.state_machine.acls().read().await;
-                    if !acls.is_authorized_tenant(
+                    if !acls.authorize_with_aegis(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
                         Permission::UserManage,
                         "*",
-                    ) && !acls.is_authorized_tenant(
+                        None,
+                        now_ms,
+                    ) && !acls.authorize_with_aegis(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
                         Permission::TenantAdmin,
                         "*",
+                        None,
+                        now_ms,
                     ) {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
@@ -3520,13 +3652,34 @@ impl ConnectionHandler {
                     };
                 if !is_super_admin {
                     let acls = self.ctx.state_machine.acls().read().await;
-                    if !acls.can_manage_identity(
-                        &self.authenticated_tenant,
-                        &self.authenticated_roles,
-                        &effective_target_tenant,
-                        &role,
-                        &permissions,
-                    ) {
+                    let aegis_allowed = self.authenticated_aegis.is_none()
+                        || ((acls.authorize_with_aegis(
+                            &self.authenticated_tenant,
+                            &self.authenticated_roles,
+                            self.authenticated_aegis.as_ref(),
+                            Permission::UserManage,
+                            "*",
+                            None,
+                            now_ms,
+                        ) || acls.authorize_with_aegis(
+                            &self.authenticated_tenant,
+                            &self.authenticated_roles,
+                            self.authenticated_aegis.as_ref(),
+                            Permission::TenantAdmin,
+                            "*",
+                            None,
+                            now_ms,
+                        )) && (self.authenticated_tenant == "*"
+                            || effective_target_tenant == self.authenticated_tenant));
+                    if !aegis_allowed
+                        || !acls.can_manage_identity(
+                            &self.authenticated_tenant,
+                            &self.authenticated_roles,
+                            &effective_target_tenant,
+                            &role,
+                            &permissions,
+                        )
+                    {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
                             correlation_id,
@@ -3549,6 +3702,34 @@ impl ConnectionHandler {
             AdminRequest::RemoveUser { name, tenant_id } => {
                 let effective_tenant_filter = if is_super_admin {
                     tenant_id
+                } else if self.authenticated_tenant == "*" && self.authenticated_aegis.is_some() {
+                    let acls = self.ctx.state_machine.acls().read().await;
+                    if !acls.authorize_with_aegis(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
+                        Permission::UserManage,
+                        "*",
+                        None,
+                        now_ms,
+                    ) && !acls.authorize_with_aegis(
+                        &self.authenticated_tenant,
+                        &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
+                        Permission::TenantAdmin,
+                        "*",
+                        None,
+                        now_ms,
+                    ) {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from("Unauthorized: user:manage permission required"),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
+                    tenant_id
                 } else {
                     if let Some(ref req_t) = tenant_id
                         && req_t != &self.authenticated_tenant
@@ -3562,16 +3743,22 @@ impl ConnectionHandler {
                         return;
                     }
                     let acls = self.ctx.state_machine.acls().read().await;
-                    if !acls.is_authorized_tenant(
+                    if !acls.authorize_with_aegis(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
                         Permission::UserManage,
                         "*",
-                    ) && !acls.is_authorized_tenant(
+                        None,
+                        now_ms,
+                    ) && !acls.authorize_with_aegis(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
                         Permission::TenantAdmin,
                         "*",
+                        None,
+                        now_ms,
                     ) {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
@@ -3591,16 +3778,22 @@ impl ConnectionHandler {
             AdminRequest::ClusterStatus => {
                 if !is_super_admin {
                     let acls = self.ctx.state_machine.acls().read().await;
-                    if !acls.is_authorized_tenant(
+                    if !acls.authorize_with_aegis(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
                         Permission::TenantAdmin,
                         "*",
-                    ) && !acls.is_authorized_tenant(
+                        None,
+                        now_ms,
+                    ) && !acls.authorize_with_aegis(
                         &self.authenticated_tenant,
                         &self.authenticated_roles,
+                        self.authenticated_aegis.as_ref(),
                         Permission::StateRead,
                         "*",
+                        None,
+                        now_ms,
                     ) {
                         let err = StandardFrame::new(
                             StandardOpcode::Error,
@@ -3615,13 +3808,29 @@ impl ConnectionHandler {
             }
             _ => {
                 if !is_super_admin {
-                    let err = StandardFrame::new(
-                        StandardOpcode::Error,
-                        correlation_id,
-                        Bytes::from("Unauthorized: admin permission required"),
-                    );
-                    let _ = control_tx.send(AxonFrame::Standard(err)).await;
-                    return;
+                    let aegis_admin = if self.authenticated_aegis.is_some() {
+                        let acls = self.ctx.state_machine.acls().read().await;
+                        acls.authorize_with_aegis(
+                            &self.authenticated_tenant,
+                            &self.authenticated_roles,
+                            self.authenticated_aegis.as_ref(),
+                            Permission::Admin,
+                            "*",
+                            None,
+                            now_ms,
+                        )
+                    } else {
+                        false
+                    };
+                    if !aegis_admin {
+                        let err = StandardFrame::new(
+                            StandardOpcode::Error,
+                            correlation_id,
+                            Bytes::from("Unauthorized: admin permission required"),
+                        );
+                        let _ = control_tx.send(AxonFrame::Standard(err)).await;
+                        return;
+                    }
                 }
                 admin_req
             }

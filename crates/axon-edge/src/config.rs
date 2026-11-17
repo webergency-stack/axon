@@ -93,7 +93,7 @@ impl Default for EdgeConfig {
             mqtt_default_queue: "mqtt".to_string(),
             allow_anonymous: true,
             static_tokens: HashMap::new(),
-            aegis_verifier: Arc::new(AegisVerifier::for_service("axon")),
+            aegis_verifier: Arc::new(AegisVerifier::new()),
             tls: None,
         }
     }
@@ -234,6 +234,13 @@ impl EdgeConfig {
         }
 
         if let Some(auth_obj) = obj.get("auth").and_then(|v| v.as_object()) {
+            if let Some(prefix) = auth_obj.get("aegis_prefix").and_then(|v| v.as_str())
+                && !prefix.is_empty()
+            {
+                let verifier = AegisVerifier::for_prefix(prefix)
+                    .map_err(|e| format!("Invalid auth.aegis_prefix '{prefix}': {e}"))?;
+                cfg.aegis_verifier = Arc::new(verifier);
+            }
             if let Some(allow) = auth_obj.get("allow_anonymous").and_then(|v| v.as_bool()) {
                 cfg.allow_anonymous = allow;
             }
@@ -334,6 +341,12 @@ impl EdgeConfig {
             if env_explicit_anon.is_none() {
                 self.allow_anonymous = false;
             }
+        }
+        if let Ok(v) = std::env::var("AXON_EDGE_AEGIS_PREFIX")
+            && !v.is_empty()
+            && let Ok(verifier) = AegisVerifier::for_prefix(v)
+        {
+            self.aegis_verifier = Arc::new(verifier);
         }
         if let Ok(v) = std::env::var("AXON_EDGE_AEGIS_ROOT_KEYS")
             && !v.is_empty()

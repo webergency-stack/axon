@@ -51,6 +51,7 @@ impl ClientAuthState {
 
     pub(crate) fn is_authorized(
         &self,
+        verifier: &webergency_stack_core::security::auth::AegisVerifier,
         action: &str,
         queue: &str,
         topic_or_pattern: Option<&str>,
@@ -59,21 +60,33 @@ impl ClientAuthState {
             Self::Unauthenticated => false,
             Self::Anonymous | Self::StaticToken(_) => true,
             Self::Aegis(tok) => {
-                if tok.is_expired_at(current_unix_ms()) {
+                if !verifier.is_verified_token_active(tok, current_unix_ms()) {
                     return false;
                 }
                 let candidates: Vec<String> =
                     if let Some(t) = topic_or_pattern.filter(|s| !s.is_empty()) {
+                        let raw_t = t.strip_prefix("topic:").unwrap_or(t);
+                        let raw_q = queue.strip_prefix("queue:").unwrap_or(queue);
+                        let Some(norm_t) = axon_engine::normalize_mqtt_filter_to_aegis(raw_t) else {
+                            return false;
+                        };
+                        let Some(norm_q) = axon_engine::normalize_mqtt_filter_to_aegis(raw_q) else {
+                            return false;
+                        };
                         vec![
-                            format!("topic:{}/{}", queue, t),
-                            format!("topic:{}", t),
-                            format!("queue:{}", queue),
+                            format!("topic:{}/{}", norm_q, norm_t),
+                            format!("topic:{}", norm_t),
+                            format!("queue:{}", norm_q),
                         ]
                     } else {
-                        vec![format!("queue:{}", queue), format!("topic:{}", queue)]
+                        let raw_q = queue.strip_prefix("queue:").unwrap_or(queue);
+                        let Some(norm_q) = axon_engine::normalize_mqtt_filter_to_aegis(raw_q) else {
+                            return false;
+                        };
+                        vec![format!("queue:{}", norm_q), format!("topic:{}", norm_q)]
                     };
-                let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-                tok.authorize_any_resource("axon", &refs, action, None)
+                let refs: Vec<(&str, &str)> = candidates.iter().map(|c| ("axon", c.as_str())).collect();
+                tok.can_any(&refs, action, None)
             }
         }
     }
@@ -83,7 +96,8 @@ pub(crate) fn authenticate_token_candidate(
     token: &str,
     config: &EdgeConfig,
 ) -> Result<ClientAuthState, String> {
-    if token.starts_with("aegis_") {
+    if !token.is_empty() && !token.starts_with("sk_") && config.aegis_verifier.matches_prefix(token)
+    {
         return match config.aegis_verifier.verify(token) {
             Ok(verified) => Ok(ClientAuthState::Aegis(Box::new(verified))),
             Err(e) => Err(format!("Aegis verification failed: {}", e)),
@@ -92,6 +106,10 @@ pub(crate) fn authenticate_token_candidate(
 
     if let Some(subj) = config.static_tokens.get(token) {
         return Ok(ClientAuthState::StaticToken(subj.clone()));
+    }
+
+    if !token.is_empty() {
+        return Err("Unauthorized: invalid token".to_string());
     }
 
     if config.allow_anonymous {
@@ -383,7 +401,16 @@ fn process_axon_frame(
                     match authenticate_token_candidate(&tok, config) {
                         Ok(state) => {
                             let (subject, exp_ms) = match &state {
-                                ClientAuthState::Aegis(v) => (v.subject.clone(), v.expires_at_ms),
+                                ClientAuthState::Aegis(v) => (
+                                    Some(
+                                        v.block0_claims()
+                                            .get("sub")
+                                            .and_then(|c| c.as_str())
+                                            .unwrap_or("aegis")
+                                            .to_string(),
+                                    ),
+                                    v.expires_at_ms(),
+                                ),
                                 ClientAuthState::StaticToken(s) => (Some(s.clone()), None),
                                 _ => (None, None),
                             };
@@ -418,7 +445,8 @@ fn process_axon_frame(
                         return true;
                     };
                     let pat_opt = (!pattern.is_empty()).then_some(pattern.as_str());
-                    if !auth_state.is_authorized("subscribe", &queue, pat_opt) {
+                    if !auth_state.is_authorized(&config.aegis_verifier, "subscribe", &queue, pat_opt)
+                    {
                         send_error(tx, corr, "Unauthorized: subscribe denied by Aegis policy");
                         return true;
                     }
@@ -460,7 +488,12 @@ fn process_axon_frame(
                         return true;
                     };
                     let topic_opt = (!topic.is_empty()).then_some(topic.as_str());
-                    if !auth_state.is_authorized("publish", &queue, topic_opt) {
+                    if !auth_state.is_authorized(
+                        &config.aegis_verifier,
+                        "publish",
+                        &queue,
+                        topic_opt,
+                    ) {
                         send_error(tx, corr, "Unauthorized: publish denied by Aegis policy");
                         return true;
                     }
@@ -505,8 +538,14 @@ fn process_axon_frame(
                         send_error(tx, corr, "Invalid stateful request payload");
                         return true;
                     };
-                    let allowed = auth_state.is_authorized("ack", &queue, None)
-                        || auth_state.is_authorized("subscribe", &queue, None);
+                    let allowed =
+                        auth_state.is_authorized(&config.aegis_verifier, "ack", &queue, None)
+                            || auth_state.is_authorized(
+                                &config.aegis_verifier,
+                                "subscribe",
+                                &queue,
+                                None,
+                            );
                     if !allowed {
                         send_error(tx, corr, "Unauthorized: acknowledge denied by Aegis policy");
                         return true;
@@ -525,8 +564,17 @@ fn process_axon_frame(
                         send_error(tx, corr, "Invalid FETCH_OFFSET payload");
                         return true;
                     };
-                    let allowed = auth_state.is_authorized("subscribe", &queue, None)
-                        || auth_state.is_authorized("read", &queue, None);
+                    let allowed = auth_state.is_authorized(
+                        &config.aegis_verifier,
+                        "subscribe",
+                        &queue,
+                        None,
+                    ) || auth_state.is_authorized(
+                        &config.aegis_verifier,
+                        "read",
+                        &queue,
+                        None,
+                    );
                     if !allowed {
                         send_error(
                             tx,
