@@ -738,7 +738,11 @@ fn test_aegis_attenuated_phone_e2e_across_axon_and_mqtt() {
                 true,
             )
             .unwrap();
-        assert!(attenuated.narrow(AegisBlock::builder().build().unwrap()).is_err());
+        assert!(
+            attenuated
+                .narrow(AegisBlock::builder().build().unwrap())
+                .is_err()
+        );
         let phone_token = attenuated.encode().unwrap();
 
         // 3. Reject tampered tail_seed token at Auth (0xA801) and MQTT CONNECT
@@ -1106,7 +1110,11 @@ root = "{root_pk}"
                 .id("blk-unified-client")
                 .claim("sub", ClaimValue::String("svc_worker".into()))
                 .exp_ms(now_ms + 60_000)
-                .allow("axon", "queue:jobs.resize", ["publish", "subscribe", "ack", "read"])
+                .allow(
+                    "axon",
+                    "queue:jobs.resize",
+                    ["publish", "subscribe", "ack", "read"],
+                )
                 .allow(
                     "axon",
                     "queue:audit.events",

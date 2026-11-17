@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use webergency_stack_core::codec::crc32::crc32;
 use webergency_stack_core::codec::{ConfigValue as Value, FromJson, ToJson};
 use webergency_stack_core::error::{CodecError, SecurityError};
 use webergency_stack_core::json;
 use webergency_stack_core::security::auth::jwt::decode_hs256;
-use std::sync::Arc;
 use webergency_stack_core::security::auth::{AegisVerifier, ClaimValue, VerifiedAegisToken};
 
 #[derive(Debug, PartialEq, Eq)]

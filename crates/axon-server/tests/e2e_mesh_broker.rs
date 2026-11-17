@@ -3701,6 +3701,11 @@ fn test_http_routes_reject_aegis_bearer_tokens() {
         );
         let resp = router.dispatch(req).await;
         assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+        let body = String::from_utf8_lossy(&resp.body.into_bytes().await.unwrap()).into_owned();
+        assert!(
+            body.contains("Aegis tokens are not supported on HTTP routes"),
+            "unexpected 401 body: {body}"
+        );
 
         server.shutdown().await;
     });

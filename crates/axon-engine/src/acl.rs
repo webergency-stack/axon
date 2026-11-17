@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 use webergency_stack_core::codec::{ConfigValue as Value, FromJson, ToJson};
 use webergency_stack_core::error::{CodecError, SecurityError};
 use webergency_stack_core::json;
 use webergency_stack_core::security::auth::{
-    AegisVerifier, ApiKeyEnvironment, ApiKeyService, ApiKeyStore, PolicyRule, PublicApiKey,
+    AegisVerifier, ApiKeyEnvironment, ApiKeyService, ApiKeyStore, Effect, PolicyRule, PublicApiKey,
     VerifiedAegisToken,
 };
 use webergency_stack_core::security::crypto::{Sha256, constant_time_eq, to_hex};
@@ -237,10 +238,17 @@ pub fn permission_to_aegis_action(perm: Permission) -> &'static str {
     }
 }
 
-/// Validates and translates MQTT `+`/`#` wildcards into canonical Aegis `*`/`**` segments.
-pub fn normalize_mqtt_filter_to_aegis(filter: &str) -> Option<String> {
+fn normalize_mqtt_filter_cow(filter: &str) -> Option<Cow<'_, str>> {
     if filter.is_empty() {
         return None;
+    }
+    if !filter.contains("//")
+        && !filter.starts_with('/')
+        && !filter.ends_with('/')
+        && !filter.contains('#')
+        && !filter.contains('+')
+    {
+        return Some(Cow::Borrowed(filter));
     }
     let segs: Vec<&str> = filter.split('/').collect();
     if segs.iter().any(|s| s.is_empty()) {
@@ -261,7 +269,34 @@ pub fn normalize_mqtt_filter_to_aegis(filter: &str) -> Option<String> {
             out.push(*seg);
         }
     }
-    Some(out.join("/"))
+    Some(Cow::Owned(out.join("/")))
+}
+
+/// Validates and translates MQTT `+`/`#` wildcards into canonical Aegis `*`/`**` segments.
+pub fn normalize_mqtt_filter_to_aegis(filter: &str) -> Option<String> {
+    normalize_mqtt_filter_cow(filter).map(Cow::into_owned)
+}
+
+/// Builds canonical Aegis resource candidate names (`topic:`/`queue:`) for a queue and optional topic.
+pub fn build_aegis_resource_candidates(queue: &str, topic: Option<&str>) -> Option<Vec<String>> {
+    if let Some(t) = topic.filter(|s| !s.is_empty()) {
+        let raw_topic = t.strip_prefix("topic:").unwrap_or(t);
+        let raw_queue = queue.strip_prefix("queue:").unwrap_or(queue);
+        let norm_t = normalize_mqtt_filter_cow(raw_topic)?;
+        let norm_q = normalize_mqtt_filter_cow(raw_queue)?;
+        Some(vec![
+            format!("topic:{}/{}", norm_q, norm_t),
+            format!("topic:{}", norm_t),
+            format!("queue:{}", norm_q),
+        ])
+    } else {
+        let raw_queue = queue.strip_prefix("queue:").unwrap_or(queue);
+        let norm_q = normalize_mqtt_filter_cow(raw_queue)?;
+        Some(vec![
+            format!("queue:{}", norm_q),
+            format!("topic:{}", norm_q),
+        ])
+    }
 }
 
 pub fn hash_secret_hex(secret: &str) -> String {
@@ -764,63 +799,77 @@ impl AclEngine {
         topic: Option<&str>,
         now_ms: u64,
     ) -> bool {
-        let target_check = if let Some(t) = topic.filter(|s| !s.is_empty()) {
-            self.is_authorized_tenant(tenant_id, roles, perm, &format!("{}/{}", queue, t))
-                || self.is_authorized_tenant(tenant_id, roles, perm, queue)
-                || self.is_authorized_tenant(tenant_id, roles, perm, t)
-        } else {
-            self.is_authorized_tenant(tenant_id, roles, perm, queue)
+        self.authorize_any_with_aegis(tenant_id, roles, aegis, &[perm], queue, topic, now_ms)
+    }
+
+    /// Evaluates one or more candidate permissions against tenant RBAC/ACL state and an Aegis chain.
+    pub fn authorize_any_with_aegis(
+        &self,
+        tenant_id: &str,
+        roles: &[String],
+        aegis: Option<&VerifiedAegisToken>,
+        perms: &[Permission],
+        queue: &str,
+        topic: Option<&str>,
+        now_ms: u64,
+    ) -> bool {
+        let check_tenant = |perm: Permission| -> bool {
+            if let Some(t) = topic.filter(|s| !s.is_empty()) {
+                self.is_authorized_tenant(tenant_id, roles, perm, &format!("{}/{}", queue, t))
+                    || self.is_authorized_tenant(tenant_id, roles, perm, queue)
+                    || self.is_authorized_tenant(tenant_id, roles, perm, t)
+            } else {
+                self.is_authorized_tenant(tenant_id, roles, perm, queue)
+            }
         };
 
-        if let Some(tok) = aegis {
-            if self.is_cross_tenant_target(tenant_id, queue) {
-                return false;
-            }
-            if !self.aegis_verifier.is_verified_token_active(tok, now_ms) {
-                return false;
-            }
+        let Some(tok) = aegis else {
+            return perms.iter().any(|&p| check_tenant(p));
+        };
 
-            let action = permission_to_aegis_action(perm);
-            let candidates: Vec<String> = if let Some(t) = topic.filter(|s| !s.is_empty()) {
-                let raw_topic = t.strip_prefix("topic:").unwrap_or(t);
-                let raw_queue = queue.strip_prefix("queue:").unwrap_or(queue);
-                let Some(norm_t) = normalize_mqtt_filter_to_aegis(raw_topic) else {
-                    return false;
-                };
-                let Some(norm_q) = normalize_mqtt_filter_to_aegis(raw_queue) else {
-                    return false;
-                };
-                vec![
-                    format!("topic:{}/{}", norm_q, norm_t),
-                    format!("topic:{}", norm_t),
-                    format!("queue:{}", norm_q),
-                ]
-            } else if queue == "*" {
-                vec!["**".to_string()]
-            } else {
-                let raw_queue = queue.strip_prefix("queue:").unwrap_or(queue);
-                let Some(norm_q) = normalize_mqtt_filter_to_aegis(raw_queue) else {
-                    return false;
-                };
-                vec![format!("queue:{}", norm_q), format!("topic:{}", norm_q)]
-            };
-
-            let candidate_refs: Vec<(&str, &str)> =
-                candidates.iter().map(|c| ("axon", c.as_str())).collect();
-
-            if tok.has_inline_block0_rules() {
-                return tok.can_any(&candidate_refs, action, None);
-            }
-
-            let base_rules = if target_check {
-                vec![PolicyRule::allow("axon", "**", [action]).expect("valid static rule")]
-            } else {
-                Vec::new()
-            };
-            return tok.can_any(&candidate_refs, action, Some(&base_rules));
+        if self.is_cross_tenant_target(tenant_id, queue) {
+            return false;
+        }
+        if !self.aegis_verifier.is_verified_token_active(tok, now_ms) {
+            return false;
         }
 
-        target_check
+        let candidates: Vec<String> = if topic.is_none_or(|s| s.is_empty()) && queue == "*" {
+            vec!["**".to_string()]
+        } else {
+            let Some(built) = build_aegis_resource_candidates(queue, topic) else {
+                return false;
+            };
+            built
+        };
+
+        let mut candidate_refs: [(&str, &str); 3] = [("axon", ""); 3];
+        let count = candidates.len().min(3);
+        for i in 0..count {
+            candidate_refs[i] = ("axon", candidates[i].as_str());
+        }
+        let target_slice = &candidate_refs[..count];
+
+        let inline_rules = tok.has_inline_block0_rules();
+        for &perm in perms {
+            let action = permission_to_aegis_action(perm);
+            if inline_rules {
+                if tok.can_any(target_slice, action, None) {
+                    return true;
+                }
+            } else if check_tenant(perm) {
+                let base_rule = PolicyRule {
+                    effect: Effect::Allow,
+                    domain: "axon".to_string(),
+                    resource: "**".to_string(),
+                    actions: vec![action.to_string()],
+                };
+                if tok.can_any(target_slice, action, Some(std::slice::from_ref(&base_rule))) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Legacy single-role check (assumes global/wildcard tenant)
@@ -857,14 +906,7 @@ impl AclEngine {
         // 3. Cross-tenant access guard:
         // If target explicitly qualifies another known tenant (<other>/<queue>),
         // reject access unless caller is wildcard "*" or super role.
-        if tenant_id != "*"
-            && let Some((target_tenant, _)) = target.split_once('/')
-            && target_tenant != tenant_id
-            && target_tenant != "default"
-            && (self.rules.iter().any(|r| r.tenant_id == target_tenant)
-                || self.api_keys.iter().any(|k| k.tenant_id == target_tenant)
-                || self.users.iter().any(|u| u.tenant_id == target_tenant))
-        {
+        if self.is_cross_tenant_target(tenant_id, target) {
             return false;
         }
 

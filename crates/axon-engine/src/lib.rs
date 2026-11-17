@@ -6,8 +6,9 @@ pub mod router;
 pub mod session;
 
 pub use acl::{
-    AclEngine, AclRule, AclSnapshot, AxonApiKeyEntry, AxonUserEntry, Permission, hash_secret_hex,
-    normalize_mqtt_filter_to_aegis, permission_to_aegis_action,
+    AclEngine, AclRule, AclSnapshot, AxonApiKeyEntry, AxonUserEntry, Permission,
+    build_aegis_resource_candidates, hash_secret_hex, normalize_mqtt_filter_to_aegis,
+    permission_to_aegis_action,
 };
 pub use auth::{AuthError, AuthIdentity, AuthProvider, identity_from_aegis};
 pub use processor::{
