@@ -1064,7 +1064,7 @@ async function runTestSuite(): Promise<void>
             !/^[A-Za-z0-9_-]{16}$/.test( rootToken.id )
             || !/^[A-Za-z0-9_-]{16}$/.test( phoneToken.id )
             || estimatedRootMs > nowMs
-            || nowMs - estimatedRootMs >= 5_000
+            || nowMs - estimatedRootMs >= 1_000
             || !parsedPhone.sealed
             || parsedPhone.claims.sub !== 'u_ts_42'
             || parsedPhone.chain !== `root.${ rootToken.id }.${ phoneToken.id }`
