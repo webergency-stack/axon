@@ -1063,6 +1063,8 @@ async function runTestSuite(): Promise<void>
         if(
             !/^[A-Za-z0-9_-]{16}$/.test( rootToken.id )
             || !/^[A-Za-z0-9_-]{16}$/.test( phoneToken.id )
+            || !rootToken.toString().startsWith( `aegis_${ rootToken.id }` )
+            || !phoneToken.toString().startsWith( `aegis_${ phoneToken.id }` )
             || estimatedRootMs > nowMs
             || nowMs - estimatedRootMs >= 1_000
             || !parsedPhone.sealed
