@@ -131,6 +131,24 @@ impl EdgeConfig {
             .register_root_key_hex(key_id, pubkey_hex)
     }
 
+    pub fn register_aegis_root_key_base64url(
+        &self,
+        key_id: impl Into<String>,
+        pubkey_b64url: &str,
+    ) -> Result<(), SecurityError> {
+        self.aegis_verifier
+            .register_root_key_base64url(key_id, pubkey_b64url)
+    }
+
+    pub fn register_aegis_root_key_encoded(
+        &self,
+        key_id: impl Into<String>,
+        pubkey_encoded: &str,
+    ) -> Result<(), SecurityError> {
+        self.aegis_verifier
+            .register_root_key_encoded(key_id, pubkey_encoded)
+    }
+
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
         cfg.apply_env_overrides();
@@ -255,9 +273,9 @@ impl EdgeConfig {
                 }
             }
             if let Some(keys) = auth_obj.get("aegis_root_keys").and_then(|v| v.as_object()) {
-                for (kid, hex_val) in keys {
-                    if let Some(hex_pk) = hex_val.as_str() {
-                        cfg.register_aegis_root_key_hex(kid, hex_pk)
+                for (kid, pk_val) in keys {
+                    if let Some(pk_str) = pk_val.as_str() {
+                        cfg.register_aegis_root_key_encoded(kid, pk_str)
                             .map_err(|e| format!("Invalid Aegis root key '{kid}': {e}"))?;
                     }
                 }
@@ -361,13 +379,14 @@ impl EdgeConfig {
             && !v.is_empty()
         {
             for entry in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let (kid, hex_pk) = match entry.split_once(':') {
+                let (kid, pk_str) = match entry.split_once(':') {
                     Some((k, pk)) => (k.trim(), pk.trim()),
                     None => ("root", entry),
                 };
-                self.register_aegis_root_key_hex(kid, hex_pk).map_err(|e| {
-                    format!("Invalid AXON_EDGE_AEGIS_ROOT_KEYS entry '{}': {}", kid, e)
-                })?;
+                self.register_aegis_root_key_encoded(kid, pk_str)
+                    .map_err(|e| {
+                        format!("Invalid AXON_EDGE_AEGIS_ROOT_KEYS entry '{}': {}", kid, e)
+                    })?;
             }
             if env_explicit_anon.is_none() {
                 self.allow_anonymous = false;
@@ -441,9 +460,11 @@ mod tests {
         let _keys_guard = EnvVarGuard::set("AXON_EDGE_AEGIS_ROOT_KEYS", None);
 
         let kp = Ed25519Keypair::generate().unwrap();
+        let kp_b64 = Ed25519Keypair::generate().unwrap();
+        let kp_hex = Ed25519Keypair::generate().unwrap();
         let toml = format!(
             "[auth]\nallow_anonymous = false\n\n[auth.aegis_root_keys]\nroot = \"{}\"\n",
-            kp.public_key_hex()
+            kp.public_key_base64url()
         );
         let mut cfg = EdgeConfig::from_toml_str(&toml).unwrap();
         cfg.try_apply_env_overrides().unwrap();
@@ -473,16 +494,53 @@ mod tests {
         .unwrap();
         assert!(cfg.aegis_verifier.verify(&tok_default).is_err());
 
+        // AXON_EDGE_AEGIS_ROOT_KEYS accepts both 43-char base64url and 64-char hex keys
+        {
+            let _ok_prefix = EnvVarGuard::set("AXON_EDGE_AEGIS_PREFIX", None);
+            let _mixed_keys = EnvVarGuard::set(
+                "AXON_EDGE_AEGIS_ROOT_KEYS",
+                Some(&format!(
+                    "k_b64:{},k_hex:{}",
+                    kp_b64.public_key_base64url(),
+                    kp_hex.public_key_hex()
+                )),
+            );
+            let mut mixed_cfg = EdgeConfig::default();
+            mixed_cfg.try_apply_env_overrides().unwrap();
+            let tok_b64 = AegisToken::create_with_options(
+                "aegis",
+                "k_b64",
+                &kp_b64,
+                AegisBlock::builder().build().unwrap(),
+                true,
+            )
+            .unwrap()
+            .encode()
+            .unwrap();
+            let tok_hex = AegisToken::create_with_options(
+                "aegis",
+                "k_hex",
+                &kp_hex,
+                AegisBlock::builder().build().unwrap(),
+                true,
+            )
+            .unwrap()
+            .encode()
+            .unwrap();
+            assert!(mixed_cfg.aegis_verifier.verify(&tok_b64).is_ok());
+            assert!(mixed_cfg.aegis_verifier.verify(&tok_hex).is_ok());
+        }
+
         // Invalid prefix returns Err
         {
             let _bad_prefix = EnvVarGuard::set("AXON_EDGE_AEGIS_PREFIX", Some("bad_prefix"));
             assert!(cfg.try_apply_env_overrides().is_err());
         }
 
-        // Invalid hex in AXON_EDGE_AEGIS_ROOT_KEYS returns Err
+        // Invalid encoded key in AXON_EDGE_AEGIS_ROOT_KEYS returns Err
         {
             let _ok_prefix = EnvVarGuard::set("AXON_EDGE_AEGIS_PREFIX", None);
-            let _bad_keys = EnvVarGuard::set("AXON_EDGE_AEGIS_ROOT_KEYS", Some("root:not-hex"));
+            let _bad_keys = EnvVarGuard::set("AXON_EDGE_AEGIS_ROOT_KEYS", Some("root:not-valid"));
             assert!(cfg.try_apply_env_overrides().is_err());
         }
     }

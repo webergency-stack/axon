@@ -425,6 +425,24 @@ impl AclEngine {
             .register_root_key_hex(key_id, pubkey_hex)
     }
 
+    pub fn register_aegis_root_key_base64url(
+        &self,
+        key_id: impl Into<String>,
+        pubkey_b64url: &str,
+    ) -> Result<(), SecurityError> {
+        self.aegis_verifier
+            .register_root_key_base64url(key_id, pubkey_b64url)
+    }
+
+    pub fn register_aegis_root_key_encoded(
+        &self,
+        key_id: impl Into<String>,
+        pubkey_encoded: &str,
+    ) -> Result<(), SecurityError> {
+        self.aegis_verifier
+            .register_root_key_encoded(key_id, pubkey_encoded)
+    }
+
     pub fn revoke_aegis_token(&self, token_id: impl Into<String>, expires_at_ms: Option<u64>) {
         self.aegis_verifier.revoke_token(token_id, expires_at_ms);
     }

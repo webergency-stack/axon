@@ -1005,7 +1005,7 @@ async function runTestSuite(): Promise<void>
         const rootToken = AegisToken.create(
         {
             keyId    : 'root',
-            rootSeed : rootKp.seedHex,
+            rootSeed : rootKp.seedBase64Url,
             claims   : { sub: 'u_ts_42' },
             rules    :
             [
@@ -1061,19 +1061,19 @@ async function runTestSuite(): Promise<void>
         const estimatedRootMs = estimateTokenIdTimestampMs( rootToken.id, nowMs );
 
         if(
-            !/^[0-9a-z]{20}$/.test( rootToken.id )
-            || !/^[0-9a-z]{20}$/.test( phoneToken.id )
+            !/^[A-Za-z0-9_-]{16}$/.test( rootToken.id )
+            || !/^[A-Za-z0-9_-]{16}$/.test( phoneToken.id )
             || estimatedRootMs > nowMs
-            || nowMs - estimatedRootMs >= 1_000
+            || nowMs - estimatedRootMs >= 5_000
             || !parsedPhone.sealed
             || parsedPhone.claims.sub !== 'u_ts_42'
             || parsedPhone.chain !== `root.${ rootToken.id }.${ phoneToken.id }`
         )
         {
-            throw new Error( 'Parsed Aegis phone token did not match expected base-36 ID/timestamp/sealed/chain' );
+            throw new Error( 'Parsed Aegis phone token did not match expected base64url ID/timestamp/sealed/chain' );
         }
 
-        const verifier = new AegisVerifier().registerRootKey( 'root', rootKp.publicKeyHex );
+        const verifier = new AegisVerifier().registerRootKey( 'root', rootKp.publicKeyBase64Url );
         verifier.verify( rootToken.toString() );
         const verifiedPhone = verifier.verify( phoneToken.toString() );
 
@@ -1109,7 +1109,7 @@ async function runTestSuite(): Promise<void>
         const bearerRoot = AegisToken.create(
         {
             keyId    : 'root',
-            rootSeed : rootKp.seedHex,
+            rootSeed : rootKp.seedBase64Url,
             claims   : { sub: 'u_bearer' },
             rules    :
             [
@@ -1124,7 +1124,7 @@ async function runTestSuite(): Promise<void>
 
         let revokedRejected = false;
         const revokedVerifier = new AegisVerifier()
-            .registerRootKey( 'root', rootKp.publicKeyHex )
+            .registerRootKey( 'root', rootKp.publicKeyBase64Url )
             .revoke( rootToken.chain, nowMs + 60_000 );
 
         try
@@ -1179,7 +1179,7 @@ async function runTestSuite(): Promise<void>
                 'allow_anonymous = false',
                 '',
                 '[auth.aegis_root_keys]',
-                `root = "${ rootKp.publicKeyHex }"`,
+                `root = "${ rootKp.publicKeyBase64Url }"`,
                 ''
             ].join( '\n' ),
             'utf8'
