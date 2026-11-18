@@ -1255,7 +1255,6 @@ mod tests {
             "root",
             &kp,
             AegisBlock::builder()
-                .id("blk-base")
                 .claim("sub", ClaimValue::String("w1".into()))
                 .claim("tenant", ClaimValue::String("acme".into()))
                 .claim("roles", ClaimValue::StringList(vec!["worker".into()]))
@@ -1265,7 +1264,6 @@ mod tests {
         )
         .unwrap();
         let child_q = AegisBlock::builder()
-            .id("blk-child")
             .allow("axon", "queue:acme/jobs", ["publish"])
             .build()
             .unwrap();
@@ -1316,7 +1314,6 @@ mod tests {
             acls.aegis_verifier(),
             &kp,
             AegisBlock::builder()
-                .id("blk-tenant-admin")
                 .claim("tenant", ClaimValue::String("acme".into()))
                 .exp_ms(now + 60_000)
                 .allow("axon", "**", ["*"])
@@ -1338,7 +1335,6 @@ mod tests {
             acls.aegis_verifier(),
             &kp,
             AegisBlock::builder()
-                .id("blk-global-super")
                 .claim("tenant", ClaimValue::String("*".into()))
                 .exp_ms(now + 60_000)
                 .allow("axon", "**", ["super:admin"])
@@ -1371,7 +1367,6 @@ mod tests {
             acls.aegis_verifier(),
             &kp,
             AegisBlock::builder()
-                .id("blk-um")
                 .claim("tenant", ClaimValue::String("acme".into()))
                 .claim("roles", ClaimValue::StringList(vec!["super_admin".into()]))
                 .exp_ms(now + 60_000)
@@ -1426,7 +1421,6 @@ mod tests {
             acls.aegis_verifier(),
             &kp,
             AegisBlock::builder()
-                .id("blk-ta")
                 .claim("tenant", ClaimValue::String("acme".into()))
                 .exp_ms(now + 60_000)
                 .allow("axon", "**", ["tenant:admin"])
@@ -1460,7 +1454,6 @@ mod tests {
             acls.aegis_verifier(),
             &kp,
             AegisBlock::builder()
-                .id("blk-wta")
                 .claim("tenant", ClaimValue::String("*".into()))
                 .exp_ms(now + 60_000)
                 .allow("axon", "**", ["tenant:admin"])

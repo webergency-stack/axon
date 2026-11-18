@@ -319,7 +319,6 @@ mod tests {
         // 1. Block 0 defines sub, tenant, roles; child narrows roles -> narrowed roles honored,
         //    and sub/tenant remain bound to Block 0.
         let b0 = AegisBlock::builder()
-            .id("blk-0")
             .claim("sub", ClaimValue::String("alice".into()))
             .claim("tenant", ClaimValue::String("acme".into()))
             .claim(
@@ -332,14 +331,12 @@ mod tests {
         let root_tok = AegisToken::create("root", &kp, b0).unwrap();
 
         let widen_tenant = AegisBlock::builder()
-            .id("blk-widen-tenant")
             .claim("tenant", ClaimValue::String("*".into()))
             .build()
             .unwrap();
         assert!(root_tok.clone().narrow(widen_tenant).is_err());
 
         let narrow_roles = AegisBlock::builder()
-            .id("blk-child-roles")
             .claim("roles", ClaimValue::StringList(vec!["reader".into()]))
             .build()
             .unwrap();
@@ -352,14 +349,9 @@ mod tests {
         assert_eq!(id.role, "reader");
 
         // 2. When Block 0 omits roles/sub/tenant, a child block injecting them cannot elevate identity.
-        let bare_b0 = AegisBlock::builder()
-            .id("blk-bare-0")
-            .exp_ms(exp)
-            .build()
-            .unwrap();
+        let bare_b0 = AegisBlock::builder().exp_ms(exp).build().unwrap();
         let bare_root = AegisToken::create("root", &kp, bare_b0).unwrap();
         let child_inject = AegisBlock::builder()
-            .id("blk-inject")
             .claim("sub", ClaimValue::String("forged-sub".into()))
             .claim("tenant", ClaimValue::String("other".into()))
             .claim("roles", ClaimValue::StringList(vec!["super_admin".into()]))
@@ -383,12 +375,11 @@ mod tests {
             .unwrap();
 
         let now = now_ms();
-        let valid_tok = AegisToken::create_with_options(
+        let valid_tok_obj = AegisToken::create_with_options(
             "aegis",
             "root",
             &kp,
             AegisBlock::builder()
-                .id("blk-valid")
                 .claim("sub", ClaimValue::String("svc".into()))
                 .claim("tenant", ClaimValue::String("acme".into()))
                 .exp_ms(now + 120_000)
@@ -396,9 +387,9 @@ mod tests {
                 .unwrap(),
             true,
         )
-        .unwrap()
-        .encode()
         .unwrap();
+        let valid_chain = valid_tok_obj.chain();
+        let valid_tok = valid_tok_obj.encode().unwrap();
 
         let id = provider.authenticate_token(&valid_tok).unwrap();
         assert_eq!(id.subject, "svc");
@@ -411,7 +402,6 @@ mod tests {
             "root",
             &kp,
             AegisBlock::builder()
-                .id("blk-expired")
                 .claim("sub", ClaimValue::String("svc".into()))
                 .exp_ms(1_000)
                 .build()
@@ -442,7 +432,6 @@ mod tests {
             "root",
             &kp,
             AegisBlock::builder()
-                .id("blk-valid")
                 .claim("sub", ClaimValue::String("svc".into()))
                 .claim("tenant", ClaimValue::String("acme".into()))
                 .exp_ms(now + 120_000)
@@ -451,18 +440,21 @@ mod tests {
             false,
         )
         .unwrap();
+        let parent_chain = open_parent.chain();
         let child_tok = open_parent
-            .narrow(AegisBlock::builder().id("blk-child").build().unwrap())
+            .narrow(AegisBlock::builder().build().unwrap())
             .unwrap()
             .encode()
             .unwrap();
-        provider.revoke_aegis_token("root.blk-valid", Some(now + 120_000));
-        assert_eq!(
-            provider.authenticate_token(&valid_tok),
-            Err(AuthError::InvalidToken)
-        );
+        provider.revoke_aegis_token(&parent_chain, Some(now + 120_000));
+        assert!(provider.authenticate_token(&valid_tok).is_ok());
         assert_eq!(
             provider.authenticate_token(&child_tok),
+            Err(AuthError::InvalidToken)
+        );
+        provider.revoke_aegis_token(&valid_chain, Some(now + 120_000));
+        assert_eq!(
+            provider.authenticate_token(&valid_tok),
             Err(AuthError::InvalidToken)
         );
     }

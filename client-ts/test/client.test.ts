@@ -16,6 +16,7 @@ import
     createApiKeyChallenge, 
     decodeBase64Url,
     encodeBase64Url,
+    estimateTokenIdTimestampMs,
     generateEd25519Seed,
     parseAxonApiKey, 
     shardIdForKey, 
@@ -1005,7 +1006,6 @@ async function runTestSuite(): Promise<void>
         {
             keyId    : 'root',
             rootSeed : rootKp.seedHex,
-            id       : 'ts-blk-root',
             claims   : { sub: 'u_ts_42' },
             rules    :
             [
@@ -1026,7 +1026,6 @@ async function runTestSuite(): Promise<void>
 
         const phoneToken = rootToken.narrow(
         {
-            id     : 'ts-blk-phone',
             expMs  : nowMs + 60_000,
             seal   : true,
             rules  :
@@ -1059,10 +1058,19 @@ async function runTestSuite(): Promise<void>
         });
 
         const parsedPhone = AegisToken.parse( phoneToken.toString() );
+        const estimatedRootMs = estimateTokenIdTimestampMs( rootToken.id, nowMs );
 
-        if( !parsedPhone.sealed || parsedPhone.claims.sub !== 'u_ts_42' || parsedPhone.chain !== 'root.ts-blk-root.ts-blk-phone' )
+        if(
+            !/^[0-9a-z]{20}$/.test( rootToken.id )
+            || !/^[0-9a-z]{20}$/.test( phoneToken.id )
+            || estimatedRootMs > nowMs
+            || nowMs - estimatedRootMs >= 1_000
+            || !parsedPhone.sealed
+            || parsedPhone.claims.sub !== 'u_ts_42'
+            || parsedPhone.chain !== `root.${ rootToken.id }.${ phoneToken.id }`
+        )
         {
-            throw new Error( 'Parsed Aegis phone token did not match expected sealed state/subject/chain' );
+            throw new Error( 'Parsed Aegis phone token did not match expected base-36 ID/timestamp/sealed/chain' );
         }
 
         const verifier = new AegisVerifier().registerRootKey( 'root', rootKp.publicKeyHex );
@@ -1102,7 +1110,6 @@ async function runTestSuite(): Promise<void>
         {
             keyId    : 'root',
             rootSeed : rootKp.seedHex,
-            id       : 'ts-blk-bearer',
             claims   : { sub: 'u_bearer' },
             rules    :
             [
@@ -1118,7 +1125,7 @@ async function runTestSuite(): Promise<void>
         let revokedRejected = false;
         const revokedVerifier = new AegisVerifier()
             .registerRootKey( 'root', rootKp.publicKeyHex )
-            .revoke( 'root.ts-blk-root', nowMs + 60_000 );
+            .revoke( rootToken.chain, nowMs + 60_000 );
 
         try
         {
@@ -1138,7 +1145,6 @@ async function runTestSuite(): Promise<void>
 
         const bearerSealed = bearerRoot.narrow(
         {
-            id     : 'ts-blk-bearer-sealed',
             expMs  : nowMs + 60_000,
             rules  :
             [

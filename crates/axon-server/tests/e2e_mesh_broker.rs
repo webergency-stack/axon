@@ -3678,7 +3678,6 @@ fn test_http_routes_reject_aegis_bearer_tokens() {
             "root",
             &root_kp,
             AegisBlock::builder()
-                .id("http-denied")
                 .claim("roles", ClaimValue::StringList(vec!["super_admin".into()]))
                 .allow("*", "**", ["*"])
                 .build()
@@ -4885,14 +4884,12 @@ fn test_aegis_server_auth_binding_topic_queue_separation_and_admin_containment()
             .unwrap_or_default()
             .as_millis() as u64;
 
-        let make_tok = |id: &str,
-                        sub: &str,
+        let make_tok = |sub: &str,
                         tenant: &str,
                         roles: Vec<&str>,
                         resource: &str,
                         actions: &[&str]| {
             let mut b = AegisBlock::builder()
-                .id(id)
                 .claim("sub", ClaimValue::String(sub.into()))
                 .claim("tenant", ClaimValue::String(tenant.into()))
                 .exp_ms(now_ms + 60_000);
@@ -4910,23 +4907,14 @@ fn test_aegis_server_auth_binding_topic_queue_separation_and_admin_containment()
         };
 
         let mgr_tok = make_tok(
-            "blk-um",
             "mgr_acme",
             "acme",
             vec!["super_admin"],
             "**",
             &["user:manage"],
         );
-        let ta_tok = make_tok(
-            "blk-ta",
-            "ta_acme",
-            "acme",
-            vec!["admin"],
-            "**",
-            &["*"],
-        );
+        let ta_tok = make_tok("ta_acme", "acme", vec!["admin"], "**", &["*"]);
         let topic_only_tok = make_tok(
-            "blk-top",
             "top_acme",
             "acme",
             vec![],
@@ -4934,7 +4922,6 @@ fn test_aegis_server_auth_binding_topic_queue_separation_and_admin_containment()
             &["publish", "subscribe"],
         );
         let queue_only_tok = make_tok(
-            "blk-que",
             "que_acme",
             "acme",
             vec![],

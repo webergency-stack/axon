@@ -709,7 +709,6 @@ fn test_aegis_attenuated_phone_e2e_across_axon_and_mqtt() {
             "root",
             &root_kp,
             AegisBlock::builder()
-                .id("blk-root")
                 .claim("sub", ClaimValue::String("u_42".into()))
                 .claim("roles", ClaimValue::StringList(vec!["super_admin".into()]))
                 .allow("axon", "topic:**", ["publish", "subscribe"])
@@ -729,7 +728,6 @@ fn test_aegis_attenuated_phone_e2e_across_axon_and_mqtt() {
         let attenuated = root_tok
             .narrow_with_seal(
                 AegisBlock::builder()
-                    .id("blk-phone-u42")
                     .exp_ms(now_ms + 60_000)
                     .allow("axon", "topic:challenge/**", ["publish", "subscribe"])
                     .allow("axon", "topic:user/${sub}", ["publish", "subscribe"])
@@ -976,7 +974,6 @@ fn test_aegis_attenuated_phone_e2e_across_axon_and_mqtt() {
                 "root",
                 &root_kp,
                 AegisBlock::builder()
-                    .id("blk-bearer-root")
                     .claim("sub", ClaimValue::String("u_77".into()))
                     .allow("axon", "topic:**", ["publish", "subscribe"])
                     .build()
@@ -987,7 +984,6 @@ fn test_aegis_attenuated_phone_e2e_across_axon_and_mqtt() {
             let narrowed = bearer_root
                 .narrow(
                     AegisBlock::builder()
-                        .id("blk-bearer-sealed")
                         .exp_ms(now_ms + 60_000)
                         .allow("axon", "topic:user/${sub}", ["publish", "subscribe"])
                         .build()
@@ -1107,7 +1103,6 @@ root = "{root_pk}"
             "root",
             &root_kp,
             AegisBlock::builder()
-                .id("blk-unified-client")
                 .claim("sub", ClaimValue::String("svc_worker".into()))
                 .exp_ms(now_ms + 60_000)
                 .allow(
@@ -1359,12 +1354,11 @@ fn test_edge_aegis_tenant_binding_scoping_and_live_revocation() {
             .unwrap_or_default()
             .as_millis() as u64;
 
-        let sub_tok = AegisToken::create_with_options(
+        let sub_tok_obj = AegisToken::create_with_options(
             "aegis",
             "root",
             &root_kp,
             AegisBlock::builder()
-                .id("blk-acme-live")
                 .claim("sub", ClaimValue::String("w_acme".into()))
                 .claim("tenant", ClaimValue::String("acme".into()))
                 .exp_ms(now_ms + 60_000)
@@ -1373,16 +1367,15 @@ fn test_edge_aegis_tenant_binding_scoping_and_live_revocation() {
                 .unwrap(),
             true,
         )
-        .unwrap()
-        .encode()
         .unwrap();
+        let sub_chain = sub_tok_obj.chain();
+        let sub_tok = sub_tok_obj.encode().unwrap();
 
         let pub_tok = AegisToken::create_with_options(
             "aegis",
             "root",
             &root_kp,
             AegisBlock::builder()
-                .id("blk-acme-pub")
                 .claim("sub", ClaimValue::String("w_acme_pub".into()))
                 .claim("tenant", ClaimValue::String("acme".into()))
                 .exp_ms(now_ms + 60_000)
@@ -1505,7 +1498,7 @@ fn test_edge_aegis_tenant_binding_scoping_and_live_revocation() {
         // C. Revoking active subscriber's Aegis token immediately halts Deliver pushes & disconnects
         edge.config
             .aegis_verifier
-            .revoke_token("root.blk-acme-live", Some(now_ms + 60_000));
+            .revoke_token(&sub_chain, Some(now_ms + 60_000));
         publish(&mut pub_client, "events", "alerts/2", "after-revoke").await;
 
         match timeout(Duration::from_secs(2), sub_client.next()).await {

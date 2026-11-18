@@ -452,7 +452,7 @@ mod tests {
             "svc2",
             "root",
             &kp,
-            AegisBlock::builder().id("blk-svc2").build().unwrap(),
+            AegisBlock::builder().build().unwrap(),
             true,
         )
         .unwrap()
@@ -465,7 +465,7 @@ mod tests {
             "aegis",
             "root",
             &kp,
-            AegisBlock::builder().id("blk-def").build().unwrap(),
+            AegisBlock::builder().build().unwrap(),
             true,
         )
         .unwrap()
