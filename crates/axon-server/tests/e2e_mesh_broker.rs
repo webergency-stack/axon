@@ -1103,10 +1103,10 @@ fn test_ae7_delayed_tasks_deduplication_and_websocket_gateway() {
 fn test_ae8_mtls_authentication_and_enforcement() {
     Runtime::new().unwrap().block_on(async {
         use webergency_stack_core::net::tls::{TlsClientConfig, TlsConnector};
-        use webergency_stack_core::security::crypto::ed25519::Ed25519Keypair;
+        use webergency_stack_core::security::crypto::p384::P384Keypair;
         use webergency_stack_core::security::crypto::x509::{
-            RootCertStore, X509Certificate, generate_ca_signed_ed25519_cert,
-            generate_self_signed_ed25519_cert, keypair_to_pkcs8_pem, parse_pkcs8_ed25519_pem,
+            RootCertStore, X509Certificate, generate_ca_signed_p384_cert,
+            generate_self_signed_p384_cert, p384_keypair_to_pkcs8_pem, parse_pkcs8_p384_pem,
         };
 
         let test_dir = std::path::PathBuf::from("./target/test-mtls");
@@ -1114,13 +1114,13 @@ fn test_ae8_mtls_authentication_and_enforcement() {
         std::fs::create_dir_all(&test_dir).unwrap();
 
         // 1. Generate CA
-        let ca_key = Ed25519Keypair::generate().unwrap();
+        let ca_key = P384Keypair::generate().unwrap();
         let (_ca_cert_der, ca_cert_pem) =
-            generate_self_signed_ed25519_cert("Axon Test Root CA", &[], &ca_key);
+            generate_self_signed_p384_cert("Axon Test Root CA", &[], &ca_key);
 
         // 2. Generate Server Cert
-        let server_key = Ed25519Keypair::generate().unwrap();
-        let (_server_cert_der, server_cert_pem) = generate_ca_signed_ed25519_cert(
+        let server_key = P384Keypair::generate().unwrap();
+        let (_server_cert_der, server_cert_pem) = generate_ca_signed_p384_cert(
             "localhost",
             &["localhost", "127.0.0.1"],
             false,
@@ -1130,8 +1130,8 @@ fn test_ae8_mtls_authentication_and_enforcement() {
         );
 
         // 3. Generate Client Cert
-        let client_key = Ed25519Keypair::generate().unwrap();
-        let (_client_cert_der, client_cert_pem) = generate_ca_signed_ed25519_cert(
+        let client_key = P384Keypair::generate().unwrap();
+        let (_client_cert_der, client_cert_pem) = generate_ca_signed_p384_cert(
             "client1",
             &["client1"],
             false,
@@ -1148,9 +1148,9 @@ fn test_ae8_mtls_authentication_and_enforcement() {
 
         std::fs::write(&ca_path, &ca_cert_pem).unwrap();
         std::fs::write(&server_cert_path, &server_cert_pem).unwrap();
-        std::fs::write(&server_key_path, keypair_to_pkcs8_pem(&server_key)).unwrap();
+        std::fs::write(&server_key_path, p384_keypair_to_pkcs8_pem(&server_key)).unwrap();
         std::fs::write(&client_cert_path, &client_cert_pem).unwrap();
-        std::fs::write(&client_key_path, keypair_to_pkcs8_pem(&client_key)).unwrap();
+        std::fs::write(&client_key_path, p384_keypair_to_pkcs8_pem(&client_key)).unwrap();
 
         // Configure Axon Server with mTLS enabled and requiring client certificate
         let hub = MeshNetworkHub::new();
@@ -1222,7 +1222,7 @@ fn test_ae8_mtls_authentication_and_enforcement() {
             let client_cert_chain: Vec<Vec<u8>> =
                 client_certs.into_iter().map(|c| c.raw_der).collect();
             let client_key =
-                parse_pkcs8_ed25519_pem(&std::fs::read_to_string(&client_key_path).unwrap())
+                parse_pkcs8_p384_pem(&std::fs::read_to_string(&client_key_path).unwrap())
                     .unwrap();
 
             let client_config = TlsClientConfig::with_root_store(root_store)

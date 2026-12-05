@@ -110,7 +110,7 @@ impl TlsConfig {
         use std::sync::Arc;
         use webergency_stack_core::net::tls::{TlsAcceptor, TlsServerConfig};
         use webergency_stack_core::security::crypto::x509::{
-            RootCertStore, X509Certificate, parse_pkcs8_ed25519_pem,
+            RootCertStore, X509Certificate, parse_pkcs8_p384_pem,
         };
 
         let cert_pem = std::fs::read_to_string(&self.cert_path)?;
@@ -122,7 +122,7 @@ impl TlsConfig {
         let cert_chain_der: Vec<Vec<u8>> = certs.into_iter().map(|c| c.raw_der).collect();
 
         let key_pem = std::fs::read_to_string(&self.key_path)?;
-        let keypair = parse_pkcs8_ed25519_pem(&key_pem)
+        let keypair = parse_pkcs8_p384_pem(&key_pem)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
         let mut server_config = TlsServerConfig::new(cert_chain_der, keypair);
