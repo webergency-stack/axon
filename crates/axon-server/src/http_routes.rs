@@ -503,6 +503,7 @@ async fn handle_metrics(State(state): State<AxonHttpState>, req: Request) -> Res
         (m.id, m.current_term, u8::from(leader == m.id))
     };
 
+    let (cert_alg, kex_group) = crate::active_cluster_mtls_info();
     let mut body = String::with_capacity(1024);
     let _ = writeln!(
         body,
@@ -518,6 +519,9 @@ async fn handle_metrics(State(state): State<AxonHttpState>, req: Request) -> Res
          # HELP axon_raft_is_leader Whether this node is cluster leader (1 or 0)\n\
          # TYPE axon_raft_is_leader gauge\n\
          axon_raft_is_leader {is_leader}\n\
+         # HELP axon_cluster_mtls_info Active inter-node cluster mTLS certificate algorithm and key-exchange group\n\
+         # TYPE axon_cluster_mtls_info gauge\n\
+         axon_cluster_mtls_info{{cert_alg=\"{cert_alg}\",kex_group=\"{kex_group}\"}} 1\n\
          # HELP axon_queue_messages Number of messages stored in queue\n\
          # TYPE axon_queue_messages gauge"
     );
@@ -663,12 +667,29 @@ async fn handle_get_cluster(State(state): State<AxonHttpState>, req: Request) ->
         AdminRequest::ClusterStatus,
     )
     .await;
-    let json_bytes = json::to_vec(&res.unwrap_or(AdminResponse {
+    let resp_obj = res.unwrap_or(AdminResponse {
         status: "error".to_string(),
         message: Some("Cluster status error".to_string()),
         ..Default::default()
-    }))
-    .unwrap_or_default();
+    });
+    let mut val = webergency_stack_core::codec::traits::ToJson::to_json(&resp_obj);
+    if let webergency_stack_core::codec::ConfigValue::Object(ref mut map) = val {
+        let (cert_alg, kex_group) = crate::active_cluster_mtls_info();
+        let pq = cert_alg == "ML-DSA-65" && kex_group == "X25519MLKEM768";
+        map.insert(
+            "mtls_cert_alg".to_string(),
+            webergency_stack_core::codec::ConfigValue::String(cert_alg),
+        );
+        map.insert(
+            "mtls_kex_group".to_string(),
+            webergency_stack_core::codec::ConfigValue::String(kex_group),
+        );
+        map.insert(
+            "post_quantum_mtls".to_string(),
+            webergency_stack_core::codec::ConfigValue::Bool(pq),
+        );
+    }
+    let json_bytes = json::to_vec(&val).unwrap_or_default();
     json_response(StatusCode::OK, json_bytes)
 }
 

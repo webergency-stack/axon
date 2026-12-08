@@ -29,6 +29,41 @@ use crate::config::ServerConfig;
 use crate::connector::connection::{ConnectionContext, ConnectionHandler};
 use crate::http_routes::{AxonHttpState, spawn_http_server};
 
+static ACTIVE_CLUSTER_MTLS_INFO: std::sync::OnceLock<std::sync::RwLock<(String, String)>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn set_active_cluster_mtls_info(
+    cfg: &webergency_stack_core::net::ClusterMtlsConfig,
+) {
+    let cert_alg = cfg
+        .server_config
+        .cert_chain_der
+        .first()
+        .and_then(|der| webergency_stack_core::security::crypto::x509::X509Certificate::from_der(der).ok())
+        .map(|c| c.sig_alg.name().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let kex_group = cfg
+        .server_config
+        .supported_groups
+        .first()
+        .map(|&g| webergency_stack_core::net::tls::tls_group_name(g).to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let lock = ACTIVE_CLUSTER_MTLS_INFO.get_or_init(|| {
+        std::sync::RwLock::new((cert_alg.clone(), kex_group.clone()))
+    });
+    if let Ok(mut w) = lock.write() {
+        *w = (cert_alg, kex_group);
+    }
+}
+
+pub(crate) fn active_cluster_mtls_info() -> (String, String) {
+    ACTIVE_CLUSTER_MTLS_INFO
+        .get()
+        .and_then(|lock| lock.read().ok().map(|g| g.clone()))
+        .unwrap_or_else(|| ("ML-DSA-65".to_string(), "X25519MLKEM768".to_string()))
+}
+
 pub struct AxonServer {
     pub node_id: u64,
     pub config: ServerConfig,
@@ -272,24 +307,38 @@ impl AxonServer {
         let network_hub = Arc::new(mesh_hub.clone());
         let multi_hub = MultiRaftNetworkHub::with_group0_hub(num_groups, mesh_hub.clone());
 
-        let cluster_mtls = if let Some(ref tls_cfg) = config.connectors.tls
+        let (initial_mtls, reloadable_mtls) = if let Some(ref tls_cfg) = config.connectors.tls
             && tls_cfg.enabled
             && let Some(ref ca_path) = tls_cfg.ca_cert_path
         {
-            let custom = webergency_stack_core::net::ClusterMtlsConfig::from_pem_files(
+            let reloadable = webergency_stack_core::net::ReloadableClusterMtlsConfig::from_pem_files(
                 &tls_cfg.cert_path,
                 &tls_cfg.key_path,
                 ca_path,
                 None,
             )?;
-            axon_mesh::network::set_global_cluster_mtls_config(Some(custom.clone()));
-            custom
+            let current = reloadable.current();
+            axon_mesh::network::set_global_cluster_mtls_config(Some(current.clone()));
+            (
+                current,
+                Some((
+                    reloadable,
+                    tls_cfg.cert_path.clone(),
+                    tls_cfg.key_path.clone(),
+                    ca_path.clone(),
+                )),
+            )
         } else {
             axon_mesh::network::set_global_cluster_mtls_config(None);
-            webergency_stack_core::net::ClusterMtlsConfig::from_cluster_secret(
-                &config.cluster.secret,
+            (
+                webergency_stack_core::net::ClusterMtlsConfig::from_cluster_secret(
+                    &config.cluster.secret,
+                ),
+                None,
             )
         };
+        set_active_cluster_mtls_info(&initial_mtls);
+        let cluster_mtls = Arc::new(std::sync::RwLock::new(initial_mtls));
 
         let (multi_raft_node, _recovered) = MultiRaftNode::start_persistent(
             node_id,
@@ -649,6 +698,54 @@ impl AxonServer {
         }
 
         // 13. Start Cluster Raft Inter-Node TCP Listener (if cluster.listen_addr is set)
+        if let Some((reloadable, cert_path, key_path, ca_path)) = reloadable_mtls {
+            let shared_mtls = cluster_mtls.clone();
+            let watch_token = cancel_token.clone();
+            let read_mtimes = move || {
+                (
+                    std::fs::metadata(&cert_path).and_then(|m| m.modified()).ok(),
+                    std::fs::metadata(&key_path).and_then(|m| m.modified()).ok(),
+                    std::fs::metadata(&ca_path).and_then(|m| m.modified()).ok(),
+                )
+            };
+            let mut last_mtimes = read_mtimes();
+            spawn(async move {
+                loop {
+                    select! {
+                        _ = watch_token.cancelled() => break,
+                        _ = webergency_stack_core::rt::sleep(Duration::from_secs(5)) => {
+                            let cur_mtimes = read_mtimes();
+                            if cur_mtimes != last_mtimes {
+                                match reloadable.reload() {
+                                    Ok(()) => {
+                                        last_mtimes = cur_mtimes;
+                                        let next = reloadable.current();
+                                        set_active_cluster_mtls_info(&next);
+                                        axon_mesh::network::set_global_cluster_mtls_config(Some(next.clone()));
+                                        if let Ok(mut w) = shared_mtls.write() {
+                                            *w = next;
+                                        }
+                                        let (cert_alg, kex_group) = active_cluster_mtls_info();
+                                        log::info!(
+                                            "Hot-reloaded cluster mTLS certificates (cert_alg={}, kex_group={})",
+                                            cert_alg,
+                                            kex_group
+                                        );
+                                    }
+                                    Err(e) => {
+                                        log::warn!(
+                                            "Cluster mTLS hot-reload failed (keeping previous valid config): {}",
+                                            e
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         let mut cluster_addr = None;
         let mut cluster_handle = None;
         if !config.cluster.listen_addr.is_empty() {
@@ -670,7 +767,10 @@ impl AxonServer {
                                         Ok((stream, _)) => {
                                             let mr_clone = mr_for_listener.clone();
                                             let secret_clone = secret_for_listener.clone();
-                                            let mtls_clone = mtls_for_listener.clone();
+                                            let mtls_clone = mtls_for_listener
+                                                .read()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .clone();
                                             spawn(async move {
                                                 let _ = axon_mesh::network::handle_multi_raft_cluster_tcp_connection_with_mtls(
                                                     stream,

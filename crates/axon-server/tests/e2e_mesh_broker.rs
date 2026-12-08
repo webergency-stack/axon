@@ -3387,18 +3387,18 @@ fn test_https_management_surface_and_control_plane_client_roundtrip() {
         use webergency_stack_core::net::http::ControlPlaneClient;
         use webergency_stack_core::net::tls::TlsClientConfig;
         use webergency_stack_core::rt::spawn_blocking;
-        use webergency_stack_core::security::crypto::ed25519::Ed25519Keypair;
+        use webergency_stack_core::security::crypto::ml_dsa::MlDsa65Keypair;
         use webergency_stack_core::security::crypto::x509::{
-            RootCertStore, generate_ca_signed_ed25519_cert, generate_self_signed_ed25519_cert,
-            keypair_to_pkcs8_pem,
+            RootCertStore, generate_ca_signed_mldsa65_cert, generate_self_signed_mldsa65_cert,
+            mldsa65_keypair_to_pkcs8_pem,
         };
 
         let tmp = TempDir::new();
-        let ca_key = Ed25519Keypair::generate().unwrap();
+        let ca_key = MlDsa65Keypair::generate().unwrap();
         let (_ca_der, ca_pem) =
-            generate_self_signed_ed25519_cert("Axon HTTPS Test Root CA", &[], &ca_key);
-        let srv_key = Ed25519Keypair::generate().unwrap();
-        let (_srv_der, srv_pem) = generate_ca_signed_ed25519_cert(
+            generate_self_signed_mldsa65_cert("Axon HTTPS Test Root CA", &[], &ca_key);
+        let srv_key = MlDsa65Keypair::generate().unwrap();
+        let (_srv_der, srv_pem) = generate_ca_signed_mldsa65_cert(
             "localhost",
             &["localhost", "127.0.0.1"],
             false,
@@ -3410,7 +3410,7 @@ fn test_https_management_surface_and_control_plane_client_roundtrip() {
         let cert_path = tmp.path().join("https-server.crt");
         let key_path = tmp.path().join("https-server.key");
         std::fs::write(&cert_path, &srv_pem).unwrap();
-        std::fs::write(&key_path, keypair_to_pkcs8_pem(&srv_key)).unwrap();
+        std::fs::write(&key_path, mldsa65_keypair_to_pkcs8_pem(&srv_key)).unwrap();
 
         let admin_tok = "https-admin-secret-token";
         let config = ServerConfig {
