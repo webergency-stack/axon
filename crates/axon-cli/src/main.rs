@@ -748,6 +748,57 @@ pub fn build_cli_app() -> CliApp {
             .with_category("Lifecycle & System Commands"),
     )
     .with_command(
+        CommandSpec::new(
+            "cert",
+            "Generate & inspect post-quantum ML-DSA-65 mTLS certificates (init-ca, issue-node, inspect)",
+        )
+        .with_category("Lifecycle & System Commands")
+        .with_arg(ArgSpec::required(
+            "action",
+            "Action: init-ca, issue-node, or inspect",
+        ))
+        .with_arg(ArgSpec::optional(
+            "target",
+            "Node ID (for issue-node) or certificate path (for inspect)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "out-dir",
+            "DIR",
+            "Output directory for generated PEM files (default: .)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "cn",
+            "NAME",
+            "Common Name for CA certificate (default: axon-cluster-ca)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "ca-cert",
+            "PATH",
+            "Path to CA certificate PEM (default: <out-dir>/ca.crt)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "ca-key",
+            "PATH",
+            "Path to CA private key PEM (default: <out-dir>/ca.key)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "san",
+            "LIST",
+            "Comma-separated DNS names or IPs for node SANs",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "days",
+            "N",
+            "Certificate validity in days (default: 3650 for CA, 365 for node)",
+        )),
+    )
+    .with_command(
         CommandSpec::new("bench", "Benchmark throughput and latency load test")
             .with_category("Broker & Messaging Commands")
             .with_flag(FlagSpec::value(
@@ -1632,6 +1683,151 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{status_txt}");
             }
             return Ok(());
+        }
+
+        "cert" => {
+            use webergency_stack_core::security::crypto::ml_dsa::MlDsa65Keypair;
+            use webergency_stack_core::security::crypto::x509::{
+                X509Certificate, generate_ca_signed_mldsa65_cert_with_validity,
+                generate_self_signed_mldsa65_cert_with_validity, mldsa65_keypair_to_pkcs8_pem,
+                parse_pkcs8_mldsa65_pem,
+            };
+
+            let action = args.positional(0).unwrap_or("");
+            let out_dir = args.get_flag(&["out-dir"]).unwrap_or(".");
+            let write_key_secure = |path: &std::path::Path, pem: &str| -> Result<(), Box<dyn std::error::Error>> {
+                std::fs::write(path, pem)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+                }
+                Ok(())
+            };
+
+            match action {
+                "init-ca" => {
+                    let cn = args.get_flag(&["cn"]).unwrap_or("axon-cluster-ca");
+                    let days: u64 = args
+                        .get_flag(&["days"])
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(3650);
+                    std::fs::create_dir_all(out_dir)?;
+                    let ca_kp = MlDsa65Keypair::generate()?;
+                    let (_der, ca_pem) =
+                        generate_self_signed_mldsa65_cert_with_validity(cn, &[cn], days, &ca_kp);
+                    let key_pem = mldsa65_keypair_to_pkcs8_pem(&ca_kp);
+
+                    let cert_path = std::path::Path::new(out_dir).join("ca.crt");
+                    let key_path = std::path::Path::new(out_dir).join("ca.key");
+                    std::fs::write(&cert_path, ca_pem)?;
+                    write_key_secure(&key_path, &key_pem)?;
+
+                    println!("Generated post-quantum ML-DSA-65 Cluster CA:");
+                    println!("  CN:       {}", cn);
+                    println!("  Validity: {} days", days);
+                    println!("  Cert:     {}", cert_path.display());
+                    println!("  Key:      {}", key_path.display());
+                    return Ok(());
+                }
+                "issue-node" => {
+                    let node_id = args
+                        .positional(1)
+                        .ok_or("Usage: axon cert issue-node <NODE_ID> [--ca-cert PATH] [--ca-key PATH] [--san host,ip] [--days 365]")?;
+                    let days: u64 = args
+                        .get_flag(&["days"])
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(365);
+                    let default_ca_cert = std::path::Path::new(out_dir).join("ca.crt");
+                    let default_ca_key = std::path::Path::new(out_dir).join("ca.key");
+                    let ca_cert_path = args
+                        .get_flag(&["ca-cert"])
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or(default_ca_cert);
+                    let ca_key_path = args
+                        .get_flag(&["ca-key"])
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or(default_ca_key);
+
+                    let ca_cert_pem = std::fs::read_to_string(&ca_cert_path)?;
+                    let ca_certs = X509Certificate::from_pem_bundle(&ca_cert_pem)?;
+                    let ca_cert = ca_certs
+                        .first()
+                        .ok_or("No CA certificate found in ca-cert file")?;
+                    let issuer_cn = ca_cert
+                        .common_name
+                        .as_deref()
+                        .unwrap_or("axon-cluster-ca");
+                    let ca_key_pem = std::fs::read_to_string(&ca_key_path)?;
+                    let ca_kp = parse_pkcs8_mldsa65_pem(&ca_key_pem)?;
+
+                    let mut sans: Vec<String> = vec![node_id.to_string(), "localhost".to_string(), "127.0.0.1".to_string()];
+                    if let Some(extra) = args.get_flag(&["san"]) {
+                        for item in extra.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                            if !sans.iter().any(|existing| existing == item) {
+                                sans.push(item.to_string());
+                            }
+                        }
+                    }
+                    let san_refs: Vec<&str> = sans.iter().map(|s| s.as_str()).collect();
+
+                    std::fs::create_dir_all(out_dir)?;
+                    let node_kp = MlDsa65Keypair::generate()?;
+                    let (_der, node_pem) = generate_ca_signed_mldsa65_cert_with_validity(
+                        node_id,
+                        &san_refs,
+                        false,
+                        issuer_cn,
+                        days,
+                        &node_kp,
+                        &ca_kp,
+                    );
+                    let node_key_pem = mldsa65_keypair_to_pkcs8_pem(&node_kp);
+
+                    let cert_path = std::path::Path::new(out_dir).join(format!("{}.crt", node_id));
+                    let key_path = std::path::Path::new(out_dir).join(format!("{}.key", node_id));
+                    std::fs::write(&cert_path, node_pem)?;
+                    write_key_secure(&key_path, &node_key_pem)?;
+
+                    println!("Issued post-quantum ML-DSA-65 node certificate:");
+                    println!("  Node CN:  {}", node_id);
+                    println!("  Issuer:   {}", issuer_cn);
+                    println!("  SANs:     {}", sans.join(", "));
+                    println!("  Validity: {} days", days);
+                    println!("  Cert:     {}", cert_path.display());
+                    println!("  Key:      {}", key_path.display());
+                    return Ok(());
+                }
+                "inspect" => {
+                    let path = args
+                        .positional(1)
+                        .ok_or("Usage: axon cert inspect <CERT_PATH>")?;
+                    let pem = std::fs::read_to_string(path)?;
+                    let certs = X509Certificate::from_pem_bundle(&pem)?;
+                    if certs.is_empty() {
+                        return Err("No certificates found in file".into());
+                    }
+                    for (idx, cert) in certs.iter().enumerate() {
+                        println!("Certificate #{}:", idx + 1);
+                        println!("  Subject CN: {}", cert.common_name.as_deref().unwrap_or("(none)"));
+                        println!("  Algorithm:  {}", cert.sig_alg.name());
+                        println!("  Is CA:      {}", cert.is_ca);
+                        println!("  Not Before: {}", cert.not_before);
+                        println!("  Not After:  {}", cert.not_after);
+                        if !cert.san_dns_names.is_empty() {
+                            println!("  DNS SANs:   {}", cert.san_dns_names.join(", "));
+                        }
+                        if !cert.san_ip_addresses.is_empty() {
+                            let ips: Vec<String> = cert.san_ip_addresses.iter().map(|ip| ip.to_string()).collect();
+                            println!("  IP SANs:    {}", ips.join(", "));
+                        }
+                    }
+                    return Ok(());
+                }
+                _ => {
+                    return Err("Usage: axon cert <init-ca|issue-node|inspect> ...".into());
+                }
+            }
         }
 
         _ => {}

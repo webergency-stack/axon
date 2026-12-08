@@ -6,10 +6,10 @@ use std::sync::Arc;
 use axon_protocol::codec::DEFAULT_MAX_FRAME_SIZE;
 use webergency_stack_core::codec::toml::parse_toml;
 use webergency_stack_core::error::SecurityError;
-use webergency_stack_core::net::tls::{TlsAcceptor, TlsServerConfig};
+use webergency_stack_core::net::tls::{TlsAcceptor, TlsIdentityKey, TlsServerConfig};
 use webergency_stack_core::security::auth::AegisVerifier;
 use webergency_stack_core::security::crypto::x509::{
-    RootCertStore, X509Certificate, parse_pkcs8_p384_pem,
+    RootCertStore, X509Certificate, parse_pkcs8_mldsa65_pem, parse_pkcs8_p384_pem,
 };
 
 #[derive(Debug, Clone)]
@@ -38,8 +38,12 @@ impl EdgeTlsConfig {
         let cert_chain_der: Vec<Vec<u8>> = certs.into_iter().map(|c| c.raw_der).collect();
 
         let key_pem = std::fs::read_to_string(&self.key_path)?;
-        let keypair = parse_pkcs8_p384_pem(&key_pem)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let keypair: TlsIdentityKey = match parse_pkcs8_mldsa65_pem(&key_pem) {
+            Ok(kp) => kp.into(),
+            Err(_) => parse_pkcs8_p384_pem(&key_pem)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                .into(),
+        };
 
         let mut server_config = TlsServerConfig::new(cert_chain_der, keypair);
 
