@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
 import tls from 'node:tls';
-import type { AegisToken } from './aegis.js';
 import 
 { 
     Capabilities,
@@ -30,7 +29,7 @@ export type ConnectionOptions =
     host                ?: string
     port                ?: number
     token               ?: string
-    aegisToken          ?: string | AegisToken
+    aegisToken          ?: string | { toString(): string }
     apiKey              ?: string
     tenantId            ?: string
     subject             ?: string

@@ -5,19 +5,23 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import
+{
+    AegisToken,
+    AegisVerifier,
+    decodeBase64Url,
+    encodeBase64Url,
+    estimateTokenIdTimestampMs,
+    generateEd25519Seed
+}
+from '@webergency-utils/aegis';
 import 
 { 
     AxonClient, 
     AxonConnection, 
     DEFAULT_STREAM_PARTITIONS, 
     StandardOpcode, 
-    AegisToken,
-    AegisVerifier,
     createApiKeyChallenge, 
-    decodeBase64Url,
-    encodeBase64Url,
-    estimateTokenIdTimestampMs,
-    generateEd25519Seed,
     parseAxonApiKey, 
     shardIdForKey, 
     shardIdForPartition

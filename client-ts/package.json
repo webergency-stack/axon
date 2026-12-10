@@ -5,8 +5,18 @@
     "type": "module",
     "main": "./dist/index.js",
     "types": "./dist/index.d.ts",
+    "exports": {
+        ".": {
+            "types": "./dist/index.d.ts",
+            "import": "./dist/index.js"
+        }
+    },
+    "files": [
+        "dist"
+    ],
     "scripts": {
         "build": "tsc",
+        "prepare": "tsc",
         "example:pubsub": "tsx examples/01-pubsub.ts",
         "example:work-queue": "tsx examples/02-work-queue.ts",
         "example:stream": "tsx examples/03-stream.ts",
@@ -14,10 +24,9 @@
         "example:all": "tsx examples/run-all.ts",
         "test": "tsx test/client.test.ts"
     },
-    "dependencies": {
-        "@webergency-utils/aegis": "file:../../core/aegis-ts"
-    },
+    "dependencies": {},
     "devDependencies": {
+        "@webergency-utils/aegis": "file:../../core/aegis-ts",
         "tsx": "^4.19.3",
         "typescript": "^5.7.3",
         "@types/node": "^22.13.1"

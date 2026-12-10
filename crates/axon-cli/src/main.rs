@@ -796,6 +796,12 @@ pub fn build_cli_app() -> CliApp {
             "days",
             "N",
             "Certificate validity in days (default: 3650 for CA, 365 for node)",
+        ))
+        .with_flag(FlagSpec::value(
+            None,
+            "alg",
+            "ALG",
+            "Signature algorithm for init-ca: mldsa65 (default, post-quantum) or p384 (Node.js/browser TLS)",
         )),
     )
     .with_command(
@@ -1687,10 +1693,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         "cert" => {
             use webergency_stack_core::security::crypto::ml_dsa::MlDsa65Keypair;
+            use webergency_stack_core::security::crypto::p384::P384Keypair;
             use webergency_stack_core::security::crypto::x509::{
                 X509Certificate, generate_ca_signed_mldsa65_cert_with_validity,
-                generate_self_signed_mldsa65_cert_with_validity, mldsa65_keypair_to_pkcs8_pem,
-                parse_pkcs8_mldsa65_pem,
+                generate_ca_signed_p384_cert, generate_self_signed_mldsa65_cert_with_validity,
+                generate_self_signed_p384_cert, mldsa65_keypair_to_pkcs8_pem,
+                p384_keypair_to_pkcs8_pem, parse_pkcs8_mldsa65_pem, parse_pkcs8_p384_pem,
             };
 
             let action = args.positional(0).unwrap_or("");
@@ -1708,22 +1716,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match action {
                 "init-ca" => {
                     let cn = args.get_flag(&["cn"]).unwrap_or("axon-cluster-ca");
+                    let alg = args.get_flag(&["alg"]).unwrap_or("mldsa65").to_ascii_lowercase();
                     let days: u64 = args
                         .get_flag(&["days"])
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(3650);
                     std::fs::create_dir_all(out_dir)?;
-                    let ca_kp = MlDsa65Keypair::generate()?;
-                    let (_der, ca_pem) =
-                        generate_self_signed_mldsa65_cert_with_validity(cn, &[cn], days, &ca_kp);
-                    let key_pem = mldsa65_keypair_to_pkcs8_pem(&ca_kp);
+
+                    let (alg_label, ca_pem, key_pem) = match alg.as_str() {
+                        "mldsa65" | "ml-dsa-65" => {
+                            let ca_kp = MlDsa65Keypair::generate()?;
+                            let (_der, ca_pem) = generate_self_signed_mldsa65_cert_with_validity(
+                                cn,
+                                &[cn],
+                                days,
+                                &ca_kp,
+                            );
+                            let key_pem = mldsa65_keypair_to_pkcs8_pem(&ca_kp);
+                            ("ML-DSA-65", ca_pem, key_pem)
+                        }
+                        "p384" | "p-384" | "ecdsa-p384" => {
+                            let ca_kp = P384Keypair::generate()?;
+                            let (_der, ca_pem) = generate_self_signed_p384_cert(cn, &[cn], &ca_kp);
+                            let key_pem = p384_keypair_to_pkcs8_pem(&ca_kp);
+                            ("ECDSA-P384-SHA384", ca_pem, key_pem)
+                        }
+                        other => {
+                            return Err(format!(
+                                "Unsupported --alg '{}'. Use 'mldsa65' (default) or 'p384'.",
+                                other
+                            )
+                            .into());
+                        }
+                    };
 
                     let cert_path = std::path::Path::new(out_dir).join("ca.crt");
                     let key_path = std::path::Path::new(out_dir).join("ca.key");
                     std::fs::write(&cert_path, ca_pem)?;
                     write_key_secure(&key_path, &key_pem)?;
 
-                    println!("Generated post-quantum ML-DSA-65 Cluster CA:");
+                    println!("Generated {} Cluster CA:", alg_label);
                     println!("  CN:       {}", cn);
                     println!("  Validity: {} days", days);
                     println!("  Cert:     {}", cert_path.display());
@@ -1759,7 +1791,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .as_deref()
                         .unwrap_or("axon-cluster-ca");
                     let ca_key_pem = std::fs::read_to_string(&ca_key_path)?;
-                    let ca_kp = parse_pkcs8_mldsa65_pem(&ca_key_pem)?;
 
                     let mut sans: Vec<String> = vec![node_id.to_string(), "localhost".to_string(), "127.0.0.1".to_string()];
                     if let Some(extra) = args.get_flag(&["san"]) {
@@ -1772,24 +1803,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let san_refs: Vec<&str> = sans.iter().map(|s| s.as_str()).collect();
 
                     std::fs::create_dir_all(out_dir)?;
-                    let node_kp = MlDsa65Keypair::generate()?;
-                    let (_der, node_pem) = generate_ca_signed_mldsa65_cert_with_validity(
-                        node_id,
-                        &san_refs,
-                        false,
-                        issuer_cn,
-                        days,
-                        &node_kp,
-                        &ca_kp,
-                    );
-                    let node_key_pem = mldsa65_keypair_to_pkcs8_pem(&node_kp);
+                    let (alg_label, node_pem, node_key_pem) =
+                        if let Ok(ca_kp) = parse_pkcs8_mldsa65_pem(&ca_key_pem) {
+                            let node_kp = MlDsa65Keypair::generate()?;
+                            let (_der, node_pem) = generate_ca_signed_mldsa65_cert_with_validity(
+                                node_id,
+                                &san_refs,
+                                false,
+                                issuer_cn,
+                                days,
+                                &node_kp,
+                                &ca_kp,
+                            );
+                            let node_key_pem = mldsa65_keypair_to_pkcs8_pem(&node_kp);
+                            ("ML-DSA-65", node_pem, node_key_pem)
+                        } else {
+                            let ca_kp = parse_pkcs8_p384_pem(&ca_key_pem)?;
+                            let node_kp = P384Keypair::generate()?;
+                            let (_der, node_pem) = generate_ca_signed_p384_cert(
+                                node_id,
+                                &san_refs,
+                                false,
+                                issuer_cn,
+                                &node_kp,
+                                &ca_kp,
+                            );
+                            let node_key_pem = p384_keypair_to_pkcs8_pem(&node_kp);
+                            ("ECDSA-P384-SHA384", node_pem, node_key_pem)
+                        };
 
                     let cert_path = std::path::Path::new(out_dir).join(format!("{}.crt", node_id));
                     let key_path = std::path::Path::new(out_dir).join(format!("{}.key", node_id));
                     std::fs::write(&cert_path, node_pem)?;
                     write_key_secure(&key_path, &node_key_pem)?;
 
-                    println!("Issued post-quantum ML-DSA-65 node certificate:");
+                    println!("Issued {} node certificate:", alg_label);
                     println!("  Node CN:  {}", node_id);
                     println!("  Issuer:   {}", issuer_cn);
                     println!("  SANs:     {}", sans.join(", "));
